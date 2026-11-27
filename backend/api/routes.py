@@ -764,11 +764,25 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
 
     @router.post("/interactions/sync")
     async def sync_phone_interactions(body: InteractionSyncRequest | None = Body(default=None)) -> dict[str, Any]:
-        target_udids: list[str] = []
-        if body and body.device_udid.strip():
-            target_udids = [body.device_udid.strip()]
+        requested = body.device_udid.strip() if (body and body.device_udid) else ""
+        if requested:
+            rt_req = manager.get_runtime(requested)
+            if rt_req and not rt_req.wda_ready and rt_req.connection_type == "usb":
+                await manager.launch_wda_for_device(requested)
+            target_udids = [requested]
         else:
             target_udids = [u for u, rt in manager.runtimes.items() if rt.wda_ready]
+            if not target_udids:
+                usb_unready = [u for u, rt in manager.runtimes.items() if rt.connection_type == "usb"]
+                for u in usb_unready:
+                    ok_wda, _ = await manager.launch_wda_for_device(u)
+                    if ok_wda:
+                        target_udids.append(u)
+                if not target_udids and usb_unready:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="检测到 USB 手机但 WDA 尚未启动，请解锁 iPhone 后点「启动 WDA」（首次需 Xcode Cmd+U 安装）",
+                    )
         if not target_udids:
             raise HTTPException(status_code=400, detail="当前没有在线且 WDA 就绪的设备")
 
@@ -777,7 +791,10 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         last_scene = ""
         scene_label = ""
         for u in target_udids:
-            res = await workers.get_or_create(u).sync_visible_comments(auto_navigate=True)
+            try:
+                res = await workers.get_or_create(u).sync_visible_comments(auto_navigate=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             synced_total += int(res.get("new_count", 0))
             captured_total += int(res.get("captured", 0))
             last_scene = str(res.get("scene", ""))

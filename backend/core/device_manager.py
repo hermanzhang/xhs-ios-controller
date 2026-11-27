@@ -68,6 +68,7 @@ class DeviceManager:
         self.ws_listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self._scan_task: asyncio.Task[Any] | None = None
         self._running = False
+        self._auto_wda_attempted: set[str] = set()
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
@@ -105,6 +106,12 @@ class DeviceManager:
             try:
                 await asyncio.sleep(4.0)
                 await self.scan_usb_devices()
+                for udid, rt in list(self.runtimes.items()):
+                    if rt.connection_type == "usb" and not rt.wda_ready:
+                        if await rt.driver.is_healthy():
+                            rt.wda_ready = True
+                            rt.current_action = "WDA已就绪"
+                            await self.broadcast("device_status", {"udid": udid, "wda_ready": True})
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -230,12 +237,16 @@ class DeviceManager:
             )
             self.runtimes[udid] = rt
             rt.forwarder_tasks = await self._start_port_forwarders(udid, wda_port, mjpeg_port)
+            await asyncio.sleep(0.35)
             rt.wda_ready = await client.is_healthy()
             if not rt.developer_mode:
                 rt.current_action = "请开启iPhone开发者模式"
             else:
                 rt.current_action = "WDA已就绪" if rt.wda_ready else "已插线·待安装/启动WDA"
             await self.broadcast("device_status", {"udid": udid, "status": "online", "wda_ready": rt.wda_ready})
+            if not rt.wda_ready and rt.developer_mode and udid not in self._auto_wda_attempted:
+                self._auto_wda_attempted.add(udid)
+                asyncio.create_task(self.launch_wda_for_device(udid))
 
         return [d["udid"] for d in usb_devices]
 
@@ -371,6 +382,7 @@ class DeviceManager:
                     await db.commit()
 
     async def _teardown_runtime(self, udid: str) -> None:
+        self._auto_wda_attempted.discard(udid)
         rt = self.runtimes.pop(udid, None)
         if not rt:
             return

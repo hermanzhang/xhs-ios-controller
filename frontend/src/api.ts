@@ -5,7 +5,14 @@ export async function apiFetch<T>(url: string, options?: RequestInit): Promise<T
   });
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(text || `请求失败 (${resp.status})`);
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text) as { detail?: string; message?: string };
+      msg = parsed.detail || parsed.message || text;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `请求失败 (${resp.status})`);
   }
   return resp.json() as Promise<T>;
 }

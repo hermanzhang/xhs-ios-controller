@@ -207,6 +207,22 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                     </div>
                   </div>
                   <div className="toolbar">
+                    {dev.connection_type === 'usb' && !dev.wda_ready && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={async () => {
+                          notify(`正在尝试拉起 [${dev.alias || dev.name}] 上的 WDA...`);
+                          const res = await apiFetch<{ message: string }>(`/api/devices/${dev.udid}/launch-wda`, {
+                            method: 'POST',
+                          });
+                          notify(res.message);
+                          onChanged?.();
+                        }}
+                      >
+                        <Sparkles size={13} /> 启动 WDA
+                      </button>
+                    )}
                     {dev.status === 'running' ? (
                       <button
                         type="button"
