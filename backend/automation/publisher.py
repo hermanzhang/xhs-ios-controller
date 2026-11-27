@@ -1,0 +1,815 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import random
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+from PIL import Image, ImageEnhance
+from sqlalchemy import select
+
+from backend.automation.daily_rhythm import (
+    DailyRhythmCoordinator,
+    assign_golden_publish_time,
+    is_in_time_window,
+    to_local,
+)
+from backend.automation.ocr_perception import analyze_screen, find_block
+from backend.automation.recent_browser import RecentPublishBrowser
+from backend.automation.user_simulator import FreeBrowseSimulator
+from backend.automation.worker import WorkerRegistry
+from backend.config import PUBLISH_MEDIA_DIR, XHS_BUNDLE_ID
+from backend.core.device_manager import DeviceManager
+from backend.core.virtual_device import VirtualDeviceSession
+from backend.database import get_session
+from backend.models.orm import AppSetting, Device, NoteLinkMapping, PublishTask, SafeWordReplacement
+from backend.models.schemas import PublishRequest
+from backend.services.webhook import send_alert_async
+
+
+PUBLISH_BLOCKED_CUES = (
+    "微信",
+    "微信号",
+    "加微",
+    "加v",
+    "vx",
+    "v信",
+    "绿泡泡",
+    "小绿",
+    "qq群",
+    "二维码",
+    "淘宝",
+    "某宝",
+    "拼多多",
+    "滴滴我",
+    "私我",
+    "外链",
+    "http://",
+    "https://",
+    "100%有效",
+    "全网最低",
+    "全网第一",
+    "绝对有效",
+    "根治",
+    "包治",
+)
+
+
+def _is_flat_image(img: Image.Image) -> bool:
+    if img.width < 96 or img.height < 96:
+        return True
+    extrema = img.convert("L").getextrema()
+    return (int(extrema[1]) - int(extrema[0])) <= 6
+
+
+def _compute_dhash(img: Image.Image) -> str:
+    """Compute 64-bit difference hash hex string for perceptual near-duplicate image detection."""
+    if _is_flat_image(img):
+        return ""
+    gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+    pixels = list((getattr(gray, "get_flattened_data", None) or gray.getdata)())
+    bits = 0
+    for row in range(8):
+        offset = row * 9
+        for col in range(8):
+            if pixels[offset + col] > pixels[offset + col + 1]:
+                bits = (bits << 1) | 1
+            else:
+                bits <<= 1
+    return f"{bits:016x}"
+
+
+def _hamming_distance(h1: str, h2: str) -> int:
+    if not h1 or not h2 or len(h1) != len(h2):
+        return 64
+    return (int(h1, 16) ^ int(h2, 16)).bit_count()
+
+
+def _perturb_publish_image(rgb: Image.Image) -> Image.Image:
+    """Apply imperceptible crop + brightness/contrast micro-variance to avoid uniform net-image fingerprints."""
+    out = rgb
+    if out.width >= 120 and out.height >= 120:
+        dx1 = random.randint(1, 3)
+        dy1 = random.randint(1, 3)
+        dx2 = random.randint(1, 3)
+        dy2 = random.randint(1, 3)
+        cropped = out.crop((dx1, dy1, out.width - dx2, out.height - dy2))
+        out = cropped.resize(rgb.size, Image.Resampling.LANCZOS)
+    out = ImageEnhance.Brightness(out).enhance(random.uniform(0.985, 1.015))
+    out = ImageEnhance.Contrast(out).enhance(random.uniform(0.985, 1.015))
+    return out
+
+
+def _check_publish_compliance(
+    title: str, content: str, tags: list[str], safe_rules: list[SafeWordReplacement]
+) -> list[str]:
+    combined = f"{title} {content} {' '.join(tags)}".lower()
+    hits: list[str] = []
+    for cue in PUBLISH_BLOCKED_CUES:
+        if cue in combined and cue not in hits:
+            hits.append(cue)
+    for r in safe_rules:
+        if r.enabled and r.action == "block" and r.risky_word:
+            rw = r.risky_word.lower()
+            if rw in combined and r.risky_word not in hits:
+                hits.append(r.risky_word)
+    return hits
+
+
+def _prepare_publish_tags(tags: list[str], *, shuffle_tags: bool = True) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in tags:
+        t = (raw or "").strip().lstrip("#")
+        if t and t not in seen:
+            seen.add(t)
+            cleaned.append(t)
+    if len(cleaned) > 8:
+        cleaned = cleaned[:8]
+    if shuffle_tags and len(cleaned) > 2:
+        rest = cleaned[1:]
+        random.shuffle(rest)
+        cleaned = [cleaned[0], *rest]
+    return cleaned
+
+
+async def resolve_media_inputs(
+    images: list[str], task_key: str, *, perturb: bool = True
+) -> tuple[list[Path], list[str]]:
+    """Normalize local file paths, HTTP URLs, or base64 strings into perturbed JPEG files + dHashes."""
+    target_dir = PUBLISH_MEDIA_DIR / task_key
+    target_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    hashes: list[str] = []
+
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as http:
+        for idx, raw_item in enumerate(images, start=1):
+            item = (raw_item or "").strip()
+            if not item:
+                continue
+
+            raw_bytes: bytes
+            if item.startswith("http://") or item.startswith("https://"):
+                resp = await http.get(item)
+                resp.raise_for_status()
+                raw_bytes = resp.content
+            elif item.startswith("data:image") and "," in item:
+                _, b64_part = item.split(",", 1)
+                raw_bytes = base64.b64decode(b64_part)
+            elif len(item) > 128 and "/" not in item and "\\" not in item:
+                raw_bytes = base64.b64decode(item)
+            else:
+                local_path = Path(item).expanduser()
+                if not local_path.exists() or not local_path.is_file():
+                    raise FileNotFoundError(f"图片文件不存在：{item}")
+                raw_bytes = local_path.read_bytes()
+
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                rgb = img.convert("RGB")
+                dhash = _compute_dhash(rgb)
+                if dhash:
+                    hashes.append(dhash)
+                final_img = _perturb_publish_image(rgb) if perturb else rgb
+                out_path = target_dir / f"{idx:02d}.jpg"
+                q = random.randint(89, 96) if perturb else 92
+                final_img.save(out_path, format="JPEG", quality=q)
+                saved.append(out_path)
+
+    if not saved:
+        raise ValueError("未解析到任何有效图片")
+    return saved, hashes
+
+
+def _split_body_and_tags(content: str, tags: list[str]) -> tuple[str, list[str]]:
+    """Separate main prose from hashtags, merging and deduplicating inline #tags and explicit tags."""
+    raw = (content or "").strip()
+    lines = raw.splitlines()
+    extracted: list[str] = []
+
+    # Peel trailing lines that consist solely of #hashtags (e.g. "#AI穿搭 #粉色大衣")
+    while lines:
+        last = lines[-1].strip()
+        if last and re.fullmatch(r"(?:#[^\s#]+(?:\s+|$))+", last):
+            for tok in re.findall(r"#([^\s#]+)", last):
+                extracted.append(tok)
+            lines.pop()
+        else:
+            break
+
+    extracted.reverse()
+    prose = "\n".join(lines).strip()
+
+    seen: set[str] = set()
+    merged_tags: list[str] = []
+    for raw_tag in [*extracted, *tags]:
+        t = raw_tag.strip().lstrip("#")
+        if t and t not in seen and f"#{t}" not in prose:
+            seen.add(t)
+            merged_tags.append(t)
+    return prose, merged_tags
+
+
+def _format_full_content(content: str, tags: list[str]) -> str:
+    prose, merged_tags = _split_body_and_tags(content, tags)
+    if not merged_tags:
+        return prose
+    tag_line = " ".join(f"#{t}" for t in merged_tags)
+    return f"{prose}\n{tag_line}".strip() if prose else tag_line
+
+
+class PublishManager:
+    """Queues and executes automated Xiaohongshu publishing tasks on connected iPhones."""
+
+    def __init__(self, manager: DeviceManager, workers: WorkerRegistry) -> None:
+        self.manager = manager
+        self.workers = workers
+        self._running = False
+        self._task: asyncio.Task[Any] | None = None
+        self._device_locks: dict[str, asyncio.Lock] = {}
+        self._inflight_task_ids: set[int] = set()
+        self.browser = RecentPublishBrowser(manager, workers, self._lock_for)
+        self.user_sim = FreeBrowseSimulator(manager, workers, self._lock_for)
+        self.rhythm = DailyRhythmCoordinator(manager, workers, self.user_sim, self._lock_for)
+
+    async def start(self) -> None:
+        self._running = True
+        self._task = asyncio.create_task(self._queue_loop())
+        await self.browser.start()
+        await self.rhythm.start()
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task:
+            self._task.cancel()
+        await self.rhythm.stop()
+        await self.browser.stop()
+        await self.user_sim.stop_all()
+
+    def _lock_for(self, udid: str) -> asyncio.Lock:
+        if udid not in self._device_locks:
+            self._device_locks[udid] = asyncio.Lock()
+        return self._device_locks[udid]
+
+    async def resolve_target_udids(self, req: PublishRequest) -> list[str]:
+        devices = await self.manager.list_devices_with_stats()
+        online = [d for d in devices if d["status"] != "offline"]
+
+        if req.target_udids:
+            valid = [u for u in req.target_udids if any(d["udid"] == u for d in online)]
+            if not valid:
+                raise ValueError("指定的 target_udids 均不在线")
+            return valid
+
+        if req.device_udid:
+            if not any(d["udid"] == req.device_udid for d in online):
+                raise ValueError(f"设备 {req.device_udid} 不在线")
+            return [req.device_udid]
+
+        if req.group_name.strip():
+            matched = [d["udid"] for d in online if d["group_name"] == req.group_name.strip()]
+            if not matched:
+                raise ValueError(f"分组 [{req.group_name}] 下没有在线设备")
+            return matched
+
+        ready = [d["udid"] for d in online if d["wda_ready"]]
+        if ready:
+            return [ready[0]]
+        if online:
+            return [online[0]["udid"]]
+        raise ValueError("当前没有在线设备，请先插线连接 iPhone 或添加演示设备")
+
+    async def enqueue_publish(self, req: PublishRequest) -> list[PublishTask]:
+        udids = await self.resolve_target_udids(req)
+        task_key = uuid.uuid4().hex[:12]
+
+        created: list[PublishTask] = []
+        now_local = datetime.now().astimezone()
+        async with get_session() as db:
+            setting = await db.get(AppSetting, 1) or AppSetting(id=1)
+            safe_rules = (
+                await db.execute(select(SafeWordReplacement).where(SafeWordReplacement.enabled.is_(True)))
+            ).scalars().all()
+
+            clean_tags = _prepare_publish_tags(
+                req.tags, shuffle_tags=bool(getattr(setting, "publish_shuffle_tags", True))
+            )
+            if req.mode == "publish" and bool(getattr(setting, "publish_precheck_enabled", True)):
+                risk_hits = _check_publish_compliance(req.title, req.content, clean_tags, safe_rules)
+                if risk_hits:
+                    raise ValueError(
+                        f"发布合规预检拦截，包含高危违禁或导流词：{', '.join(risk_hits[:5])}；请修改文案或改用草稿模式"
+                    )
+
+            media_paths, media_hashes = await resolve_media_inputs(
+                req.images,
+                task_key,
+                perturb=bool(getattr(setting, "publish_media_perturb_enabled", True)),
+            )
+
+            if req.mode == "publish" and media_hashes and bool(getattr(setting, "publish_media_dedup_enabled", True)):
+                cutoff_utc = datetime.now(timezone.utc) - timedelta(days=30)
+                past_tasks = (
+                    await db.execute(
+                        select(PublishTask).where(
+                            PublishTask.mode == "publish",
+                            PublishTask.status.in_(["queued", "running", "completed"]),
+                            PublishTask.created_at >= cutoff_utc,
+                        )
+                    )
+                ).scalars().all()
+                for old in past_tasks:
+                    try:
+                        old_hashes = json.loads(old.media_hashes_json or "[]")
+                    except Exception:
+                        old_hashes = []
+                    for nh in media_hashes:
+                        if any(_hamming_distance(nh, oh) <= 5 for oh in old_hashes):
+                            raise ValueError(
+                                f"图片指纹去重拦截：检测到与近期笔记《{old.title[:14]}》高度相似图片，请更换图片防止搬运判定"
+                            )
+
+            media_json = json.dumps([str(p) for p in media_paths], ensure_ascii=False)
+            hashes_json = json.dumps(media_hashes, ensure_ascii=False)
+            tags_json = json.dumps(clean_tags, ensure_ascii=False)
+
+            stagger_step = max(0, int(getattr(setting, "multi_device_stagger_minutes", 20) or 0))
+            for idx, udid in enumerate(udids):
+                sched_at = req.scheduled_at
+                prog_msg = "已入队，等待发布"
+                use_golden = (
+                    req.respect_golden_window
+                    if req.respect_golden_window is not None
+                    else bool(setting.daily_rhythm_enabled and setting.publish_hold_for_golden_window)
+                )
+                if sched_at is None and req.mode == "publish" and use_golden:
+                    existing_rows = (
+                        await db.execute(
+                            select(PublishTask).where(
+                                PublishTask.device_udid == udid,
+                                PublishTask.mode == "publish",
+                                PublishTask.status.in_(["queued", "running", "completed"]),
+                            )
+                        )
+                    ).scalars().all()
+                    existing_local = [
+                        to_local(r.scheduled_at or r.completed_at or r.created_at)
+                        for r in existing_rows
+                    ]
+                    sched_at = assign_golden_publish_time(now_local, setting, existing_local)
+                    if idx > 0 and stagger_step > 0:
+                        sched_at = sched_at + timedelta(minutes=idx * stagger_step + random.randint(2, 9))
+                    prog_msg = f"已排期至每日黄金发布时段 ({to_local(sched_at).strftime('%m-%d %H:%M')})"
+
+                row = PublishTask(
+                    device_udid=udid,
+                    title=req.title.strip(),
+                    content=req.content.strip(),
+                    tags_json=tags_json,
+                    media_paths_json=media_json,
+                    media_hashes_json=hashes_json,
+                    mode=req.mode,
+                    source=req.source,
+                    mark_ai_content=req.mark_ai_content,
+                    item_keywords=req.link_mapping.item_keywords if req.link_mapping else "",
+                    reply_template=req.link_mapping.reply_template if req.link_mapping else "",
+                    dm_guide_text=req.link_mapping.dm_guide_text if req.link_mapping else "",
+                    auto_resume_worker=req.auto_resume_worker,
+                    scheduled_at=sched_at,
+                    status="queued",
+                    progress_message=prog_msg,
+                )
+                db.add(row)
+                created.append(row)
+            await db.commit()
+            for row in created:
+                await db.refresh(row)
+
+        await self.manager.broadcast("publish_updated", {"task_ids": [r.id for r in created]})
+        return created
+
+    async def _queue_loop(self) -> None:
+        while self._running:
+            try:
+                now = datetime.now(timezone.utc)
+                now_hm = datetime.now().strftime("%H:%M")
+                async with get_session() as db:
+                    setting = await db.get(AppSetting, 1)
+                    if setting and setting.daily_rhythm_enabled and is_in_time_window(
+                        now_hm, setting.curfew_start or "00:00", setting.curfew_end or "10:00"
+                    ):
+                        await asyncio.sleep(15.0)
+                        continue
+                    due_tasks = (
+                        await db.execute(
+                            select(PublishTask)
+                            .where(PublishTask.status == "queued")
+                            .order_by(PublishTask.created_at.asc())
+                        )
+                    ).scalars().all()
+
+                for task in due_tasks:
+                    if task.id in self._inflight_task_ids:
+                        continue
+                    if task.scheduled_at is not None:
+                        sched = task.scheduled_at if task.scheduled_at.tzinfo else task.scheduled_at.replace(tzinfo=timezone.utc)
+                        if sched > now:
+                            continue
+                    self._inflight_task_ids.add(task.id)
+                    asyncio.create_task(self._run_with_lock(task.id, task.device_udid))
+
+                await asyncio.sleep(2.0)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                await asyncio.sleep(3.0)
+
+    async def _run_with_lock(self, task_id: int, udid: str) -> None:
+        try:
+            async with self._lock_for(udid):
+                await self._execute_task(task_id)
+        except Exception as exc:
+            await self._update_task(
+                task_id,
+                status="failed",
+                progress="发布调度异常",
+                error=str(exc),
+                completed=True,
+            )
+        finally:
+            self._inflight_task_ids.discard(task_id)
+
+    async def _update_task(
+        self,
+        task_id: int,
+        *,
+        status: str | None = None,
+        progress: str | None = None,
+        error: str | None = None,
+        completed: bool = False,
+    ) -> PublishTask | None:
+        async with get_session() as db:
+            row = await db.get(PublishTask, task_id)
+            if not row:
+                return None
+            if status is not None:
+                row.status = status
+            if progress is not None:
+                row.progress_message = progress
+            if error is not None:
+                row.error_message = error
+            if completed:
+                row.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+            await db.refresh(row)
+        await self.manager.broadcast("publish_updated", {"task_id": task_id, "status": row.status, "progress": row.progress_message})
+        return row
+
+    async def _execute_task(self, task_id: int) -> None:
+        async with get_session() as db:
+            task = await db.get(PublishTask, task_id)
+            if not task or task.status != "queued":
+                return
+            setting = await db.get(AppSetting, 1)
+            device = await db.get(Device, task.device_udid)
+
+        rt = self.manager.get_runtime(task.device_udid)
+        if not rt or not rt.wda_ready:
+            await self._update_task(
+                task_id,
+                status="failed",
+                progress="设备离线或 WDA 未启动",
+                error="请确认手机已连接且已启动 WDA 服务",
+                completed=True,
+            )
+            return
+
+        existing_worker = self.workers.workers.get(task.device_udid)
+        was_worker_running = bool(existing_worker and existing_worker.is_running)
+
+        try:
+            if was_worker_running:
+                await self.workers.stop_device(task.device_udid, status="online", action_label="暂停值守·执行自动发布")
+            await self._update_task(task_id, status="running", progress="正在将图片写入手机相册...")
+            media_paths = [Path(p) for p in json.loads(task.media_paths_json or "[]")]
+            tags = json.loads(task.tags_json or "[]")
+            full_content = _format_full_content(task.content, tags)
+
+            # Push in reverse order so the first image appears as newest/top-left cover in Photos
+            is_virtual_drv = isinstance(rt.driver, VirtualDeviceSession)
+            for img_path in reversed(media_paths):
+                await rt.driver.save_media_to_photos(img_path.read_bytes())
+                await asyncio.sleep(0.1 if is_virtual_drv else random.uniform(0.85, 2.05))
+
+            if is_virtual_drv:
+                await self._update_task(task_id, progress="演示机模拟进入小红书发布器选图...")
+                await asyncio.sleep(0.6)
+                if task.mark_ai_content:
+                    await self._update_task(task_id, progress="演示机模拟勾选「AI 生成内容」自主声明...")
+                    await asyncio.sleep(0.3)
+                await self._update_task(task_id, progress=f"正在填写标题与正文（{'存草稿' if task.mode == 'draft' else '直接发布'}）...")
+                rt.driver.publish_note(
+                    task.title,
+                    full_content,
+                    len(media_paths),
+                    mode=task.mode,
+                    mark_ai_content=bool(task.mark_ai_content),
+                )
+                await asyncio.sleep(0.6)
+            else:
+                ok, err = await self._execute_real_xhs_publish(
+                    task_id,
+                    rt.driver,
+                    task.title,
+                    task.content,
+                    tags,
+                    len(media_paths),
+                    task.mode,
+                    bool(task.mark_ai_content),
+                    humanize_typing=bool(getattr(setting, "humanize_typing_enabled", True)) if setting else True,
+                    pre_warmup=bool(getattr(setting, "publish_pre_warmup_enabled", True)) if setting else True,
+                )
+                if not ok:
+                    if err == "CAPTCHA_BLOCK":
+                        await self._update_task(task_id, status="paused_captcha", progress="发布遇到风控验证，已暂停待人工", error=err, completed=True)
+                        if setting and device:
+                            await send_alert_async(
+                                setting.webhook_enabled,
+                                setting.webhook_url,
+                                f"发布任务触发验证 [{device.alias}]",
+                                f"发布笔记《{task.title}》时触发风控弹窗，请人工接管。",
+                            )
+                        return
+                    await self._update_task(task_id, status="failed", progress="自动发布失败", error=err, completed=True)
+                    return
+
+            # Auto-register outfit link mapping if caller provided link_mapping parameters
+            if task.item_keywords.strip() or task.reply_template.strip():
+                async with get_session() as db:
+                    db.add(
+                        NoteLinkMapping(
+                            note_title_keyword=task.title[:20],
+                            item_keywords=task.item_keywords.strip() or "同款,链接",
+                            reply_template=task.reply_template.strip() or "{call}，同款放主页橱窗啦{ending} {emoji}",
+                            dm_guide_text=task.dm_guide_text.strip(),
+                            enabled=True,
+                        )
+                    )
+                    await db.commit()
+
+            await self._update_task(
+                task_id,
+                status="completed",
+                progress="已存草稿箱" if task.mode == "draft" else "发布成功",
+                completed=True,
+            )
+
+            if task.auto_resume_worker and was_worker_running:
+                await self.workers.start_device(task.device_udid)
+
+        except Exception as exc:
+            await self._update_task(task_id, status="failed", progress="发布异常", error=str(exc), completed=True)
+
+    async def _mark_ai_content_declaration(self, task_id: int, driver: Any) -> bool:
+        """Locate and toggle Xiaohongshu's AI-generated content declaration on the publish editor."""
+        await self._update_task(task_id, progress="正在勾选小红书「AI 生成内容」声明...")
+        ai_cues = ("AI生成", "AI合成", "AI创作", "AI内容", "含AI", "由AI")
+        decl_entry_cues = ("内容声明", "自主声明", "添加声明", "标记或声明")
+
+        for attempt in range(2):
+            shot = await driver.screenshot_bytes()
+            perc = await analyze_screen(shot)
+            if perc.is_risk_blocked:
+                raise RuntimeError("CAPTCHA_BLOCK")
+
+            # Open "高级选项" if the declaration menu is collapsed inside it
+            if not find_block(perc.blocks, (*decl_entry_cues, *ai_cues)):
+                adv_btn = find_block(perc.blocks, ("高级选项",))
+                if adv_btn:
+                    await driver.tap_norm(adv_btn.cx, adv_btn.cy)
+                    await asyncio.sleep(random.uniform(0.85, 1.35))
+                    shot = await driver.screenshot_bytes()
+                    perc = await analyze_screen(shot)
+
+            entry_btn = find_block(perc.blocks, decl_entry_cues)
+            if entry_btn:
+                await driver.tap_norm(entry_btn.cx, entry_btn.cy)
+                await asyncio.sleep(random.uniform(0.85, 1.35))
+                shot = await driver.screenshot_bytes()
+                perc = await analyze_screen(shot)
+
+            ai_option = find_block(perc.blocks, ai_cues)
+            if ai_option:
+                await driver.tap_norm(ai_option.cx, ai_option.cy)
+                await asyncio.sleep(random.uniform(0.60, 0.95))
+                shot2 = await driver.screenshot_bytes()
+                perc2 = await analyze_screen(shot2)
+                if perc2.is_risk_blocked:
+                    raise RuntimeError("CAPTCHA_BLOCK")
+                confirm_btn = find_block(perc2.blocks, ("确定", "完成", "保存"))
+                if confirm_btn:
+                    await driver.tap_norm(confirm_btn.cx, confirm_btn.cy)
+                    await asyncio.sleep(random.uniform(0.55, 0.90))
+                    shot2 = await driver.screenshot_bytes()
+                    perc2 = await analyze_screen(shot2)
+                else:
+                    close_btn = find_block(perc2.blocks, ("关闭", "返回"))
+                    if close_btn and not find_block(perc2.blocks, ("发布笔记", "存草稿")):
+                        await driver.tap_norm(close_btn.cx, close_btn.cy)
+                        await asyncio.sleep(random.uniform(0.55, 0.90))
+                        shot2 = await driver.screenshot_bytes()
+                        perc2 = await analyze_screen(shot2)
+                if find_block(perc2.blocks, ("发布笔记", "存草稿")) or any(k in perc2.full_text for k in ("AI", "已声明", "声明")):
+                    return True
+                return True
+
+            if attempt == 0:
+                await driver.swipe_norm(0.5, 0.72, 0.5, 0.36, duration_ms=random.randint(290, 420))
+                await asyncio.sleep(random.uniform(0.65, 1.1))
+
+        return False
+
+    async def _input_body_with_tags(
+        self, driver: Any, content: str, tags: list[str], *, humanize_typing: bool = True
+    ) -> None:
+        """Type body prose and insert hashtags interactively so Xiaohongshu converts them into clickable topic tags."""
+        prose, merged_tags = _split_body_and_tags(content, tags)
+        if prose:
+            await driver.input_text(prose, submit=False, humanize=humanize_typing, allow_pasteboard=False)
+            await asyncio.sleep(random.uniform(0.35, 0.75))
+        if not merged_tags:
+            return
+        if prose:
+            await driver.input_text("\n", submit=False, humanize=False, allow_pasteboard=False)
+            await asyncio.sleep(random.uniform(0.22, 0.45))
+
+        for tag in merged_tags[:10]:
+            await driver.input_text(f"#{tag}", submit=False, humanize=humanize_typing, allow_pasteboard=False)
+            await asyncio.sleep(random.uniform(0.75, 1.35))
+            shot = await driver.screenshot_bytes()
+            perc = await analyze_screen(shot)
+            # Look for topic autocomplete suggestions (usually showing browse count like "万" / "浏览" or exact tag)
+            suggestion = None
+            for b in perc.blocks:
+                if b.cy > 0.35 and (tag in b.text) and ("浏览" in b.text or "万" in b.text or "笔记" in b.text):
+                    suggestion = b
+                    break
+            if suggestion is None:
+                # Fallback: pick any standalone tag row below the input cursor region that isn't the '#tag' text itself
+                for b in perc.blocks:
+                    if 0.42 <= b.cy <= 0.72 and tag in b.text and not b.text.strip().startswith("#"):
+                        suggestion = b
+                        break
+            if suggestion:
+                await driver.tap_norm(suggestion.cx, suggestion.cy)
+                await asyncio.sleep(random.uniform(0.30, 0.65))
+            else:
+                await driver.input_text(" ", submit=False, humanize=False, allow_pasteboard=False)
+                await asyncio.sleep(random.uniform(0.18, 0.35))
+
+    async def _execute_real_xhs_publish(
+        self,
+        task_id: int,
+        driver: Any,
+        title: str,
+        content: str,
+        tags: list[str],
+        image_count: int,
+        mode: str,
+        mark_ai_content: bool = True,
+        *,
+        humanize_typing: bool = True,
+        pre_warmup: bool = True,
+    ) -> tuple[bool, str]:
+        await self._update_task(task_id, progress="正在打开小红书并进入发布页...")
+        await driver.launch_app(XHS_BUNDLE_ID)
+        await asyncio.sleep(random.uniform(1.6, 2.7))
+
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        if perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
+
+        # Handle possible first-time Photos permission alert
+        allow_btn = find_block(perc.blocks, ("允许完全访问", "允许", "好"))
+        if allow_btn:
+            await driver.tap_norm(allow_btn.cx, allow_btn.cy)
+            await asyncio.sleep(random.uniform(0.6, 1.1))
+
+        # Pre-publish human warmup: glance Home feed briefly before opening '+' creator flow
+        if pre_warmup:
+            await self._update_task(task_id, progress="发布前拟人热身浏览 1~2 屏...")
+            home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
+            if home_tab and perc.scene != "XHS_HOME_FEED":
+                await driver.tap_norm(home_tab.cx, home_tab.cy)
+                await asyncio.sleep(random.uniform(1.0, 1.8))
+            for _ in range(random.randint(1, 2)):
+                rx = random.uniform(0.44, 0.56)
+                await driver.swipe_norm(
+                    rx,
+                    random.uniform(0.68, 0.77),
+                    rx + random.uniform(-0.04, 0.04),
+                    random.uniform(0.28, 0.44),
+                    duration_ms=random.randint(300, 460),
+                    bezier=True,
+                )
+                await asyncio.sleep(random.uniform(2.2, 4.5))
+
+        # Tap bottom center '+' publish trigger
+        await driver.tap_norm(0.50, 0.94)
+        await asyncio.sleep(random.uniform(1.5, 2.4))
+
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        if perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
+
+        # Select top N newly pushed photos from the album grid (4 columns) with natural thumb jitter
+        await self._update_task(task_id, progress=f"正在选取刚推送的 {image_count} 张穿搭图...")
+        pick_total = min(9, max(1, image_count))
+        for i in range(pick_total):
+            col = i % 4
+            row = i // 4
+            cx = 0.21 + col * 0.25
+            cy = 0.21 + row * 0.145
+            await driver.tap_norm(cx, cy, jitter=True)
+            await asyncio.sleep(random.uniform(0.32, 0.72))
+
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        next_btn = find_block(perc.blocks, ("下一步",))
+        await driver.tap_norm(next_btn.cx if next_btn else 0.86, next_btn.cy if next_btn else 0.94)
+        await asyncio.sleep(random.uniform(1.4, 2.4))
+
+        # Filter/edit stage often requires a second '下一步'
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        if perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
+        next_btn2 = find_block(perc.blocks, ("下一步",))
+        if next_btn2:
+            await driver.tap_norm(next_btn2.cx, next_btn2.cy)
+            await asyncio.sleep(random.uniform(1.2, 2.1))
+
+        # Editor page: fill title and content
+        await self._update_task(task_id, progress="正在填写笔记标题与正文标签...")
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        if perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
+
+        title_field = find_block(perc.blocks, ("填写标题", "添加标题"))
+        await driver.tap_norm(title_field.cx if title_field else 0.35, title_field.cy if title_field else 0.30)
+        await asyncio.sleep(random.uniform(0.40, 0.85))
+        await driver.input_text(title[:20], submit=False, humanize=humanize_typing, allow_pasteboard=False)
+        await asyncio.sleep(random.uniform(0.45, 0.95))
+
+        content_field = find_block(perc.blocks, ("添加正文", "正文"))
+        await driver.tap_norm(content_field.cx if content_field else 0.35, content_field.cy if content_field else 0.42)
+        await asyncio.sleep(random.uniform(0.40, 0.80))
+        await self._input_body_with_tags(driver, content, tags, humanize_typing=humanize_typing)
+        await asyncio.sleep(random.uniform(0.50, 1.05))
+
+        # Tap neutral upper area to dismiss keyboard cleanly
+        await driver.tap_norm(0.50, 0.16)
+        await asyncio.sleep(random.uniform(0.50, 0.95))
+
+        if mark_ai_content:
+            try:
+                ai_marked = await self._mark_ai_content_declaration(task_id, driver)
+            except RuntimeError as exc:
+                if str(exc) == "CAPTCHA_BLOCK":
+                    return False, "CAPTCHA_BLOCK"
+                raise
+            if not ai_marked and mode == "publish":
+                return False, "未在发布页识别到「AI 生成内容 / 内容声明」开关，为避免未标注AI声明违规已暂停发布，请先用 draft 模式测试"
+
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        if mode == "draft":
+            draft_btn = find_block(perc.blocks, ("存草稿", "保存草稿"))
+            if not draft_btn:
+                return False, "未在发布页识别到「存草稿」按钮"
+            await driver.tap_norm(draft_btn.cx, draft_btn.cy)
+        else:
+            pub_btn = find_block(perc.blocks, ("发布笔记", "发布"))
+            if not pub_btn:
+                return False, "未在发布页识别到「发布笔记」按钮"
+            await driver.tap_norm(pub_btn.cx, pub_btn.cy)
+
+        # Post-publish OCR outcome verification to catch silent rejections or captchas
+        await asyncio.sleep(random.uniform(3.0, 4.8))
+        post_shot = await driver.screenshot_bytes()
+        post_perc = await analyze_screen(post_shot)
+        if post_perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
+        for err_cue in ("包含敏感", "违规", "无法发布", "请修改", "发布失败", "网络异常", "审核不通过", "操作过于频繁"):
+            if err_cue in post_perc.full_text:
+                return False, f"发布页提示：{err_cue}"
+        return True, ""

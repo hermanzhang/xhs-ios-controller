@@ -1,0 +1,28 @@
+# Python / virtualenv / caches
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Vite frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Runtime SQLite databases, screenshots, uploaded publish media, logs
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# External third-party WebDriverAgent checkout (installed via scripts/setup_wda.sh)
+vendor/
+
+# OS / Editor artifacts
+.DS_Store
+.env
+.env.*

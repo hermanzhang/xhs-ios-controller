@@ -1,0 +1,1090 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+import backend.database as db_mod
+from backend.automation.ocr_perception import analyze_screen
+from backend.automation.publisher import _format_full_content
+from backend.automation.reply_engine import decide_reply
+from backend.core.virtual_device import VirtualDeviceSession
+from backend.main import create_app, device_manager, publish_manager, worker_registry
+from backend.models.orm import Device, NoteLinkMapping
+from backend.services.ai_service import _build_chat_payload
+from backend.services.spintax import apply_safe_words, render_spintax
+
+
+@pytest.fixture
+async def isolated_db(tmp_path, monkeypatch):
+    test_db_url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
+    test_engine = create_async_engine(test_db_url, echo=False, future=True)
+    test_factory = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
+    monkeypatch.setattr(db_mod, "engine", test_engine)
+    monkeypatch.setattr(db_mod, "async_session_factory", test_factory)
+    publish_manager.rhythm.plans.clear()
+    await db_mod.init_db()
+    try:
+        yield test_factory
+    finally:
+        publish_manager.rhythm.plans.clear()
+        await test_engine.dispose()
+
+
+def test_spintax_and_safe_words():
+    rendered = render_spintax(
+        "{call}，{这件|这套}去{guide}看{ending}",
+        {"call": "宝子|姐妹", "guide": "主页橱窗", "ending": "呀"},
+    )
+    assert "{" not in rendered and "}" not in rendered
+    assert any(c in rendered for c in ("宝子", "姐妹"))
+    assert "主页橱窗" in rendered
+
+    from backend.models.orm import SafeWordReplacement
+
+    rules = [
+        SafeWordReplacement(risky_word="微信", safe_variants="小窗", action="replace", enabled=True),
+        SafeWordReplacement(risky_word="违禁外链", safe_variants="", action="block", enabled=True),
+    ]
+    cleaned, blocked, triggered = apply_safe_words("加微信发你", rules)
+    assert not blocked
+    assert cleaned == "加小窗发你"
+    assert triggered == ["微信"]
+
+    _, blocked2, _ = apply_safe_words("点击违禁外链购买", rules)
+    assert blocked2
+
+    p_gpt6 = _build_chat_payload("gpt-6.2-sol", [{"role": "user", "content": "hi"}], 128, temperature=0.7)
+    assert "max_completion_tokens" in p_gpt6 and "max_tokens" not in p_gpt6 and "temperature" not in p_gpt6
+
+    p_ds = _build_chat_payload("deepseek-chat", [{"role": "user", "content": "hi"}], 128, temperature=0.7)
+    assert p_ds["max_tokens"] == 128 and p_ds["temperature"] == 0.7
+
+    formatted = _format_full_content("穿搭正文\n#AI穿搭 #风衣", ["AI穿搭", "显瘦"])
+    assert formatted.count("#AI穿搭") == 1
+    assert "#风衣" in formatted and "#显瘦" in formatted
+
+
+@pytest.mark.asyncio
+async def test_virtual_device_ocr_and_reply_flow(isolated_db):
+    vdev = VirtualDeviceSession(udid="TEST-VDEV-01")
+    shot_msg = await vdev.screenshot_bytes()
+    p1 = await analyze_screen(shot_msg, await vdev.source_xml())
+    assert p1.scene == "XHS_MESSAGES_LIST"
+    assert not p1.is_risk_blocked
+
+    # Trigger CAPTCHA demo and ensure hard risk stop detects it
+    vdev.trigger_captcha_demo()
+    shot_cap = await vdev.screenshot_bytes()
+    p2 = await analyze_screen(shot_cap, await vdev.source_xml())
+    assert p2.is_risk_blocked
+    assert p2.scene == "XHS_CAPTCHA_BLOCK"
+
+    # Test reply engine intent classification & pending note capture
+    async with db_mod.get_session() as db:
+        dev = Device(udid="TEST-VDEV-01", alias="测试机", group_name="all", auto_like=True)
+        # Matches seeded "美拉德" mapping
+        dec_link = await decide_reply(
+            db,
+            device=dev,
+            channel="comment",
+            note_title="秋日美拉德风衣穿搭",
+            user_name="粉丝A",
+            comment_text="求风衣链接！",
+            check_dedup=False,
+        )
+        assert dec_link.action == "send"
+        assert dec_link.intent_type == "LINK_REQUEST"
+        assert dec_link.match_source == "note_mapping"
+
+        # Unknown note creates pending note entry
+        dec_pending = await decide_reply(
+            db,
+            device=dev,
+            channel="comment",
+            note_title="全新法式碎花连衣裙AI试穿",
+            user_name="粉丝B",
+            comment_text="裙子求链接呀",
+            screenshot_bytes=shot_msg,
+            check_dedup=False,
+        )
+        assert dec_pending.action == "send"
+        assert dec_pending.pending_note_created
+
+        # High-intent commercial keyword flags needs_human
+        dec_biz = await decide_reply(
+            db,
+            device=dev,
+            channel="comment",
+            note_title="秋日美拉德风衣穿搭",
+            user_name="品牌方",
+            comment_text="博主你好，请问接商务合作寄拍吗",
+            check_dedup=False,
+        )
+        assert dec_biz.action == "needs_human"
+        await db.rollback()
+
+
+@pytest.mark.asyncio
+async def test_api_endpoints_end_to_end(isolated_db):
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_sys = await client.get("/api/system/status")
+        assert res_sys.status_code == 200
+        assert "diagnostics" in res_sys.json()
+
+        res_sim = await client.post(
+            "/api/tools/simulate-reply",
+            json={"note_title": "美拉德风衣", "comment_text": "求风衣链接", "channel": "comment"},
+        )
+        assert res_sim.status_code == 200
+        assert res_sim.json()["action"] == "send"
+        assert res_sim.json()["intent_type"] == "LINK_REQUEST"
+
+        res_spin = await client.post(
+            "/api/tools/spintax-preview",
+            json={"template": "{call}好{ending}", "count": 3},
+        )
+        assert res_spin.status_code == 200
+        assert len(res_spin.json()["samples"]) == 3
+
+        res_ai_missing = await client.post(
+            "/api/tools/test-ai",
+            json={"ai_base_url": "https://api.openai.com/v1", "ai_api_key": "", "ai_model": "gpt-4o-mini"},
+        )
+        assert res_ai_missing.status_code == 200
+        assert not res_ai_missing.json()["ok"]
+        assert "API Key" in res_ai_missing.json()["message"]
+
+        # Spawn virtual device and test automated publish API + linked NoteLinkMapping creation
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            await _assert_virtual_api_flow(client, isolated_db, v_udid)
+        finally:
+            await publish_manager.user_sim.stop_all()
+            await worker_registry.stop_device(v_udid)
+            await device_manager.remove_virtual_device(v_udid)
+
+
+async def _assert_virtual_api_flow(client: AsyncClient, isolated_db, v_udid: str) -> None:
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (210, 180, 150)).save(buf, format="JPEG")
+        b64_img = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        res_pub = await client.post(
+            "/api/publish",
+            json={
+                "device_udid": v_udid,
+                "title": "法式焦糖针织穿搭",
+                "content": "秋日氛围感满分",
+                "tags": ["AI穿搭", "法式穿搭"],
+                "images": [b64_img],
+                "mode": "publish",
+                "mark_ai_content": True,
+                "link_mapping": {
+                    "item_keywords": "针织衫,半身裙",
+                    "reply_template": "{call}，同款针织衫在主页橱窗哦{ending}",
+                },
+            },
+        )
+        assert res_pub.status_code == 200
+        task_id = res_pub.json()["task_ids"][0]
+
+        # Start reply worker first to verify publish cleanly pauses & resumes running worker
+        res_start = await client.post(f"/api/devices/{v_udid}/worker/start")
+        assert res_start.status_code == 200
+        assert worker_registry.workers[v_udid].is_running
+        await publish_manager._execute_task(task_id)
+        assert worker_registry.workers[v_udid].is_running
+
+        # Configure short stay window and verify simulated normal-user browse on recent published note
+        res_set = await client.patch(
+            "/api/settings",
+            json={
+                "recent_publish_browse_enabled": True,
+                "recent_publish_window_minutes": 10,
+                "recent_publish_browse_target": 2,
+                "recent_publish_min_stay_sec": 1,
+                "recent_publish_max_stay_sec": 2,
+            },
+        )
+        assert res_set.status_code == 200
+
+        res_browse = await client.post(f"/api/publish/tasks/{task_id}/browse?wait=true")
+        assert res_browse.status_code == 200
+        runs = res_browse.json()["runs"]
+        assert len(runs) == 1
+        assert runs[0]["status"] == "completed"
+        assert runs[0]["image_swipes"] >= 1
+        assert runs[0]["content_scrolls"] >= 2
+        assert worker_registry.workers[v_udid].is_running
+        assert len(device_manager.get_runtime(v_udid).driver.browsed_notes) == 1
+
+        res_logs = await client.get(f"/api/publish/browse-logs?task_id={task_id}")
+        assert res_logs.status_code == 200
+        assert len(res_logs.json()) == 1
+
+        res_wave = await client.post("/api/publish/browse-recent?wait=true")
+        assert res_wave.status_code == 200
+
+        # Test user-specified duration free-browse start/status/stop with multi-creator & channel switching
+        res_free = await client.post(
+            "/api/browse/start",
+            json={
+                "udids": [v_udid],
+                "duration_seconds": 8,
+                "keyword": "",
+                "min_stay_sec": 1,
+                "max_stay_sec": 1,
+                "visit_creator_profiles": True,
+                "switch_content_modes": True,
+            },
+        )
+        assert res_free.status_code == 200
+        assert res_free.json()["sessions"][0]["duration_seconds"] == 8
+        sess = None
+        for _ in range(56):
+            await asyncio.sleep(0.25)
+            res_free_status = await client.get("/api/browse/status")
+            assert res_free_status.status_code == 200
+            sess = next(s for s in res_free_status.json() if s["udid"] == v_udid)
+            if not sess["running"]:
+                break
+        assert sess is not None and not sess["running"]
+        assert sess["notes_viewed"] >= 2
+        assert sess["creators_visited"] >= 1
+        assert sess["channel_switches"] >= 1
+        assert worker_registry.workers[v_udid].is_running
+
+        # Verify multi-keyword content switching + explicit stop mid-session works cleanly too
+        res_free2 = await client.post(
+            "/api/browse/start",
+            json={"udids": [v_udid], "duration_minutes": 1.0, "keyword": "穿搭,风衣"},
+        )
+        assert res_free2.status_code == 200
+        await asyncio.sleep(0.3)
+        res_stop2 = await client.post("/api/browse/stop", json={"udids": [v_udid]})
+        assert res_stop2.status_code == 200
+        assert not res_stop2.json()["sessions"][0]["running"]
+        assert worker_registry.workers[v_udid].is_running
+
+        await worker_registry.stop_device(v_udid)
+
+        res_task = await client.get(f"/api/publish/tasks/{task_id}")
+        assert res_task.status_code == 200
+        task_data = res_task.json()
+        assert task_data["status"] == "completed"
+        assert task_data["browse_count"] == 1
+        assert task_data["within_recent_window"] is True
+        assert task_data["source"] == "api"
+        assert task_data["mark_ai_content"] is True
+        assert len(task_data["media_urls"]) == 1
+        assert device_manager.get_runtime(v_udid).driver.published_notes[-1]["ai_declared"] == "true"
+
+        res_media = await client.get(task_data["media_urls"][0])
+        assert res_media.status_code == 200
+
+        res_api_list = await client.get("/api/publish/tasks?source=api")
+        assert res_api_list.status_code == 200
+        assert any(item["id"] == task_id for item in res_api_list.json())
+
+        res_retry = await client.post(f"/api/publish/tasks/{task_id}/retry")
+        assert res_retry.status_code == 200
+        assert (await client.get(f"/api/publish/tasks/{task_id}")).json()["status"] == "queued"
+
+        res_patch = await client.patch(
+            f"/api/publish/tasks/{task_id}",
+            json={"tags": ["AI穿搭", "法式针织", "显白"]},
+        )
+        assert res_patch.status_code == 200
+        assert "显白" in res_patch.json()["tags"]
+
+        res_del = await client.delete(f"/api/publish/tasks/{task_id}")
+        assert res_del.status_code == 200
+
+        res_html_doc = await client.get("/api-docs")
+        assert res_html_doc.status_code == 200
+        assert "POST /api/publish" in res_html_doc.text
+
+        res_md_doc = await client.get("/api-docs.md")
+        assert res_md_doc.status_code == 200
+        assert "mark_ai_content" in res_md_doc.text
+
+        async with isolated_db() as session:
+            mapping = (
+                await session.execute(
+                    select(NoteLinkMapping).where(NoteLinkMapping.note_title_keyword == "法式焦糖针织穿搭")
+                )
+            ).scalars().first()
+            assert mapping is not None
+            assert "针织衫" in mapping.item_keywords
+
+
+@pytest.mark.asyncio
+async def test_recent_publish_window_and_viewer_selection(isolated_db):
+    from datetime import datetime, timedelta, timezone
+    from backend.models.orm import AppSetting, PublishTask
+
+    u_pub = await device_manager.spawn_virtual_device(alias="发布机")
+    u_other = await device_manager.spawn_virtual_device(alias="浏览机")
+    try:
+        now = datetime.now(timezone.utc)
+        async with db_mod.get_session() as db:
+            t_recent = PublishTask(
+                device_udid=u_pub,
+                title="5分钟前刚发的穿搭",
+                content="正文",
+                mode="publish",
+                status="completed",
+                completed_at=now - timedelta(minutes=5),
+            )
+            t_old = PublishTask(
+                device_udid=u_pub,
+                title="15分钟前发的穿搭",
+                content="正文",
+                mode="publish",
+                status="completed",
+                completed_at=now - timedelta(minutes=15),
+            )
+            t_draft = PublishTask(
+                device_udid=u_pub,
+                title="2分钟前存的草稿",
+                content="正文",
+                mode="draft",
+                status="completed",
+                completed_at=now - timedelta(minutes=2),
+            )
+            db.add_all([t_recent, t_old, t_draft])
+            await db.commit()
+            await db.refresh(t_recent)
+
+            recent_list = await publish_manager.browser.list_recent_published_tasks(db, 10)
+            titles = [t.title for t in recent_list]
+            assert "5分钟前刚发的穿搭" in titles
+            assert "15分钟前发的穿搭" not in titles
+            assert "2分钟前存的草稿" not in titles
+
+            setting = await db.get(AppSetting, 1)
+            picked = await publish_manager.browser._pick_viewer_for_task(db, t_recent, setting, min_settle_sec=15)
+            assert picked == u_other
+
+        await device_manager.remove_virtual_device(u_other)
+        u_other = ""
+        async with db_mod.get_session() as db:
+            setting = await db.get(AppSetting, 1)
+            picked_single = await publish_manager.browser._pick_viewer_for_task(db, t_recent, setting, min_settle_sec=15)
+            assert picked_single == u_pub
+    finally:
+        if u_other:
+            await device_manager.remove_virtual_device(u_other)
+        await device_manager.remove_virtual_device(u_pub)
+
+
+@pytest.mark.asyncio
+async def test_interactions_parser_sync_and_manual_reply(isolated_db):
+    from backend.automation.ocr_perception import OCRBlock, parse_comment_notifications
+
+    sample_blocks = [
+        OCRBlock(text="收到的评论和©", x=0.35, y=0.06, w=0.30, h=0.03),
+        OCRBlock(text="脑力训练营", x=0.14, y=0.12, w=0.20, h=0.025),
+        OCRBlock(text="（你的粉丝", x=0.34, y=0.12, w=0.12, h=0.025),
+        OCRBlock(text="评论了你的笔记 刚刚", x=0.15, y=0.15, w=0.28, h=0.02),
+        OCRBlock(text="@点点 ai这套衣服有购买链接吗", x=0.15, y=0.17, w=0.50, h=0.025),
+        OCRBlock(text="② 回复", x=0.18, y=0.22, w=0.10, h=0.025),
+        OCRBlock(text="⑦赞", x=0.36, y=0.22, w=0.08, h=0.025),
+        OCRBlock(text="HERMAN", x=0.14, y=0.82, w=0.14, h=0.025),
+        OCRBlock(text="评论了你的笔记 2分钟前", x=0.15, y=0.85, w=0.34, h=0.02),
+        OCRBlock(text="@点点 ai 这穿搭适合温度是多少", x=0.15, y=0.87, w=0.50, h=0.025),
+        OCRBlock(text="① 回复", x=0.18, y=0.91, w=0.10, h=0.025),
+        OCRBlock(text="⑦赞", x=0.36, y=0.91, w=0.08, h=0.025),
+    ]
+    parsed = parse_comment_notifications(sample_blocks)
+    assert len(parsed) == 2
+    assert parsed[0].user_name == "脑力训练营"
+    assert "购买链接" in parsed[0].comment_text
+    assert parsed[0].reply_btn is not None and parsed[0].like_btn is not None
+    assert parsed[1].user_name == "HERMAN"
+    assert "温度" in parsed[1].comment_text
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            vdev = device_manager.get_runtime(v_udid).driver
+            # Start from HOME_FEED (NOT comment inbox) to prove sync auto-navigates: 首页 -> 消息 -> 评论和@
+            vdev.scene = "XHS_HOME_FEED"
+            res_sync = await client.post("/api/interactions/sync", json={"device_udid": v_udid})
+            assert res_sync.status_code == 200
+            assert res_sync.json()["scene"] == "XHS_COMMENT_NOTIFICATIONS"
+            assert res_sync.json()["new_count"] >= 1
+
+            res_devs = await client.get("/api/devices")
+            assert res_devs.status_code == 200
+            dev_info = next(d for d in res_devs.json() if d["udid"] == v_udid)
+            assert dev_info["current_scene"] == "收到的评论和@"
+            assert dev_info["last_scan_summary"]
+
+            res_notes = await client.get("/api/interactions/notes")
+            assert res_notes.status_code == 200
+            groups = res_notes.json()
+            assert len(groups) == 1
+            first_item = groups[0]["items"][-1]
+            rec_id = first_item["id"]
+
+            res_draft = await client.post(f"/api/interactions/{rec_id}/ai-draft")
+            assert res_draft.status_code == 200
+            assert res_draft.json()["reply_text"]
+
+            res_reply = await client.post(
+                f"/api/interactions/{rec_id}/reply",
+                json={"reply_text": "宝子这套在主页橱窗置顶第一位哦~", "execute_on_phone": True},
+            )
+            assert res_reply.status_code == 200
+
+            res_after = await client.get("/api/interactions/notes?status=sent")
+            assert res_after.status_code == 200
+            assert res_after.json()[0]["sent_count"] >= 1
+        finally:
+            await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_daily_rhythm_curfew_golden_slots_and_avg_cap(isolated_db) -> None:
+    from datetime import datetime, timedelta, timezone
+    from backend.automation.daily_rhythm import (
+        assign_golden_publish_time,
+        is_in_time_window,
+        pick_adaptive_browse_seconds,
+        to_local,
+    )
+    from backend.models.orm import AppSetting, PublishTask
+
+    # 1. Curfew checks (00:00~10:00)
+    assert is_in_time_window("00:00", "00:00", "10:00") is True
+    assert is_in_time_window("09:59", "00:00", "10:00") is True
+    assert is_in_time_window("10:00", "00:00", "10:00") is False
+    assert is_in_time_window("12:30", "00:00", "10:00") is False
+    assert is_in_time_window("23:30", "23:00", "08:00") is True
+
+    # 2. Golden slots (2/day cap) + next-day rollover
+    tz = datetime.now().astimezone().tzinfo
+    setting = AppSetting(
+        id=1,
+        daily_rhythm_enabled=True,
+        curfew_start="00:00",
+        curfew_end="10:00",
+        daily_publish_limit=2,
+        golden_slot_1_start="12:05",
+        golden_slot_1_end="13:15",
+        golden_slot_2_start="18:45",
+        golden_slot_2_end="20:30",
+        browse_min_minutes=4,
+        browse_max_minutes=10,
+    )
+    today_local = datetime.now().astimezone().replace(second=0, microsecond=0)
+    morning_1030 = today_local.replace(hour=10, minute=30)
+    t1_utc = assign_golden_publish_time(morning_1030, setting, [])
+    t1_loc = to_local(t1_utc)
+    assert t1_loc.date() == morning_1030.date()
+    assert 12 <= t1_loc.hour <= 13
+
+    t2_utc = assign_golden_publish_time(morning_1030, setting, [t1_loc])
+    t2_loc = to_local(t2_utc)
+    assert t2_loc.date() == morning_1030.date()
+    assert 18 <= t2_loc.hour <= 20
+
+    # 3rd task hits daily_publish_limit=2 -> deferred to tomorrow slot 1
+    t3_utc = assign_golden_publish_time(morning_1030, setting, [t1_loc, t2_loc])
+    t3_loc = to_local(t3_utc)
+    assert t3_loc.date() == morning_1030.date() + timedelta(days=1)
+    assert 12 <= t3_loc.hour <= 13
+
+    # 3. Adaptive browse durations: cumulative average <= 10 minutes (600s)
+    past_sec: list[int] = [600]  # Even if an earlier session hit 10m
+    for _ in range(5):
+        sec = pick_adaptive_browse_seconds(setting, past_sec)
+        assert 240 <= sec <= 600
+        past_sec.append(sec)
+    assert (sum(past_sec) / len(past_sec)) <= 600.0
+
+    # 4. Coordinator state machine + HTTP /api/rhythm/status
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_status = await client.get("/api/rhythm/status")
+        assert res_status.status_code == 200
+        body = res_status.json()
+        assert body["curfew_start"] == "00:00"
+        assert body["curfew_end"] == "10:00"
+        assert body["daily_publish_limit"] == 2
+        assert len(body["golden_slots"]) == 2
+
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            rt = device_manager.get_runtime(v_udid)
+            assert rt is not None
+
+            # A. During 03:30 curfew -> must enter curfew_sleep and NEVER start browsing
+            curfew_dt = today_local.replace(hour=3, minute=30)
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=setting,
+                now_local=curfew_dt,
+                pub_rows=[],
+                log_rows=[],
+            )
+            plan = publish_manager.rhythm.plans[v_udid]
+            assert plan.stage == "curfew_sleep"
+            assert "严禁打开小红书" in plan.note
+
+            # B. Inside golden publish slot 12:30 with queued publish -> wait BEFORE browsing
+            golden_dt = today_local.replace(hour=12, minute=30)
+            queued_pub = PublishTask(
+                id=9001,
+                device_udid=v_udid,
+                title="冬日穿搭黄金时段发布",
+                content="测试发布优先于刷视频",
+                status="queued",
+                scheduled_at=golden_dt.astimezone(timezone.utc),
+            )
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=setting,
+                now_local=golden_dt,
+                pub_rows=[queued_pub],
+                log_rows=[],
+            )
+            assert plan.stage == "waiting_publish"
+
+            # C. Publish completes -> now triggers post_publish_browsing!
+            completed_pub = PublishTask(
+                id=9001,
+                device_udid=v_udid,
+                title="冬日穿搭黄金时段发布",
+                content="测试发布完成",
+                status="completed",
+                scheduled_at=golden_dt.astimezone(timezone.utc),
+                completed_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+            )
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=setting,
+                now_local=golden_dt,
+                pub_rows=[completed_pub],
+                log_rows=[],
+            )
+            assert plan.stage == "post_publish_browsing"
+            assert plan.active_browse_type == "post_publish_browse"
+
+            # Stop session and tick again -> exits to desktop ("resting") + logs RhythmSessionLog
+            await publish_manager.user_sim.stop_sessions([v_udid], wait_cleanup=True)
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=setting,
+                now_local=golden_dt,
+                pub_rows=[completed_pub],
+                log_rows=[],
+            )
+            assert plan.stage == "resting"
+            res_after = await client.get("/api/rhythm/status")
+            assert res_after.status_code == 200
+            assert len(res_after.json()["logs"]) >= 1
+        finally:
+            await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_browse_rules_search_and_category_execution(isolated_db) -> None:
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Seeded defaults exist
+        res_list = await client.get("/api/browse-rules")
+        assert res_list.status_code == 200
+        assert len(res_list.json()) >= 2
+
+        # 2. Create custom search rule with tab filter ("图文")
+        res_create = await client.post(
+            "/api/browse-rules",
+            json={
+                "name": "美拉德风衣搜图文规则",
+                "rule_mode": "search",
+                "search_keywords": "美拉德风衣,秋冬叠穿",
+                "search_tab": "图文",
+                "target_channel": "发现",
+                "content_category": "穿搭",
+                "match_keywords": "风衣",
+                "duration_minutes": 1,
+                "min_stay_sec": 1,
+                "max_stay_sec": 1,
+                "visit_creator_profiles": False,
+                "switch_content_modes": True,
+                "weight": 150,
+                "use_in_auto_rhythm": True,
+                "enabled": True,
+            },
+        )
+        assert res_create.status_code == 200
+        rule_id = res_create.json()["id"]
+
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            vdev = device_manager.get_runtime(v_udid).driver
+
+            # 3. Execute saved search rule for 4 seconds -> sets search query + search_tab ("图文")
+            res_run = await client.post(
+                f"/api/browse-rules/{rule_id}/run",
+                json={"udids": [v_udid], "duration_seconds": 4, "auto_resume_worker": False},
+            )
+            assert res_run.status_code == 200
+            assert res_run.json()["rule"]["hit_count"] == 1
+            assert res_run.json()["sessions"][0]["rule_mode"] == "search"
+
+            sess = None
+            for _ in range(30):
+                await asyncio.sleep(0.25)
+                res_st = await client.get("/api/browse/status")
+                sess = next(s for s in res_st.json() if s["udid"] == v_udid)
+                if not sess["running"]:
+                    break
+            assert sess is not None and not sess["running"]
+            assert vdev.search_tab == "图文"
+            assert vdev.search_query in ("美拉德风衣", "秋冬叠穿")
+            assert sess["notes_viewed"] >= 1
+
+            # 4. Run inline discover_category mode ("美妆") -> taps category chip "美妆"
+            res_cat = await client.post(
+                "/api/browse/start",
+                json={
+                    "udids": [v_udid],
+                    "rule_mode": "discover_category",
+                    "content_category": "美妆",
+                    "match_keywords": "大衣,显瘦",
+                    "duration_seconds": 4,
+                    "min_stay_sec": 1,
+                    "max_stay_sec": 1,
+                    "visit_creator_profiles": False,
+                    "switch_content_modes": False,
+                    "auto_resume_worker": False,
+                },
+            )
+            assert res_cat.status_code == 200
+            for _ in range(30):
+                await asyncio.sleep(0.25)
+                res_st2 = await client.get("/api/browse/status")
+                s2 = next(s for s in res_st2.json() if s["udid"] == v_udid)
+                if not s2["running"]:
+                    break
+            assert vdev.home_category == "美妆"
+
+            # 5. Update & Delete rule
+            res_patch = await client.patch(
+                f"/api/browse-rules/{rule_id}",
+                json={
+                    "name": "美拉德风衣搜图文规则-v2",
+                    "rule_mode": "search",
+                    "search_keywords": "美拉德风衣",
+                    "search_tab": "最新",
+                    "target_channel": "发现",
+                    "content_category": "穿搭",
+                    "match_keywords": "风衣",
+                    "duration_minutes": 5,
+                    "min_stay_sec": 8,
+                    "max_stay_sec": 18,
+                    "visit_creator_profiles": True,
+                    "switch_content_modes": True,
+                    "weight": 160,
+                    "use_in_auto_rhythm": True,
+                    "enabled": True,
+                },
+            )
+            assert res_patch.status_code == 200
+            assert res_patch.json()["rule"]["search_tab"] == "最新"
+
+            res_del = await client.delete(f"/api/browse-rules/{rule_id}")
+            assert res_del.status_code == 200
+        finally:
+            await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_antibot_hardening_persistence_and_fragment_inbox(isolated_db) -> None:
+    from datetime import datetime, timedelta, timezone
+    from backend.automation.daily_rhythm import DailyRhythmCoordinator, effective_curfew_bounds
+    from backend.models.orm import AppSetting, DeviceRhythmState
+
+    tz = datetime.now().astimezone().tzinfo
+    s = AppSetting(
+        id=1,
+        daily_rhythm_enabled=True,
+        curfew_start="00:00",
+        curfew_end="10:00",
+        weekend_offset_minutes=45,
+        cold_exit_probability_pct=100,
+        fragment_reply_in_rhythm=True,
+        multi_device_stagger_minutes=20,
+        humanize_typing_enabled=True,
+        browse_min_minutes=4,
+        browse_max_minutes=10,
+        rest_min_minutes=45,
+        rest_max_minutes=90,
+    )
+
+    # 1. Weekend morning extension
+    friday = datetime(2026, 11, 27, 9, 30, tzinfo=tz)  # Friday
+    saturday = datetime(2026, 11, 28, 10, 20, tzinfo=tz)  # Saturday
+    assert effective_curfew_bounds(friday, s) == ("00:00", "10:00")
+    assert effective_curfew_bounds(saturday, s) == ("00:00", "10:45")
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 2. Settings round-trip for anti-bot controls
+        res_patch = await client.patch(
+            "/api/settings",
+            json={
+                "cold_exit_probability_pct": 100,
+                "weekend_offset_minutes": 45,
+                "fragment_reply_in_rhythm": True,
+                "multi_device_stagger_minutes": 25,
+                "humanize_typing_enabled": True,
+            },
+        )
+        assert res_patch.status_code == 200
+        res_get = await client.get("/api/settings")
+        assert res_get.status_code == 200
+        cfg = res_get.json()
+        assert cfg["cold_exit_probability_pct"] == 100
+        assert cfg["weekend_offset_minutes"] == 45
+        assert cfg["multi_device_stagger_minutes"] == 25
+
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            rt = device_manager.get_runtime(v_udid)
+            assert rt is not None
+            vdev = rt.driver
+
+            # 3. input_text default avoids forcing iOS clipboard overwrite
+            await vdev.input_text("AI穿搭风衣", submit=True, humanize=True, allow_pasteboard=False)
+            assert vdev.pasteboard_writes == 0
+
+            # 4. Curfew cold termination + DeviceRhythmState persistence
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=s,
+                now_local=datetime(2026, 11, 27, 2, 15, tzinfo=tz),
+                pub_rows=[],
+                log_rows=[],
+            )
+            assert vdev.cold_closed is True
+
+            # 5. Daytime browse finish -> fragmented inbox pass -> cold exit -> persistence survives restart
+            await publish_manager.user_sim.start_sessions(
+                udids=[v_udid],
+                duration_seconds=3,
+                keyword="AI穿搭",
+                min_stay_sec=1,
+                max_stay_sec=1,
+                visit_creator_profiles=False,
+                switch_content_modes=False,
+                auto_resume_worker=False,
+            )
+            await asyncio.sleep(0.3)
+            await publish_manager.user_sim.stop_sessions([v_udid], wait_cleanup=True)
+            vdev.cold_closed = False
+            plan = publish_manager.rhythm._plan_for(v_udid)
+            plan.active_browse_type = "free_browse"
+            plan.active_browse_started_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=s,
+                now_local=datetime(2026, 11, 27, 15, 0, tzinfo=tz),
+                pub_rows=[],
+                log_rows=[],
+                device_index=1,
+            )
+            assert plan.stage == "resting"
+            assert vdev.cold_closed is True
+            saved_next_open = plan.next_open_at
+            assert saved_next_open is not None
+
+            # Simulate server restart with a brand-new DailyRhythmCoordinator hydrating from SQLite
+            fresh_rhythm = DailyRhythmCoordinator(
+                device_manager, worker_registry, publish_manager.user_sim, publish_manager._lock_for
+            )
+            await fresh_rhythm._hydrate_plans_from_db([v_udid])
+            restored = fresh_rhythm.plans.get(v_udid)
+            assert restored is not None
+            assert restored.stage == "resting"
+            assert restored.next_open_at is not None
+            assert abs((restored.next_open_at - saved_next_open).total_seconds()) < 2.0
+        finally:
+            await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_comment_reply_antiban_likeonly_similarity_and_cooldown(isolated_db) -> None:
+    from backend.models.orm import AppSetting, IntentRule, RepliedRecord
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Configure strict comment anti-risk settings
+        res_cfg = await client.patch(
+            "/api/settings",
+            json={
+                "praise_like_only_pct": 100,
+                "reply_dedup_similarity_pct": 65,
+                "risk_cooldown_minutes": 120,
+                "comment_detail_entry_pct": 35,
+                "public_comment_block_offplatform": True,
+            },
+        )
+        assert res_cfg.status_code == 200
+
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            async with db_mod.get_session() as db:
+                dev = await db.get(Device, v_udid)
+                setting = await db.get(AppSetting, 1)
+                assert dev is not None and setting is not None
+
+                # 1. Pure non-question praise -> returns like_only instead of posting text
+                dec_praise = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="秋日穿搭",
+                    user_name="纯夸路人",
+                    comment_text="太好看绝美了！！",
+                    check_dedup=False,
+                )
+                assert dec_praise.action == "like_only"
+
+                # 2. Genuine question inside PRAISE_CHAT STILL gets answered ("160能穿吗")
+                dec_q = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="秋日穿搭",
+                    user_name="提问路人",
+                    comment_text="好好看请问160能穿吗？",
+                    check_dedup=False,
+                )
+                assert dec_q.action == "send"
+
+                # 3. Off-platform diversion words blocked on public comment channel
+                bad_rule = IntentRule(
+                    name="违规测试规则",
+                    intent_type="PRAISE_CHAT",
+                    keywords="暗号测试",
+                    template="宝子加vx看详情哦",
+                    like_comment=False,
+                    priority=1,
+                    enabled=True,
+                )
+                db.add(bad_rule)
+                await db.commit()
+
+                dec_off = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="秋日穿搭",
+                    user_name="路人C",
+                    comment_text="暗号测试请问有吗",
+                    check_dedup=False,
+                )
+                assert dec_off.action == "needs_human"
+                await db.delete(bad_rule)
+
+                # 4. Similarity guard triggers variation vs previous sent replies
+                fixed_rule = IntentRule(
+                    name="固定文案查重测试",
+                    intent_type="AI_TOOL_QUERY",
+                    keywords="查重指令",
+                    template="这是AI穿搭生成灵感图哦",
+                    like_comment=True,
+                    priority=2,
+                    enabled=True,
+                )
+                db.add(fixed_rule)
+                db.add(
+                    RepliedRecord(
+                        device_udid=v_udid,
+                        channel="comment",
+                        note_fingerprint="fp1",
+                        note_title="秋日穿搭",
+                        user_name="历史粉丝",
+                        comment_hash="h1",
+                        comment_text="查重指令历史",
+                        intent_type="AI_TOOL_QUERY",
+                        reply_text="这是AI穿搭生成灵感图哦",
+                        match_source="rule",
+                        status="sent",
+                    )
+                )
+                await db.commit()
+
+                dec_sim = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="秋日穿搭",
+                    user_name="新粉丝",
+                    comment_text="查重指令新问题",
+                    check_dedup=False,
+                )
+                assert dec_sim.action == "send"
+                assert dec_sim.reply_text != "这是AI穿搭生成灵感图哦"
+                await db.delete(fixed_rule)
+                await db.commit()
+
+                # 5. Failure cooldown auto-locks worker and API clear-cooldown unlocks it
+                worker = worker_registry.get_or_create(v_udid)
+                await worker._trigger_risk_cooldown(setting, dev, "小红书提示：操作过于频繁")
+                ok_limit, msg_limit = await worker._check_rate_limits(setting)
+                assert not ok_limit
+                assert "静默冷却" in msg_limit
+
+            res_clear = await client.post(f"/api/devices/{v_udid}/worker/clear-cooldown")
+            assert res_clear.status_code == 200
+            ok_after, _ = await worker._check_rate_limits(setting)
+            assert ok_after
+        finally:
+            await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_publish_antiban_perturb_dedup_compliance_and_tags(isolated_db) -> None:
+    from PIL import ImageDraw
+    from backend.automation.publisher import _compute_dhash, _hamming_distance, _prepare_publish_tags
+
+    # 1. Tag shuffling preserves primary tag[0], deduplicates, and caps at 8 tags
+    prepared = _prepare_publish_tags(
+        ["#核心AI穿搭", "美拉德风衣", "小个子穿搭", "风衣", "显瘦", "日常", "通勤", "早秋", "ootd", "多标签"],
+        shuffle_tags=True,
+    )
+    assert prepared[0] == "核心AI穿搭"
+    assert len(prepared) == 8
+
+    # 2. Build a textured 160x160 test image (non-flat so real dHash applies)
+    img = Image.new("RGB", (160, 160), (240, 225, 210))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 25, 95, 130], fill=(110, 75, 55))
+    draw.ellipse([75, 40, 145, 120], fill=(180, 130, 95))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+    textured_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    assert len(_compute_dhash(img)) == 16
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 3. Settings round-trip for publish anti-risk flags
+        res_set = await client.patch(
+            "/api/settings",
+            json={
+                "publish_media_perturb_enabled": True,
+                "publish_media_dedup_enabled": True,
+                "publish_precheck_enabled": True,
+                "publish_pre_warmup_enabled": True,
+                "publish_shuffle_tags": True,
+            },
+        )
+        assert res_set.status_code == 200
+
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            # 4. Compliance pre-check blocks prohibited/off-platform cues in publish mode
+            res_bad = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": v_udid,
+                    "title": "全网最低价穿搭分享",
+                    "content": "喜欢加vx看详情",
+                    "tags": ["AI穿搭"],
+                    "images": [textured_b64],
+                    "mode": "publish",
+                    "respect_golden_window": False,
+                },
+            )
+            assert res_bad.status_code == 400
+            assert "发布合规预检拦截" in res_bad.json()["detail"]
+
+            # 5. Clean publish succeeds and saves dHash + perturbed JPEG
+            res_ok = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": v_udid,
+                    "title": "秋日美拉德大衣日常分享",
+                    "content": "温暖又显瘦的一身日常搭配灵感",
+                    "tags": ["AI穿搭", "美拉德穿搭"],
+                    "images": [textured_b64],
+                    "mode": "publish",
+                    "respect_golden_window": False,
+                },
+            )
+            assert res_ok.status_code == 200
+
+            # 6. Duplicate/similar image pushed again in publish mode is blocked by dHash dedup
+            res_dup = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": v_udid,
+                    "title": "换个标题重发同一套图",
+                    "content": "再来一次相同构图测试",
+                    "tags": ["AI穿搭"],
+                    "images": [textured_b64],
+                    "mode": "publish",
+                    "respect_golden_window": False,
+                },
+            )
+            assert res_dup.status_code == 400
+            assert "图片指纹去重拦截" in res_dup.json()["detail"]
+
+            # 7. Draft mode bypasses hard block cleanly for manual inspection
+            res_draft = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": v_udid,
+                    "title": "草稿箱测试保存",
+                    "content": "先存草稿查看排版",
+                    "tags": ["AI穿搭"],
+                    "images": [textured_b64],
+                    "mode": "draft",
+                },
+            )
+            assert res_draft.status_code == 200
+        finally:
+            await device_manager.remove_virtual_device(v_udid)
