@@ -64,6 +64,7 @@ class BrowseSessionState:
     match_keywords: str = ""
     keywords_pool: list[str] = field(default_factory=list)
     match_pool: list[str] = field(default_factory=list)
+    is_manual: bool = False
     running: bool = True
     notes_viewed: int = 0
     creators_visited: int = 0
@@ -78,6 +79,7 @@ class BrowseSessionState:
         return {
             "udid": self.udid,
             "running": self.running,
+            "is_manual": self.is_manual,
             "rule_id": self.rule_id,
             "rule_name": self.rule_name,
             "rule_mode": self.rule_mode,
@@ -131,6 +133,7 @@ class FreeBrowseSimulator:
         visit_creator_profiles: bool = True,
         switch_content_modes: bool = True,
         auto_resume_worker: bool = True,
+        is_manual: bool = False,
         rule_id: int | None = None,
         rule_name: str = "",
         rule_mode: str = "mixed",
@@ -192,6 +195,7 @@ class FreeBrowseSimulator:
                 visit_creator_profiles=visit_creator_profiles,
                 switch_content_modes=switch_content_modes,
                 auto_resume_worker=auto_resume_worker,
+                is_manual=is_manual,
                 started_at=now,
                 ends_at=ends,
                 deadline_monotonic=time.monotonic() + float(duration_seconds),
@@ -211,6 +215,7 @@ class FreeBrowseSimulator:
         udids: list[str] | None = None,
         duration_seconds: int | None = None,
         auto_resume_worker: bool = True,
+        is_manual: bool = True,
     ) -> tuple[list[dict[str, Any]], BrowseRule]:
         async with get_session() as db:
             rule = await db.get(BrowseRule, rule_id)
@@ -230,6 +235,7 @@ class FreeBrowseSimulator:
             visit_creator_profiles=bool(rule.visit_creator_profiles),
             switch_content_modes=bool(rule.switch_content_modes),
             auto_resume_worker=auto_resume_worker,
+            is_manual=is_manual,
             rule_id=rule.id,
             rule_name=rule.name,
             rule_mode=rule.rule_mode or "search",
@@ -537,7 +543,7 @@ class FreeBrowseSimulator:
 
         seen_snippets: set[str] = set()
         last_switch_notes = 0
-        next_switch_delta = 2 if isinstance(rt.driver, VirtualDeviceSession) else random.randint(1, 3)
+        next_switch_delta = 1 if isinstance(rt.driver, VirtualDeviceSession) else random.randint(1, 3)
 
         async with self._lock_for(udid):
             existing_worker = self.workers.workers.get(udid)

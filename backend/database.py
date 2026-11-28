@@ -18,7 +18,7 @@ from backend.models.orm import (
     SafeWordReplacement,
 )
 
-engine = create_async_engine(DATABASE_URL, echo=False, future=True)
+engine = create_async_engine(DATABASE_URL, echo=False, future=True, connect_args={"timeout": 30})
 async_session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
@@ -35,6 +35,8 @@ async def get_db() -> AsyncIterator[AsyncSession]:
 
 async def init_db() -> None:
     async with engine.begin() as conn:
+        await conn.execute(text("PRAGMA journal_mode=WAL"))
+        await conn.execute(text("PRAGMA busy_timeout=15000"))
         await conn.run_sync(Base.metadata.create_all)
         cols = (await conn.execute(text("PRAGMA table_info(publish_tasks)"))).fetchall()
         col_names = {c[1] for c in cols}

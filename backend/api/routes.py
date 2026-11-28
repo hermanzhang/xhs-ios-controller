@@ -20,7 +20,7 @@ from backend.automation.worker import WorkerRegistry
 from backend.config import DEFAULT_SPINTAX_VARS, PUBLISH_MEDIA_DIR, SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
-from backend.database import get_db
+from backend.database import get_db, get_session
 from backend.models.orm import (
     AppSetting,
     BrowseRule,
@@ -1147,6 +1147,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         dur_sec = body.duration_seconds
         if dur_sec is None and body.duration_minutes is not None:
             dur_sec = max(1, round(body.duration_minutes * 60))
+        curfew_hint = await _manual_curfew_hint()
         try:
             if body.rule_id is not None:
                 sessions, rule = await publisher.user_sim.start_from_rule(
@@ -1154,10 +1155,11 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                     udids=body.udids,
                     duration_seconds=dur_sec,
                     auto_resume_worker=body.auto_resume_worker,
+                    is_manual=True,
                 )
                 return {
                     "ok": True,
-                    "message": f"已按规则「{rule.name}」启动 {len(sessions)} 台设备模拟浏览",
+                    "message": f"已按规则「{rule.name}」启动 {len(sessions)} 台设备模拟浏览{curfew_hint}",
                     "sessions": sessions,
                 }
             final_dur = dur_sec if dur_sec is not None else 600
@@ -1170,6 +1172,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                 visit_creator_profiles=body.visit_creator_profiles,
                 switch_content_modes=body.switch_content_modes,
                 auto_resume_worker=body.auto_resume_worker,
+                is_manual=True,
                 rule_mode=body.rule_mode,
                 search_tab=body.search_tab,
                 target_channel=body.target_channel,
@@ -1182,11 +1185,24 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "ok": True,
-            "message": f"已启动 {len(sessions)} 台设备模拟真实用户浏览（设定时长 {final_dur} 秒）",
+            "message": f"已启动 {len(sessions)} 台设备模拟真实用户浏览（设定时长 {final_dur} 秒）{curfew_hint}",
             "sessions": sessions,
         }
 
     # --- Browse Rules (Search / Discover Category / Channel Presets) ---
+
+    async def _manual_curfew_hint() -> str:
+        from backend.automation.daily_rhythm import effective_curfew_bounds, is_in_time_window
+
+        async with get_session() as db:
+            setting = await db.get(AppSetting, 1) or AppSetting(id=1)
+        if not setting.daily_rhythm_enabled:
+            return ""
+        now_local = datetime.now().astimezone()
+        curfew_s, curfew_e = effective_curfew_bounds(now_local, setting)
+        if not is_in_time_window(now_local.strftime("%H:%M"), curfew_s, curfew_e):
+            return ""
+        return f"（当前在作息休眠/宵禁 {curfew_s}~{curfew_e}，已按人工命令放行不被打断）"
 
     def _serialize_browse_rule(r: BrowseRule) -> dict[str, Any]:
         return {
@@ -1249,15 +1265,18 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
 
     @router.post("/browse-rules/{rule_id}/run")
     async def run_browse_rule(
-        rule_id: int, body: BrowseRuleRunRequest | None = Body(default=None)
+        rule_id: int,
+        body: BrowseRuleRunRequest | None = Body(default=None),
     ) -> dict[str, Any]:
         req = body or BrowseRuleRunRequest()
+        curfew_hint = await _manual_curfew_hint()
         try:
             sessions, rule = await publisher.user_sim.start_from_rule(
                 rule_id,
                 udids=req.udids,
                 duration_seconds=req.duration_seconds,
                 auto_resume_worker=req.auto_resume_worker,
+                is_manual=True,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1265,7 +1284,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "ok": True,
-            "message": f"已按规则「{rule.name}」在 {len(sessions)} 台设备启动模拟浏览",
+            "message": f"已按规则「{rule.name}」在 {len(sessions)} 台设备启动模拟浏览{curfew_hint}",
             "sessions": sessions,
             "rule": _serialize_browse_rule(rule),
         }

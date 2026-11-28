@@ -343,12 +343,22 @@ class DailyRhythmCoordinator:
 
         # 1. Strict Night Curfew Lock (00:00 ~ 10:00 + weekend offset) with cold terminate
         if is_in_time_window(now_hm, curfew_s, curfew_e):
+            sess = self.user_sim.sessions.get(udid)
+            if sess and sess.running:
+                if getattr(sess, "is_manual", False):
+                    # Explicit user manual trigger runs to completion without automatic curfew kill;
+                    # curfew_home_pressed stays False so next tick returns phone to sleep once it ends.
+                    plan.stage = "manual_browsing"
+                    plan.curfew_home_pressed = False
+                    plan.note = f"人工触发规则运行中（不受 {curfew_s}~{curfew_e} 自动宵禁打断）：{sess.message}"
+                    rt.monitor_stage = "browsing"
+                    rt.current_action = sess.message
+                    return
+                await self.user_sim.stop_sessions([udid], wait_cleanup=True)
+
             plan.stage = "curfew_sleep"
             plan.next_open_at = None
             plan.note = f"夜间宵禁时段 ({curfew_s}~{curfew_e})，严禁打开小红书（已清后台退回桌面）"
-            sess = self.user_sim.sessions.get(udid)
-            if sess and sess.running:
-                await self.user_sim.stop_sessions([udid], wait_cleanup=True)
             worker = self.workers.workers.get(udid)
             if worker and worker.is_running:
                 await self.workers.stop_device(udid, status="online", action_label=plan.note)

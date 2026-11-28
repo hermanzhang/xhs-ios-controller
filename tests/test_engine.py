@@ -24,7 +24,7 @@ from backend.services.spintax import apply_safe_words, render_spintax
 @pytest.fixture
 async def isolated_db(tmp_path, monkeypatch):
     test_db_url = f"sqlite+aiosqlite:///{tmp_path / 'test.db'}"
-    test_engine = create_async_engine(test_db_url, echo=False, future=True)
+    test_engine = create_async_engine(test_db_url, echo=False, future=True, connect_args={"timeout": 30})
     test_factory = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
     monkeypatch.setattr(db_mod, "engine", test_engine)
     monkeypatch.setattr(db_mod, "async_session_factory", test_factory)
@@ -553,6 +553,39 @@ async def test_daily_rhythm_curfew_golden_slots_and_avg_cap(isolated_db) -> None
             assert plan.stage == "curfew_sleep"
             assert "严禁打开小红书" in plan.note
 
+            # A2. Explicit manual rule execution overrides automatic curfew sleep and is NOT killed mid-run
+            rules = (await client.get("/api/browse-rules")).json()
+            assert len(rules) >= 1
+            res_manual_curfew = await client.post(
+                f"/api/browse-rules/{rules[0]['id']}/run",
+                json={"udids": [v_udid], "duration_seconds": 6, "auto_resume_worker": True},
+            )
+            assert res_manual_curfew.status_code == 200
+            assert res_manual_curfew.json()["sessions"][0]["is_manual"] is True
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=setting,
+                now_local=curfew_dt,
+                pub_rows=[],
+                log_rows=[],
+            )
+            assert plan.stage == "manual_browsing"
+            assert publish_manager.user_sim.sessions[v_udid].running is True
+
+            # Automatic (non-manual) browse session during curfew MUST still be terminated
+            publish_manager.user_sim.sessions[v_udid].is_manual = False
+            await publish_manager.rhythm._tick_device(
+                udid=v_udid,
+                rt=rt,
+                setting=setting,
+                now_local=curfew_dt,
+                pub_rows=[],
+                log_rows=[],
+            )
+            assert plan.stage == "curfew_sleep"
+            assert publish_manager.user_sim.sessions[v_udid].running is False
+
             # B. Inside golden publish slot 12:30 with queued publish -> wait BEFORE browsing
             golden_dt = today_local.replace(hour=12, minute=30)
             queued_pub = PublishTask(
@@ -609,6 +642,8 @@ async def test_daily_rhythm_curfew_golden_slots_and_avg_cap(isolated_db) -> None
             assert res_after.status_code == 200
             assert len(res_after.json()["logs"]) >= 1
         finally:
+            await publish_manager.user_sim.stop_all()
+            await worker_registry.stop_device(v_udid)
             await device_manager.remove_virtual_device(v_udid)
 
 

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Compass, Pencil, Play, Plus, Power, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { AlertTriangle, Compass, Pencil, Play, Plus, Power, RefreshCw, Search, Square, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { BrowseRuleItem, BrowseRuleMode, DeviceItem } from '../types';
+import { BrowseRuleItem, BrowseRuleMode, DailyRhythmStatus, DeviceItem, FreeBrowseSessionItem } from '../types';
 
 interface Props {
   devices: DeviceItem[];
@@ -58,11 +58,14 @@ const DEFAULT_FORM: RuleFormState = {
 
 export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) => {
   const [rules, setRules] = useState<BrowseRuleItem[]>([]);
+  const [sessions, setSessions] = useState<FreeBrowseSessionItem[]>([]);
+  const [rhythm, setRhythm] = useState<DailyRhythmStatus | null>(null);
   const [form, setForm] = useState<RuleFormState>(DEFAULT_FORM);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [targetUdid, setTargetUdid] = useState('');
   const [saving, setSaving] = useState(false);
   const [runningRuleId, setRunningRuleId] = useState<number | null>(null);
+  const [stoppingBrowse, setStoppingBrowse] = useState(false);
 
   const loadRules = useCallback(async () => {
     try {
@@ -73,9 +76,27 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
     }
   }, []);
 
+  const loadRuntimeState = useCallback(async () => {
+    const [sessRes, rhythmRes] = await Promise.allSettled([
+      apiFetch<FreeBrowseSessionItem[]>('/api/browse/status'),
+      apiFetch<DailyRhythmStatus>('/api/rhythm/status'),
+    ]);
+    if (sessRes.status === 'fulfilled') {
+      setSessions(sessRes.value);
+    }
+    if (rhythmRes.status === 'fulfilled') {
+      setRhythm(rhythmRes.value);
+    }
+  }, []);
+
   useEffect(() => {
     void loadRules();
-  }, [loadRules]);
+    void loadRuntimeState();
+    const timer = window.setInterval(() => {
+      void loadRuntimeState();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [loadRules, loadRuntimeState]);
 
   const resetForm = () => {
     setForm(DEFAULT_FORM);
@@ -160,16 +181,33 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
         method: 'POST',
         body: JSON.stringify({
           udids: targetUdid ? [targetUdid] : [],
-          auto_resume_worker: true,
+          auto_resume_worker: !(rhythm?.daily_rhythm_enabled && rhythm?.in_curfew),
         }),
       });
       notify(res.message);
-      await loadRules();
+      await Promise.all([loadRules(), loadRuntimeState()]);
       onChanged();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : '执行浏览规则失败');
     } finally {
       setRunningRuleId(null);
+    }
+  };
+
+  const stopBrowseNow = async () => {
+    setStoppingBrowse(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/browse/stop', {
+        method: 'POST',
+        body: JSON.stringify({ udids: targetUdid ? [targetUdid] : [] }),
+      });
+      notify(res.message);
+      await loadRuntimeState();
+      onChanged();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '停止模拟浏览失败');
+    } finally {
+      setStoppingBrowse(false);
     }
   };
 
@@ -218,11 +256,84 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
                 <option key={d.udid} value={d.udid}>{d.alias || d.name}</option>
               ))}
             </select>
-            <button type="button" className="btn btn-sm" onClick={() => void loadRules()}>
+            <button type="button" className="btn btn-sm" onClick={() => void Promise.all([loadRules(), loadRuntimeState()])}>
               <RefreshCw size={14} /> 刷新
             </button>
+            {sessions.some((s) => s.running) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ borderColor: 'var(--danger, #e11d48)', color: 'var(--danger, #e11d48)' }}
+                disabled={stoppingBrowse}
+                onClick={() => void stopBrowseNow()}
+              >
+                <Square size={13} /> {stoppingBrowse ? '停止中' : '停止浏览'}
+              </button>
+            )}
           </div>
         </div>
+
+        {rhythm?.daily_rhythm_enabled && rhythm.in_curfew && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              padding: '0.55rem 0.75rem',
+              borderRadius: '8px',
+              background: 'rgba(245, 158, 11, 0.12)',
+              border: '1px solid rgba(245, 158, 11, 0.35)',
+              fontSize: '0.84rem',
+              marginBlockEnd: '0.65rem',
+            }}
+          >
+            <AlertTriangle size={16} color="#d97706" style={{ flexShrink: 0 }} />
+            <span>
+              当前处于每日作息宵禁 / 周末延后唤醒时段（<strong>{rhythm.curfew_start}~{rhythm.effective_curfew_end || rhythm.curfew_end}</strong>）：自动后台巡航已休眠。在此页面手动点击「立即执行」会临时放行运行，不受自动宵禁打断。
+            </span>
+          </div>
+        )}
+
+        {sessions.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.35rem',
+              padding: '0.55rem 0.75rem',
+              borderRadius: '8px',
+              background: 'var(--bg-page)',
+              border: '1px solid var(--border)',
+              marginBlockEnd: '0.65rem',
+              fontSize: '0.84rem',
+            }}
+          >
+            {sessions.map((s) => {
+              const dev = devices.find((d) => d.udid === s.udid);
+              const label = dev?.alias || dev?.name || s.udid.slice(0, 8);
+              const mm = Math.floor((s.remaining_seconds || 0) / 60);
+              const ss = (s.remaining_seconds || 0) % 60;
+              const remStr = `${mm}:${String(ss).padStart(2, '0')}`;
+              return (
+                <div key={s.udid} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <span className="badge" style={{ background: s.running ? 'rgba(16, 185, 129, 0.16)' : undefined, color: s.running ? '#059669' : undefined }}>
+                      {s.running ? '运行中' : s.status}
+                    </span>
+                    <strong>{label}</strong>
+                    {s.rule_name && <span>· 规则「{s.rule_name}」</span>}
+                    {s.is_manual && <span className="badge">人工触发</span>}
+                    <span className="muted">{s.message}</span>
+                  </div>
+                  <div className="muted" style={{ fontSize: '0.8rem' }}>
+                    看 {s.notes_viewed} 篇 · 逛 {s.creators_visited || 0} 博主
+                    {s.running ? ` · 剩余 ${remStr}` : ''}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div className="table-wrapper" tabIndex={0} role="region" aria-label="浏览点击规则列表">
           <table>

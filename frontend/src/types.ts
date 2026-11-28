@@ -266,6 +266,7 @@ export interface BrowseRuleItem {
 export interface FreeBrowseSessionItem {
   udid: string;
   running: boolean;
+  is_manual?: boolean;
   rule_id?: number | null;
   rule_name?: string;
   rule_mode?: BrowseRuleMode;
@@ -317,6 +318,7 @@ export interface DailyRhythmStatus {
   in_curfew: boolean;
   curfew_start: string;
   curfew_end: string;
+  effective_curfew_end?: string;
   daily_publish_limit: number;
   published_or_queued_today: number;
   golden_slots: { name: string; start: string; end: string }[];
