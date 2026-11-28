@@ -1123,3 +1123,128 @@ async def test_publish_antiban_perturb_dedup_compliance_and_tags(isolated_db) ->
             assert res_draft.status_code == 200
         finally:
             await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_browse_rule_antidrift_verification_and_audit(isolated_db) -> None:
+    from backend.config import SCREENSHOT_DIR
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    created_shots: list[str] = []
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            vdev = device_manager.get_runtime(v_udid).driver
+
+            # 1. Horizontal scrolled category + first-screen ads + unexpected wrong-page drift
+            res_rule = await client.post(
+                "/api/browse-rules",
+                json={
+                    "name": "防跑偏健身闭环校验规则",
+                    "rule_mode": "discover_category",
+                    "target_channel": "发现",
+                    "content_category": "健身",
+                    "match_keywords": "显瘦,风衣,大衣",
+                    "duration_minutes": 1,
+                    "min_stay_sec": 1,
+                    "max_stay_sec": 1,
+                    "visit_creator_profiles": False,
+                    "switch_content_modes": False,
+                    "strict_match": False,
+                    "weight": 120,
+                    "use_in_auto_rhythm": True,
+                    "enabled": True,
+                },
+            )
+            assert res_rule.status_code == 200
+            rule_id = res_rule.json()["id"]
+
+            vdev.sim_extra_category = "健身"
+            vdev.sim_force_ad_first_screen = True
+            vdev.sim_drift_once_to_wrong_page = True
+
+            res_run = await client.post(
+                f"/api/browse-rules/{rule_id}/run",
+                json={"udids": [v_udid], "duration_seconds": 8, "auto_resume_worker": False},
+            )
+            assert res_run.status_code == 200
+            for _ in range(56):
+                await asyncio.sleep(0.25)
+                sess = next(s for s in (await client.get("/api/browse/status")).json() if s["udid"] == v_udid)
+                if not sess["running"]:
+                    break
+
+            assert vdev.sim_category_bar_scrolled is True
+            assert vdev.home_category == "健身"
+
+            audits = (await client.get(f"/api/browse-audits?rule_id={rule_id}")).json()
+            assert len(audits) == 1
+            a1 = audits[0]
+            created_shots.extend(a1["screenshot_urls"])
+            assert a1["target_verified"] is True
+            assert a1["ad_skipped_count"] >= 2
+            assert a1["drift_repairs_count"] >= 1
+            assert a1["matched_notes_count"] >= 1
+            assert a1["off_topic_notes_count"] == 0
+            assert a1["match_rate_pct"] == 100.0
+            assert len(a1["entries"]) >= 1
+            assert any(ev["kind"] == "drift_repaired" for ev in a1["timeline"])
+            assert any(ev["kind"] == "category_scroll_found" for ev in a1["timeline"])
+            assert len(a1["screenshot_urls"]) >= 1
+            res_img = await client.get(a1["screenshot_urls"][0])
+            assert res_img.status_code == 200
+
+            # 2. Strict match mode avoids blind fallback clicks when match_keywords never appear
+            vdev.sim_force_ad_first_screen = False
+            vdev.sim_drift_once_to_wrong_page = False
+            res_strict = await client.post(
+                "/api/browse-rules",
+                json={
+                    "name": "严格不盲点搜索规则",
+                    "rule_mode": "search",
+                    "search_keywords": "美拉德风衣",
+                    "search_tab": "图文",
+                    "match_keywords": "完全不会出现的无关词XYZ",
+                    "duration_minutes": 1,
+                    "min_stay_sec": 1,
+                    "max_stay_sec": 1,
+                    "visit_creator_profiles": False,
+                    "switch_content_modes": False,
+                    "strict_match": True,
+                    "weight": 100,
+                    "use_in_auto_rhythm": False,
+                    "enabled": True,
+                },
+            )
+            assert res_strict.status_code == 200
+            strict_id = res_strict.json()["id"]
+            assert res_strict.json()["rule"]["strict_match"] is True
+
+            res_run2 = await client.post(
+                f"/api/browse-rules/{strict_id}/run",
+                json={"udids": [v_udid], "duration_seconds": 4, "auto_resume_worker": False},
+            )
+            assert res_run2.status_code == 200
+            for _ in range(40):
+                await asyncio.sleep(0.25)
+                sess2 = next(s for s in (await client.get("/api/browse/status")).json() if s["udid"] == v_udid)
+                if not sess2["running"]:
+                    break
+
+            audits2 = (await client.get(f"/api/browse-audits?rule_id={strict_id}")).json()
+            assert len(audits2) == 1
+            a2 = audits2[0]
+            created_shots.extend(a2["screenshot_urls"])
+            assert a2["target_verified"] is True
+            assert a2["fallback_clicks_count"] == 0
+            assert a2["notes_viewed"] == 0
+            assert any(ev["kind"] == "strict_skip" for ev in a2["timeline"])
+        finally:
+            await publish_manager.user_sim.stop_all()
+            await device_manager.remove_virtual_device(v_udid)
+            for u in created_shots:
+                fname = u.rsplit("/", 1)[-1]
+                (SCREENSHOT_DIR / fname).unlink(missing_ok=True)

@@ -356,6 +356,7 @@ class FreeBrowseStartRequest(BaseModel):
     max_stay_sec: int = Field(default=20, ge=1, le=180)
     visit_creator_profiles: bool = True
     switch_content_modes: bool = True
+    strict_match: bool = False
     auto_resume_worker: bool = True
 
 
@@ -376,6 +377,7 @@ class BrowseRuleIn(BaseModel):
     max_stay_sec: int = Field(default=20, ge=1, le=180)
     visit_creator_profiles: bool = True
     switch_content_modes: bool = True
+    strict_match: bool = False
     weight: int = Field(default=100, ge=1, le=1000)
     use_in_auto_rhythm: bool = True
     enabled: bool = True

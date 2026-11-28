@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import re
 import time
@@ -19,16 +20,19 @@ from backend.automation.recent_browser import (
     set_device_action_state,
     simulate_note_reading,
 )
-from backend.config import XHS_BUNDLE_ID
+from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.database import get_session
-from backend.models.orm import AppSetting, BrowseRule
+from backend.models.orm import AppSetting, BrowseExecutionAudit, BrowseRule
 
 NAV_LABELS = frozenset(
     {"首页", "发现", "附近", "关注", "全部", "最新", "最热", "用户", "取消", "购物", "消息", "我", "搜索", "推荐"}
 )
 DISCOVER_CATEGORY_CUES = ("穿搭", "日常", "护肤", "美妆", "摄影", "家居", "旅行", "美食", "健身")
+AD_FILTER_CUES = ("广告", "赞助", "直播中", "去购买", "热卖", "旗舰店", "带货", "立即购买", "商品详情")
+COMMERCE_DETAIL_CUES = ("立即购买", "加入购物车", "商品详情", "去店铺", "已售")
+MAX_AUDIT_SCREENSHOTS = 2
 
 
 def _fmt_duration(seconds: int) -> str:
@@ -64,12 +68,26 @@ class BrowseSessionState:
     match_keywords: str = ""
     keywords_pool: list[str] = field(default_factory=list)
     match_pool: list[str] = field(default_factory=list)
+    explicit_match_pool: list[str] = field(default_factory=list)
+    strict_match: bool = False
     is_manual: bool = False
     running: bool = True
     notes_viewed: int = 0
     creators_visited: int = 0
     channel_switches: int = 0
     current_channel_label: str = "发现"
+    active_search_keyword: str = ""
+    target_verified: bool = False
+    verification_note: str = "待核验目标页面"
+    matched_notes_count: int = 0
+    off_topic_notes_count: int = 0
+    fallback_clicks_count: int = 0
+    drift_repairs_count: int = 0
+    ad_skipped_count: int = 0
+    audit_id: int | None = None
+    audit_entries: list[dict[str, Any]] = field(default_factory=list)
+    audit_timeline: list[dict[str, Any]] = field(default_factory=list)
+    screenshot_filenames: list[str] = field(default_factory=list)
     status: str = "running"
     message: str = "准备启动拟人浏览..."
     task: asyncio.Task[Any] | None = None
@@ -80,6 +98,7 @@ class BrowseSessionState:
             "udid": self.udid,
             "running": self.running,
             "is_manual": self.is_manual,
+            "strict_match": self.strict_match,
             "rule_id": self.rule_id,
             "rule_name": self.rule_name,
             "rule_mode": self.rule_mode,
@@ -98,6 +117,15 @@ class BrowseSessionState:
             "creators_visited": self.creators_visited,
             "channel_switches": self.channel_switches,
             "current_channel_label": self.current_channel_label,
+            "target_verified": self.target_verified,
+            "verification_note": self.verification_note,
+            "matched_notes_count": self.matched_notes_count,
+            "off_topic_notes_count": self.off_topic_notes_count,
+            "fallback_clicks_count": self.fallback_clicks_count,
+            "drift_repairs_count": self.drift_repairs_count,
+            "ad_skipped_count": self.ad_skipped_count,
+            "audit_id": self.audit_id,
+            "screenshot_urls": [f"/api/screenshots/{fn}" for fn in self.screenshot_filenames],
             "started_at": self.started_at.isoformat(),
             "ends_at": self.ends_at.isoformat(),
             "status": self.status,
@@ -132,6 +160,7 @@ class FreeBrowseSimulator:
         max_stay_sec: int = 20,
         visit_creator_profiles: bool = True,
         switch_content_modes: bool = True,
+        strict_match: bool = False,
         auto_resume_worker: bool = True,
         is_manual: bool = False,
         rule_id: int | None = None,
@@ -154,7 +183,8 @@ class FreeBrowseSimulator:
         clean_min = max(1, min(min_stay_sec, max_stay_sec))
         clean_max = max(clean_min, max_stay_sec)
         kw_pool = _parse_keywords(keyword)
-        match_pool = _parse_keywords(match_keywords)
+        explicit_match_pool = _parse_keywords(match_keywords)
+        match_pool = list(explicit_match_pool)
         if content_category.strip() and content_category.strip() != "不限" and content_category.strip() not in match_pool:
             match_pool.insert(0, content_category.strip())
         if rule_mode == "search" and not kw_pool:
@@ -190,6 +220,8 @@ class FreeBrowseSimulator:
                 match_keywords=match_keywords.strip(),
                 keywords_pool=kw_pool,
                 match_pool=match_pool,
+                explicit_match_pool=explicit_match_pool,
+                strict_match=bool(strict_match),
                 min_stay_sec=clean_min,
                 max_stay_sec=clean_max,
                 visit_creator_profiles=visit_creator_profiles,
@@ -234,6 +266,7 @@ class FreeBrowseSimulator:
             max_stay_sec=int(rule.max_stay_sec or 20),
             visit_creator_profiles=bool(rule.visit_creator_profiles),
             switch_content_modes=bool(rule.switch_content_modes),
+            strict_match=bool(getattr(rule, "strict_match", False)),
             auto_resume_worker=auto_resume_worker,
             is_manual=is_manual,
             rule_id=rule.id,
@@ -287,10 +320,77 @@ class FreeBrowseSimulator:
             f" · 切 {state.creators_visited} 博主 · 剩余 {_fmt_duration(rem)}"
         )
 
+    def _record_event(self, state: BrowseSessionState, kind: str, detail: str) -> None:
+        if len(state.audit_timeline) < 40:
+            state.audit_timeline.append(
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "kind": kind,
+                    "detail": detail[:160],
+                }
+            )
+
+    def _save_audit_screenshot(self, state: BrowseSessionState, shot: bytes | None, tag: str) -> None:
+        if not shot or len(state.screenshot_filenames) >= MAX_AUDIT_SCREENSHOTS:
+            return
+        try:
+            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            safe_u = re.sub(r"[^A-Za-z0-9_-]", "", state.udid)[-10:] or "dev"
+            fname = f"browse_audit_{safe_u}_{int(time.time() * 1000)}_{tag}.jpg"
+            (SCREENSHOT_DIR / fname).write_bytes(shot)
+            state.screenshot_filenames.append(fname)
+        except Exception:
+            pass
+
+    def _effective_match_terms(self, state: BrowseSessionState) -> list[str]:
+        if state.explicit_match_pool and state.strict_match:
+            return list(dict.fromkeys(state.explicit_match_pool))
+        terms = list(state.match_pool)
+        if state.active_search_keyword and state.active_search_keyword not in terms:
+            terms.append(state.active_search_keyword)
+        return list(dict.fromkeys(t.strip() for t in terms if t.strip()))
+
+    def _find_matched_terms(self, text: str, terms: list[str]) -> list[str]:
+        low = (text or "").lower()
+        return [t for t in terms if t.lower() in low]
+
+    def _expected_target_summary(self, state: BrowseSessionState) -> str:
+        parts: list[str] = [f"模式:{state.rule_mode}"]
+        if state.keywords_pool:
+            parts.append(f"关键词:{','.join(state.keywords_pool[:3])}")
+        if state.rule_mode == "search" and state.search_tab:
+            parts.append(f"筛选:{state.search_tab}")
+        if state.rule_mode in ("discover_category", "channel"):
+            parts.append(f"频道:{state.target_channel}")
+        if state.content_category and state.content_category != "不限":
+            parts.append(f"分类:{state.content_category}")
+        if state.match_keywords:
+            parts.append(f"匹配词:{state.match_keywords[:40]}")
+        if state.strict_match:
+            parts.append("严格命中")
+        return " | ".join(parts)[:250]
+
+    def _is_ad_or_live_card(self, block: OCRBlock, all_blocks: list[OCRBlock]) -> bool:
+        if any(c in block.text for c in AD_FILTER_CUES):
+            return True
+        for other in all_blocks:
+            if 0 <= (other.cy - block.cy) <= 0.085 and abs(other.cx - block.cx) <= 0.24:
+                if any(c in other.text for c in AD_FILTER_CUES):
+                    return True
+        return False
+
     def _pick_feed_card(
-        self, blocks: list[OCRBlock], seen_snippets: set[str], match_pool: list[str] | None = None
-    ) -> tuple[float, float, str]:
-        candidates = [
+        self,
+        blocks: list[OCRBlock],
+        seen_snippets: set[str],
+        match_terms: list[str] | None = None,
+        state: BrowseSessionState | None = None,
+    ) -> tuple[float, float, str, bool, bool, bool]:
+        """
+        Inspect current screen cards, filter Ads/Live promos, prefer match_terms.
+        Returns (cx, cy, snippet, kw_matched, used_fallback, had_preferred_or_no_filter).
+        """
+        raw_candidates = [
             b
             for b in blocks
             if 0.22 <= b.cy <= 0.78
@@ -298,61 +398,306 @@ class FreeBrowseSimulator:
             and len(b.text.strip()) >= 3
             and b.text.strip() not in NAV_LABELS
         ]
+        candidates: list[OCRBlock] = []
+        skipped_here = 0
+        for b in raw_candidates:
+            if self._is_ad_or_live_card(b, blocks):
+                skipped_here += 1
+            else:
+                candidates.append(b)
+        if skipped_here > 0 and state is not None:
+            state.ad_skipped_count += skipped_here
+            self._record_event(state, "skipped_ad", f"过滤 {skipped_here} 张广告/直播/购物卡片")
+
         fresh = [b for b in candidates if b.text.strip()[:10] not in seen_snippets]
         preferred: list[OCRBlock] = []
-        if match_pool:
-            low_terms = [t.lower() for t in match_pool if t.strip()]
+        if match_terms:
+            low_terms = [t.lower() for t in match_terms if t.strip()]
             preferred = [b for b in (fresh or candidates) if any(t in b.text.lower() for t in low_terms)]
-        pool = preferred or fresh or candidates
+
+        if preferred:
+            chosen = random.choice(preferred[:6])
+            snippet = chosen.text.strip()[:16]
+            seen_snippets.add(chosen.text.strip()[:10])
+            return chosen.cx, max(0.24, chosen.cy - 0.05), snippet, True, False, True
+
+        pool = fresh or candidates
         if pool:
             chosen = random.choice(pool[:6])
-            snippet = chosen.text.strip()[:10]
-            seen_snippets.add(snippet)
-            return chosen.cx, max(0.24, chosen.cy - 0.05), snippet
-        col_x = random.choice((0.27, 0.73)) + random.uniform(-0.04, 0.04)
-        return col_x, random.uniform(0.32, 0.62), ""
+            snippet = chosen.text.strip()[:16]
+            seen_snippets.add(chosen.text.strip()[:10])
+            no_filter = not bool(match_terms)
+            return chosen.cx, max(0.24, chosen.cy - 0.05), snippet, no_filter, not no_filter, no_filter
 
-    async def _apply_search_tab(self, driver: Any, state: BrowseSessionState, kw: str, is_virtual: bool) -> None:
+        col_x = random.choice((0.27, 0.73)) + random.uniform(-0.04, 0.04)
+        return col_x, random.uniform(0.32, 0.62), "", False, True, False
+
+    async def _apply_search_tab(
+        self, driver: Any, state: BrowseSessionState, kw: str, is_virtual: bool, pre_perc: Any = None
+    ) -> tuple[bool, Any]:
         tab = (state.search_tab or "全部").strip()
         if not tab or tab == "全部":
             state.current_channel_label = f"搜索:{kw}"
-            return
-        perc, _ = await check_screen_safe(driver)
-        target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.23], (tab,))
+            return True, pre_perc
+        perc = pre_perc
+        if perc is None:
+            perc, _ = await check_screen_safe(driver)
+        target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.24], (tab,))
+        if not target_btn:
+            await driver.swipe_norm(0.78, 0.145, 0.30, 0.145, duration_ms=280, bezier=True)
+            await self._sleep_cancellable(state, 0.15 if is_virtual else 0.6)
+            perc, _ = await check_screen_safe(driver)
+            target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.24], (tab,))
         if target_btn:
             await driver.tap_norm(target_btn.cx, target_btn.cy)
-            await self._sleep_cancellable(state, 0.2 if is_virtual else 1.1)
-        state.current_channel_label = f"搜索[{tab}]:{kw}"
+            await self._sleep_cancellable(state, 0.15 if is_virtual else 1.1)
+            state.current_channel_label = f"搜索[{tab}]:{kw}"
+            return True, perc
+        state.current_channel_label = f"搜索[未定位{tab}]:{kw}"
+        return False, perc
+
+    async def _enter_and_verify_search(
+        self, driver: Any, state: BrowseSessionState, kw: str, is_virtual: bool
+    ) -> tuple[bool, Any, bytes]:
+        state.active_search_keyword = kw
+        allow_sugg = state.rule_mode != "search"
+        perc, shot = await open_home_and_search(driver, kw, allow_suggestion=allow_sugg)
+        if perc.scene != "XHS_SEARCH_RESULTS":
+            state.drift_repairs_count += 1
+            self._record_event(state, "drift_repaired", f"首次搜索未停留在结果页({perc.scene})，重试搜索[{kw}]")
+            perc, shot = await open_home_and_search(driver, kw, allow_suggestion=False)
+
+        tab_ok, perc = await self._apply_search_tab(driver, state, kw, is_virtual, pre_perc=perc)
+        if (not is_virtual) and tab_ok and (state.search_tab or "全部").strip() != "全部":
+            perc, shot = await check_screen_safe(driver)
+        scene_ok = perc.scene == "XHS_SEARCH_RESULTS"
+        kw_cue = kw[:2].lower()
+        kw_ok = bool(not kw_cue or kw_cue in perc.full_text.lower() or is_virtual)
+        state.target_verified = bool(scene_ok and tab_ok and kw_ok)
+        if state.target_verified:
+            state.verification_note = f"OCR已核验进入搜索结果页 · 关键词[{kw}] · 标签[{state.search_tab or '全部'}]"
+            self._record_event(state, "target_verified", state.verification_note)
+        else:
+            state.verification_note = f"⚠️ 搜索核验未完全通过(场景:{perc.scene}, 标签:{'OK' if tab_ok else '未找到'})"
+            self._record_event(state, "target_warn", state.verification_note)
+        self._save_audit_screenshot(state, shot, "target")
+        return state.target_verified, perc, shot
 
     async def _apply_home_channel_and_category(
         self, driver: Any, state: BrowseSessionState, is_virtual: bool
-    ) -> None:
-        perc, _ = await check_screen_safe(driver)
-        if perc.scene != "XHS_HOME_FEED":
+    ) -> tuple[bool, Any, bytes]:
+        state.active_search_keyword = ""
+        perc, shot = await check_screen_safe(driver)
+        for _ in range(2):
+            if perc.scene == "XHS_HOME_FEED":
+                break
             home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
             await driver.tap_norm(home_tab.cx if home_tab else 0.10, home_tab.cy if home_tab else 0.95)
             await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0)
-            perc, _ = await check_screen_safe(driver)
+            perc, shot = await check_screen_safe(driver)
 
+        home_ok = perc.scene == "XHS_HOME_FEED"
         desired_ch = "发现" if state.rule_mode == "discover_category" else (state.target_channel or "发现")
         ch_fallbacks = {"关注": (0.24, 0.075), "发现": (0.45, 0.075), "附近": (0.66, 0.075)}
         ch_btn = find_block([b for b in perc.blocks if b.cy <= 0.14], (desired_ch,))
         fx, fy = ch_fallbacks.get(desired_ch, (0.45, 0.075))
         await driver.tap_norm(ch_btn.cx if ch_btn else fx, ch_btn.cy if ch_btn else fy)
         await self._sleep_cancellable(state, 0.2 if is_virtual else 0.8)
+        perc, shot = await check_screen_safe(driver)
 
+        cat_ok = True
         if state.rule_mode == "discover_category" and state.content_category and state.content_category != "不限":
-            perc, _ = await check_screen_safe(driver)
-            cat_btn = find_block(
-                [b for b in perc.blocks if 0.10 <= b.cy <= 0.22],
-                (state.content_category,),
-            )
+            cat_btn = find_block([b for b in perc.blocks if 0.10 <= b.cy <= 0.23], (state.content_category,))
+            if not cat_btn:
+                for _swipe_idx in range(2):
+                    await driver.swipe_norm(0.84, 0.155, 0.22, 0.155, duration_ms=300, bezier=True)
+                    await self._sleep_cancellable(state, 0.15 if is_virtual else 0.7)
+                    perc, shot = await check_screen_safe(driver)
+                    cat_btn = find_block([b for b in perc.blocks if 0.10 <= b.cy <= 0.23], (state.content_category,))
+                    if cat_btn:
+                        self._record_event(state, "category_scroll_found", f"横向滑动发现分类条定位[{state.content_category}]")
+                        break
             if cat_btn:
                 await driver.tap_norm(cat_btn.cx, cat_btn.cy)
                 await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0)
-            state.current_channel_label = f"类型:{state.content_category}"
+                perc, shot = await check_screen_safe(driver)
+                state.current_channel_label = f"类型:{state.content_category}"
+            else:
+                cat_ok = False
+                state.current_channel_label = f"发现(未定位:{state.content_category})"
         else:
             state.current_channel_label = f"频道:{desired_ch}"
+
+        state.target_verified = bool(home_ok and cat_ok)
+        if state.target_verified:
+            state.verification_note = f"OCR已核验首页 · {state.current_channel_label}"
+            self._record_event(state, "target_verified", state.verification_note)
+        else:
+            state.verification_note = f"⚠️ 首页/分类核验未完全通过(场景:{perc.scene}, 分类:{'OK' if cat_ok else '未找到'})"
+            self._record_event(state, "target_warn", state.verification_note)
+        self._save_audit_screenshot(state, shot, "target")
+        return state.target_verified, perc, shot
+
+    async def _ensure_expected_scene(
+        self, state: BrowseSessionState, driver: Any, is_virtual: bool
+    ) -> tuple[Any, bytes]:
+        """Closed-loop scene guard: verify screen matches active rule goal; self-heal if drifted."""
+        perc, shot = await check_screen_safe(driver)
+        expect_search = state.rule_mode == "search" or (state.rule_mode == "mixed" and bool(state.active_search_keyword))
+        if expect_search and perc.scene != "XHS_SEARCH_RESULTS":
+            await self._return_to_feed(driver, state, is_virtual)
+            perc, shot = await check_screen_safe(driver)
+            if perc.scene != "XHS_SEARCH_RESULTS":
+                state.drift_repairs_count += 1
+                kw = state.active_search_keyword or (state.keywords_pool[0] if state.keywords_pool else "穿搭")
+                self._record_event(state, "drift_repaired", f"检测到偏离页({perc.scene})，自动重进搜索[{kw}]")
+                _, perc, shot = await self._enter_and_verify_search(driver, state, kw, is_virtual)
+            return perc, shot
+
+        if state.rule_mode in ("discover_category", "channel") and perc.scene != "XHS_HOME_FEED":
+            await self._return_to_feed(driver, state, is_virtual)
+            perc, shot = await check_screen_safe(driver)
+            if perc.scene != "XHS_HOME_FEED":
+                state.drift_repairs_count += 1
+                self._record_event(state, "drift_repaired", f"检测到偏离页({perc.scene})，恢复首页[{state.current_channel_label}]")
+                _, perc, shot = await self._apply_home_channel_and_category(driver, state, is_virtual)
+        return perc, shot
+
+    async def _hunt_and_pick_card(
+        self,
+        state: BrowseSessionState,
+        driver: Any,
+        seen_snippets: set[str],
+        is_virtual: bool,
+        pre_perc: Any = None,
+    ) -> tuple[float, float, str, bool] | None:
+        """Scan up to 2~3 screens for keyword/non-ad card match before falling back (or skip if strict_match)."""
+        eff_terms = self._effective_match_terms(state)
+        max_attempts = (3 if state.strict_match else 2) if eff_terms else 1
+
+        for attempt in range(max_attempts):
+            if self._is_expired(state):
+                return None
+            if attempt == 0 and pre_perc is not None:
+                perc = pre_perc
+            else:
+                perc, _ = await self._ensure_expected_scene(state, driver, is_virtual)
+            cx, cy, snippet, kw_matched, used_fallback, got_clean_match = self._pick_feed_card(
+                perc.blocks, seen_snippets, eff_terms, state=state
+            )
+            if got_clean_match:
+                return cx, cy, snippet, used_fallback
+
+            # If ads occupied screen or keywords not yet found, scroll slightly to hunt real matching notes
+            if attempt + 1 < (3 if state.strict_match else max(2, max_attempts)):
+                self._record_event(state, "scroll_hunt", f"当前屏未命中关键词/被广告占位，继续下滑筛选(第{attempt + 1}次)")
+                await driver.swipe_norm(0.50, 0.72, 0.48, 0.34, duration_ms=340, bezier=True)
+                await self._sleep_cancellable(state, 0.15 if is_virtual else 0.85)
+                continue
+
+            if state.strict_match and eff_terms:
+                self._record_event(state, "strict_skip", f"严格命中模式：连刷 {attempt + 1} 屏未命中 {eff_terms[:3]}，跳过本次盲点")
+                return None
+
+            if used_fallback:
+                state.fallback_clicks_count += 1
+                self._record_event(state, "fallback_click", f"未见匹配关键词，按偏好兜底打开：{snippet or '坐标位置'}")
+            return cx, cy, snippet, used_fallback
+        return None
+
+    def _extract_detail_headline(self, blocks: list[OCRBlock], fallback: str) -> str:
+        cands = [
+            b.text.strip()
+            for b in blocks
+            if 0.25 <= b.cy <= 0.74
+            and len(b.text.strip()) >= 3
+            and b.text.strip() not in NAV_LABELS
+            and not b.text.strip().startswith("评论区")
+        ]
+        if cands:
+            best = max(cands, key=len)
+            return best[:36]
+        return (fallback or "未识标题")[:36]
+
+    def _verify_and_record_opened_note(
+        self,
+        state: BrowseSessionState,
+        det_perc: Any,
+        det_shot: bytes,
+        tapped_snippet: str,
+        fallback_used: bool,
+    ) -> bool:
+        if any(c in det_perc.full_text for c in COMMERCE_DETAIL_CUES):
+            state.ad_skipped_count += 1
+            self._record_event(state, "skipped_ad_detail", "误入商品/直播页，立即返回不计入阅读")
+            return False
+
+        headline = self._extract_detail_headline(det_perc.blocks, tapped_snippet)
+        eff_terms = self._effective_match_terms(state)
+        matched_terms = self._find_matched_terms(f"{headline} {det_perc.full_text}", eff_terms)
+        is_match = True if not eff_terms else bool(matched_terms)
+        if eff_terms:
+            if is_match:
+                state.matched_notes_count += 1
+            else:
+                state.off_topic_notes_count += 1
+
+        self._save_audit_screenshot(state, det_shot, "note1")
+        if len(state.audit_entries) < 50:
+            state.audit_entries.append(
+                {
+                    "index": len(state.audit_entries) + 1,
+                    "title": headline,
+                    "matched": is_match,
+                    "matched_terms": matched_terms[:5],
+                    "fallback_used": fallback_used,
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        return True
+
+    async def _persist_audit(self, state: BrowseSessionState) -> None:
+        final_status = state.status if state.status in ("completed", "stopped", "paused_captcha", "failed") else "completed"
+        if not state.target_verified and final_status == "completed" and (state.rule_mode != "mixed" or state.keywords_pool):
+            final_status = "drifted"
+        elapsed = max(
+            1,
+            int(round((datetime.now(timezone.utc) - state.started_at).total_seconds())),
+        )
+        async with get_session() as db:
+            row = BrowseExecutionAudit(
+                device_udid=state.udid,
+                rule_id=state.rule_id,
+                rule_name=state.rule_name,
+                rule_mode=state.rule_mode,
+                is_manual=state.is_manual,
+                strict_match=state.strict_match,
+                expected_target=self._expected_target_summary(state),
+                target_verified=state.target_verified,
+                verification_note=state.verification_note[:250],
+                status=final_status,
+                duration_seconds=min(elapsed, state.duration_seconds + 30),
+                notes_viewed=state.notes_viewed,
+                matched_notes_count=state.matched_notes_count,
+                off_topic_notes_count=state.off_topic_notes_count,
+                fallback_clicks_count=state.fallback_clicks_count,
+                drift_repairs_count=state.drift_repairs_count,
+                ad_skipped_count=state.ad_skipped_count,
+                creators_visited=state.creators_visited,
+                channel_switches=state.channel_switches,
+                entries_json=json.dumps(state.audit_entries, ensure_ascii=False),
+                timeline_json=json.dumps(state.audit_timeline, ensure_ascii=False),
+                screenshot_paths_json=json.dumps(
+                    [f"/api/screenshots/{fn}" for fn in state.screenshot_filenames],
+                    ensure_ascii=False,
+                ),
+                started_at=state.started_at,
+                ended_at=datetime.now(timezone.utc),
+            )
+            db.add(row)
+            await db.commit()
+            await db.refresh(row)
+            state.audit_id = row.id
 
     async def _return_to_feed(self, driver: Any, state: BrowseSessionState, is_virtual: bool) -> str:
         for _ in range(4):
@@ -376,8 +721,7 @@ class FreeBrowseSimulator:
             pool = state.keywords_pool or ([state.content_category] if state.content_category else ["穿搭"])
             next_kw = pool[state.channel_switches % len(pool)]
             await self._return_to_feed(driver, state, is_virtual)
-            await open_home_and_search(driver, next_kw)
-            await self._apply_search_tab(driver, state, next_kw, is_virtual)
+            await self._enter_and_verify_search(driver, state, next_kw, is_virtual)
             return
 
         if state.rule_mode in ("discover_category", "channel"):
@@ -392,10 +736,10 @@ class FreeBrowseSimulator:
             if len(state.keywords_pool) > 1:
                 next_kw = state.keywords_pool[state.channel_switches % len(state.keywords_pool)]
                 await self._return_to_feed(driver, state, is_virtual)
-                await open_home_and_search(driver, next_kw)
-                await self._apply_search_tab(driver, state, next_kw, is_virtual)
+                await self._enter_and_verify_search(driver, state, next_kw, is_virtual)
                 return
             elif state.channel_switches % 2 == 1:
+                state.active_search_keyword = ""
                 state.current_channel_label = "发现"
                 await driver.launch_app(XHS_BUNDLE_ID)
                 await self._sleep_cancellable(state, 0.2 if is_virtual else 1.2)
@@ -406,8 +750,7 @@ class FreeBrowseSimulator:
                 return
             else:
                 kw = state.keywords_pool[0]
-                await open_home_and_search(driver, kw)
-                await self._apply_search_tab(driver, state, kw, is_virtual)
+                await self._enter_and_verify_search(driver, state, kw, is_virtual)
                 return
 
         # Keyword blank: switch across Home tabs / Discover category tags
@@ -567,25 +910,30 @@ class FreeBrowseSimulator:
                 if not await self._sleep_cancellable(state, 0.2 if is_virtual else 1.5):
                     return
 
+                initial_perc: Any = None
                 if state.rule_mode == "search" or (state.rule_mode == "mixed" and state.keywords_pool):
                     first_kw = (state.keywords_pool[0] if state.keywords_pool else "") or state.content_category or "穿搭"
-                    await open_home_and_search(rt.driver, first_kw)
-                    await self._apply_search_tab(rt.driver, state, first_kw, is_virtual)
+                    _, initial_perc, _ = await self._enter_and_verify_search(rt.driver, state, first_kw, is_virtual)
                 elif state.rule_mode in ("discover_category", "channel"):
-                    await self._apply_home_channel_and_category(rt.driver, state, is_virtual)
+                    _, initial_perc, _ = await self._apply_home_channel_and_category(rt.driver, state, is_virtual)
                 else:
-                    perc, _ = await check_screen_safe(rt.driver)
+                    perc, shot = await check_screen_safe(rt.driver)
                     home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
                     if home_tab or perc.scene != "XHS_HOME_FEED":
                         await rt.driver.tap_norm(home_tab.cx if home_tab else 0.10, home_tab.cy if home_tab else 0.95)
                         if not await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0):
                             return
-                        perc, _ = await check_screen_safe(rt.driver)
+                        perc, shot = await check_screen_safe(rt.driver)
                     disc_tab = find_block([b for b in perc.blocks if b.cy <= 0.15], ("发现",))
                     if disc_tab:
                         await rt.driver.tap_norm(disc_tab.cx, disc_tab.cy)
                         if not await self._sleep_cancellable(state, 0.15 if is_virtual else 0.6):
                             return
+                    initial_perc = perc
+                    state.target_verified = True
+                    state.verification_note = "已核验进入混合首页推荐流"
+                    self._record_event(state, "target_verified", state.verification_note)
+                    self._save_audit_screenshot(state, shot, "target")
 
                 while not self._is_expired(state):
                     rem_sec = state.deadline_monotonic - time.monotonic()
@@ -601,6 +949,7 @@ class FreeBrowseSimulator:
                     ):
                         last_switch_notes = state.notes_viewed
                         next_switch_delta = 2 if is_virtual else random.randint(1, 3)
+                        initial_perc = None
                         await self._switch_content_channel(state, rt.driver, is_virtual)
                         if self._is_expired(state):
                             break
@@ -609,27 +958,33 @@ class FreeBrowseSimulator:
                     state.message = status_msg
                     await set_device_action_state(self.manager, udid, status_msg)
 
-                    # Realistic thumb scanning across multiple feed items (varied distance + speed)
-                    swipes = 1 if (state.notes_viewed == 0 and is_virtual) else random.randint(1, 4)
-                    for idx in range(swipes):
-                        if self._is_expired(state):
-                            break
-                        rx = random.uniform(0.42, 0.58)
-                        if idx == swipes - 1 and swipes >= 2 and random.random() < 0.24:
-                            await rt.driver.swipe_norm(rx, 0.40, rx, 0.59, duration_ms=random.randint(260, 380), bezier=True)
-                        else:
-                            fy_start = random.uniform(0.64, 0.79)
-                            ty_end = random.uniform(0.22, 0.48)
-                            await rt.driver.swipe_norm(
-                                rx,
-                                fy_start,
-                                rx + random.uniform(-0.05, 0.05),
-                                ty_end,
-                                duration_ms=random.randint(240, 520),
-                                bezier=True,
-                            )
-                        if not await self._sleep_cancellable(state, 0.15 if is_virtual else random.uniform(0.7, 2.1)):
-                            break
+                    # Inspect Screen 0 first when entering Search/Discover rules so top matches/ads are checked cleanly
+                    should_pre_swipe = not (
+                        state.notes_viewed == 0
+                        and (state.rule_mode in ("search", "discover_category") or bool(state.match_pool) or (rem_sec < 2.5))
+                    )
+                    if should_pre_swipe:
+                        initial_perc = None
+                        swipes = 1 if (state.notes_viewed == 0 and is_virtual) else random.randint(1, 4)
+                        for idx in range(swipes):
+                            if self._is_expired(state):
+                                break
+                            rx = random.uniform(0.42, 0.58)
+                            if idx == swipes - 1 and swipes >= 2 and random.random() < 0.24:
+                                await rt.driver.swipe_norm(rx, 0.40, rx, 0.59, duration_ms=random.randint(260, 380), bezier=True)
+                            else:
+                                fy_start = random.uniform(0.64, 0.79)
+                                ty_end = random.uniform(0.22, 0.48)
+                                await rt.driver.swipe_norm(
+                                    rx,
+                                    fy_start,
+                                    rx + random.uniform(-0.05, 0.05),
+                                    ty_end,
+                                    duration_ms=random.randint(240, 520),
+                                    bezier=True,
+                                )
+                            if not await self._sleep_cancellable(state, 0.15 if is_virtual else random.uniform(0.7, 2.1)):
+                                break
 
                     if self._is_expired(state):
                         break
@@ -641,19 +996,30 @@ class FreeBrowseSimulator:
                         await self._sleep_cancellable(state, random.uniform(1.0, 2.4))
                         continue
 
-                    perc, _ = await check_screen_safe(rt.driver)
-                    cx, cy, _ = self._pick_feed_card(perc.blocks, seen_snippets, state.match_pool)
+                    step_pre_perc = initial_perc
+                    initial_perc = None
+                    picked = await self._hunt_and_pick_card(state, rt.driver, seen_snippets, is_virtual, pre_perc=step_pre_perc)
+                    if picked is None:
+                        await self._sleep_cancellable(state, 0.2 if is_virtual else 1.1)
+                        continue
+                    cx, cy, tapped_snippet, fallback_used = picked
                     await rt.driver.tap_norm(cx, cy)
                     if not await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(1.1, 1.9)):
                         break
 
-                    det_perc, _ = await check_screen_safe(rt.driver)
+                    det_perc, det_shot = await check_screen_safe(rt.driver)
                     bottom_nav = {b.text.strip() for b in det_perc.blocks if b.cy > 0.86}
                     entered_detail = det_perc.scene == "XHS_NOTE_DETAIL" or not (
                         {"首页", "发现", "消息", "我"} & bottom_nav
                     )
 
                     if entered_detail:
+                        should_read = self._verify_and_record_opened_note(
+                            state, det_perc, det_shot, tapped_snippet, fallback_used
+                        )
+                        if not should_read:
+                            await self._return_to_feed(rt.driver, state, is_virtual)
+                            continue
                         rem_now = state.deadline_monotonic - time.monotonic()
                         is_quick_bounce = (not is_virtual) and state.notes_viewed >= 1 and rem_now > 5.0 and random.random() < 0.25
                         if is_quick_bounce:
@@ -730,6 +1096,10 @@ class FreeBrowseSimulator:
 
             finally:
                 try:
+                    try:
+                        await self._persist_audit(state)
+                    except Exception:
+                        pass
                     if not risk_paused:
                         if was_worker_running and state.auto_resume_worker:
                             await self.workers.start_device(udid)

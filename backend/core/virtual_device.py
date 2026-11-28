@@ -82,6 +82,10 @@ class VirtualDeviceSession:
     cold_closed: bool = False
     app_launch_count: int = 0
     pasteboard_writes: int = 0
+    sim_force_ad_first_screen: bool = False
+    sim_extra_category: str = ""
+    sim_category_bar_scrolled: bool = False
+    sim_drift_once_to_wrong_page: bool = False
 
     async def is_healthy(self) -> bool:
         return True
@@ -147,11 +151,16 @@ class VirtualDeviceSession:
                     self.feed_tab = "附近"
                 return
             if 0.14 < ny <= 0.21:
-                for cat_label, lo, hi in (("穿搭", 0.04, 0.24), ("美妆", 0.25, 0.45), ("日常", 0.46, 0.68), ("家居", 0.69, 0.94)):
+                cat_slots = [("穿搭", 0.04, 0.24), ("美妆", 0.25, 0.45), ("日常", 0.46, 0.68), (self.sim_extra_category if (self.sim_category_bar_scrolled and self.sim_extra_category) else "家居", 0.69, 0.94)]
+                for cat_label, lo, hi in cat_slots:
                     if lo <= nx <= hi:
                         self.home_category = cat_label
                         return
             if 0.21 <= ny <= 0.86:
+                if self.sim_drift_once_to_wrong_page:
+                    self.sim_drift_once_to_wrong_page = False
+                    self.scene = "XHS_PROFILE"
+                    return
                 creators = ("麦麦穿搭", "栗子极简衣橱", "小梨显瘦日记", "法式松弛感")
                 topics = ("早秋温柔针织搭配", "小个子大衣显高术", "氛围感美拉德叠穿", "通勤风衣平价合集")
                 idx = (self.feed_scroll_count + (1 if nx >= 0.5 else 0)) % len(creators)
@@ -173,6 +182,10 @@ class VirtualDeviceSession:
                         self.search_tab = tab_label
                         return
             if 0.18 < ny <= 0.86:
+                if self.sim_drift_once_to_wrong_page:
+                    self.sim_drift_once_to_wrong_page = False
+                    self.scene = "XHS_PROFILE"
+                    return
                 self.active_creator = "穿搭研究所"
                 self.note_title = f"{self.search_query or 'AI穿搭'}实穿分享"
                 self.scene_stack.append("XHS_SEARCH_RESULTS")
@@ -255,7 +268,9 @@ class VirtualDeviceSession:
             elif fy - ty > 0.20:
                 self.browse_scroll_count += 1
         elif self.scene in ("XHS_HOME_FEED", "XHS_SEARCH_RESULTS", "XHS_CREATOR_PROFILE"):
-            if fy - ty > 0.15:
+            if self.scene == "XHS_HOME_FEED" and abs(tx - fx) > 0.25 and 0.09 <= fy <= 0.22:
+                self.sim_category_bar_scrolled = True
+            elif fy - ty > 0.15:
                 self.feed_scroll_count += 1
 
     async def input_text(
@@ -352,17 +367,23 @@ class VirtualDeviceSession:
             draw.text((170, 56), "发现", fill=(255, 36, 66) if self.feed_tab == "发现" else (25, 25, 25), font=f_title)
             draw.text((258, 58), "附近", fill=(255, 36, 66) if self.feed_tab == "附近" else (130, 130, 140), font=f_body)
             draw.text((338, 58), "搜索", fill=(60, 60, 70), font=f_small)
-            for cx, cl in ((28, "穿搭"), (116, "美妆"), (204, "日常"), (292, "家居")):
+            cat4 = self.sim_extra_category if (self.sim_category_bar_scrolled and self.sim_extra_category) else "家居"
+            for cx, cl in ((28, "穿搭"), (116, "美妆"), (204, "日常"), (292, cat4)):
                 draw.text((cx, 126), cl, fill=(255, 36, 66) if self.home_category == cl else (105, 105, 115), font=f_small)
-            latest_title = self.published_notes[-1]["title"] if (self.published_notes and self.feed_scroll_count == 0) else f"{self.home_category} · 显瘦风衣 #{self.feed_scroll_count + 1}"
+            if self.sim_force_ad_first_screen and self.feed_scroll_count == 0:
+                left_title = "广告 · 热卖旗舰店直降"
+                right_title = "直播中 · 立即去购买"
+            else:
+                left_title = self.published_notes[-1]["title"] if (self.published_notes and self.feed_scroll_count == 0) else f"{self.home_category} · 显瘦风衣 #{self.feed_scroll_count + 1}"
+                right_title = f"大衣叠穿灵感 #{self.feed_scroll_count + 2}"
             draw.rounded_rectangle([14, 174, 188, 412], radius=12, fill=(255, 255, 255), outline=(232, 232, 238))
             draw.rounded_rectangle([18, 178, 184, 340], radius=10, fill=(242, 224, 218))
-            draw.text((26, 350), latest_title[:12], fill=(25, 25, 25), font=f_small)
-            draw.text((26, 380), "麦麦穿搭", fill=(120, 120, 130), font=f_small)
+            draw.text((26, 350), left_title[:14], fill=(25, 25, 25), font=f_small)
+            draw.text((26, 380), "赞助" if (self.sim_force_ad_first_screen and self.feed_scroll_count == 0) else "麦麦穿搭", fill=(120, 120, 130), font=f_small)
             draw.rounded_rectangle([202, 174, 376, 412], radius=12, fill=(255, 255, 255), outline=(232, 232, 238))
             draw.rounded_rectangle([206, 178, 372, 340], radius=10, fill=(226, 234, 244))
-            draw.text((214, 350), f"大衣叠穿灵感 #{self.feed_scroll_count + 2}", fill=(25, 25, 25), font=f_small)
-            draw.text((214, 380), "栗子极简衣橱", fill=(120, 120, 130), font=f_small)
+            draw.text((214, 350), right_title[:14], fill=(25, 25, 25), font=f_small)
+            draw.text((214, 380), "直播带货" if (self.sim_force_ad_first_screen and self.feed_scroll_count == 0) else "栗子极简衣橱", fill=(120, 120, 130), font=f_small)
             draw.rectangle([0, 788, self.width, self.height], fill=(255, 255, 255))
             for bx, blabel in ((30, "首页"), (125, "购物"), (258, "消息"), (340, "我")):
                 draw.text((bx, 808), blabel, fill=(255, 36, 66) if blabel == "首页" else (90, 90, 100), font=f_small)
@@ -387,11 +408,16 @@ class VirtualDeviceSession:
             draw.text((332, 60), "取消", fill=(80, 80, 90), font=f_small)
             for tx, tl in ((26, "全部"), (98, "图文"), (170, "视频"), (242, "最新"), (314, "最热")):
                 draw.text((tx, 106), tl, fill=(255, 36, 66) if tl == self.search_tab else (110, 110, 120), font=f_small)
-            show_title = self.search_query or (self.published_notes[-1]["title"] if self.published_notes else self.note_title)
+            if self.sim_force_ad_first_screen and self.feed_scroll_count == 0:
+                show_title = "广告 · 旗舰店热卖商品"
+                sub_badge = "赞助 · 去购买"
+            else:
+                show_title = self.search_query or (self.published_notes[-1]["title"] if self.published_notes else self.note_title)
+                sub_badge = "3分钟前 · 新发布"
             draw.rounded_rectangle([14, 146, 188, 392], radius=12, fill=(255, 255, 255), outline=(232, 232, 238))
             draw.rounded_rectangle([18, 150, 184, 315], radius=10, fill=(242, 224, 218))
             draw.text((26, 326), show_title[:14], fill=(25, 25, 25), font=f_small)
-            draw.text((26, 354), "3分钟前 · 新发布", fill=(255, 36, 66), font=f_small)
+            draw.text((26, 354), sub_badge, fill=(255, 36, 66), font=f_small)
 
         elif self.scene == "XHS_PROFILE":
             draw.text((168, 58), "我的主页", fill=(25, 25, 25), font=f_title)

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, Compass, Pencil, Play, Plus, Power, RefreshCw, Search, Square, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Compass, Pencil, Play, Plus, Power, RefreshCw, Search, ShieldCheck, Square, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { BrowseRuleItem, BrowseRuleMode, DailyRhythmStatus, DeviceItem, FreeBrowseSessionItem } from '../types';
+import { BrowseExecutionAuditItem, BrowseRuleItem, BrowseRuleMode, DailyRhythmStatus, DeviceItem, FreeBrowseSessionItem } from '../types';
 
 interface Props {
   devices: DeviceItem[];
@@ -33,6 +33,7 @@ interface RuleFormState {
   max_stay_sec: number;
   visit_creator_profiles: boolean;
   switch_content_modes: boolean;
+  strict_match: boolean;
   weight: number;
   use_in_auto_rhythm: boolean;
   enabled: boolean;
@@ -51,6 +52,7 @@ const DEFAULT_FORM: RuleFormState = {
   max_stay_sec: 20,
   visit_creator_profiles: true,
   switch_content_modes: true,
+  strict_match: false,
   weight: 100,
   use_in_auto_rhythm: true,
   enabled: true,
@@ -59,6 +61,8 @@ const DEFAULT_FORM: RuleFormState = {
 export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) => {
   const [rules, setRules] = useState<BrowseRuleItem[]>([]);
   const [sessions, setSessions] = useState<FreeBrowseSessionItem[]>([]);
+  const [audits, setAudits] = useState<BrowseExecutionAuditItem[]>([]);
+  const [expandedAuditId, setExpandedAuditId] = useState<number | null>(null);
   const [rhythm, setRhythm] = useState<DailyRhythmStatus | null>(null);
   const [form, setForm] = useState<RuleFormState>(DEFAULT_FORM);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -77,15 +81,19 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
   }, []);
 
   const loadRuntimeState = useCallback(async () => {
-    const [sessRes, rhythmRes] = await Promise.allSettled([
+    const [sessRes, rhythmRes, auditRes] = await Promise.allSettled([
       apiFetch<FreeBrowseSessionItem[]>('/api/browse/status'),
       apiFetch<DailyRhythmStatus>('/api/rhythm/status'),
+      apiFetch<BrowseExecutionAuditItem[]>('/api/browse-audits?limit=12'),
     ]);
     if (sessRes.status === 'fulfilled') {
       setSessions(sessRes.value);
     }
     if (rhythmRes.status === 'fulfilled') {
       setRhythm(rhythmRes.value);
+    }
+    if (auditRes.status === 'fulfilled') {
+      setAudits(auditRes.value);
     }
   }, []);
 
@@ -166,6 +174,7 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
         max_stay_sec: next.max_stay_sec,
         visit_creator_profiles: next.visit_creator_profiles,
         switch_content_modes: next.switch_content_modes,
+        strict_match: Boolean(next.strict_match),
         weight: next.weight,
         use_in_auto_rhythm: next.use_in_auto_rhythm,
         enabled: next.enabled,
@@ -226,6 +235,7 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
       max_stay_sec: rule.max_stay_sec,
       visit_creator_profiles: rule.visit_creator_profiles,
       switch_content_modes: rule.switch_content_modes,
+      strict_match: Boolean(rule.strict_match),
       weight: rule.weight,
       use_in_auto_rhythm: rule.use_in_auto_rhythm,
       enabled: rule.enabled,
@@ -323,10 +333,20 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
                     <strong>{label}</strong>
                     {s.rule_name && <span>· 规则「{s.rule_name}」</span>}
                     {s.is_manual && <span className="badge">人工触发</span>}
+                    <span
+                      className="badge"
+                      style={{
+                        background: s.target_verified ? 'rgba(16, 185, 129, 0.14)' : 'rgba(245, 158, 11, 0.14)',
+                        color: s.target_verified ? '#047857' : '#b45309',
+                      }}
+                      title={s.verification_note || ''}
+                    >
+                      {s.target_verified ? 'OCR核验一致' : '待核验/告警'}
+                    </span>
                     <span className="muted">{s.message}</span>
                   </div>
                   <div className="muted" style={{ fontSize: '0.8rem' }}>
-                    看 {s.notes_viewed} 篇 · 逛 {s.creators_visited || 0} 博主
+                    看 {s.notes_viewed} 篇 · 命中 {s.matched_notes_count || 0} · 纠偏 {s.drift_repairs_count || 0} · 拦广告 {s.ad_skipped_count || 0}
                     {s.running ? ` · 剩余 ${remStr}` : ''}
                   </div>
                 </div>
@@ -393,6 +413,7 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
                         {r.visit_creator_profiles ? '逛博主主页' : '仅列表流'}
                         {' · '}
                         {r.switch_content_modes ? '多词/频道切换' : '单目标固定'}
+                        {r.strict_match ? ' · 严格防跑偏' : ''}
                       </div>
                     </td>
                     <td>
@@ -446,6 +467,173 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
                     </td>
                   </tr>
                 ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="toolbar" style={{ justifyContent: 'space-between', marginBlockEnd: '0.65rem' }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <ShieldCheck size={17} color="#059669" /> 防跑偏核验与执行审计报告（最近 {audits.length} 条）
+            </h3>
+            <div className="muted" style={{ marginTop: '0.2rem' }}>
+              每轮规则结束自动记录：OCR 是否真实命中目标页/标签/分类、实际点开的每篇笔记标题与关键词命中率、广告过滤与错页自愈纠偏轨迹及屏幕留证截图。
+            </div>
+          </div>
+          <button type="button" className="btn btn-sm" onClick={() => void loadRuntimeState()}>
+            <RefreshCw size={13} /> 刷新审计
+          </button>
+        </div>
+
+        <div className="table-wrapper" tabIndex={0} role="region" aria-label="规则防跑偏审计记录">
+          <table>
+            <thead>
+              <tr>
+                <th>时间 / 规则</th>
+                <th>OCR 目标核验</th>
+                <th>关键词命中率</th>
+                <th>防跑偏统计</th>
+                <th>核验轨迹与截图</th>
+              </tr>
+            </thead>
+            <tbody>
+              {audits.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="muted">暂无执行审计记录。点击上方任意规则的「立即执行」运行完毕后，将在此生成完整防跑偏报告。</td>
+                </tr>
+              ) : (
+                audits.map((a) => {
+                  const dev = devices.find((d) => d.udid === a.device_udid);
+                  const devLabel = dev?.alias || dev?.name || a.device_udid.slice(0, 8);
+                  const isExp = expandedAuditId === a.id;
+                  const checkedCount = a.matched_notes_count + a.off_topic_notes_count;
+                  return (
+                    <React.Fragment key={a.id}>
+                      <tr>
+                        <td style={{ fontSize: '0.84rem' }}>
+                          <div style={{ fontWeight: 600 }}>{a.rule_name || `临时规则(${a.rule_mode})`}</div>
+                          <div className="muted">
+                            {devLabel} · {a.is_manual ? '人工' : '自动'} · {new Date(a.started_at).toLocaleTimeString()}
+                          </div>
+                        </td>
+                        <td style={{ fontSize: '0.84rem' }}>
+                          <span
+                            className="badge"
+                            style={{
+                              background: a.target_verified ? 'rgba(16, 185, 129, 0.14)' : 'rgba(245, 158, 11, 0.16)',
+                              color: a.target_verified ? '#047857' : '#b45309',
+                            }}
+                          >
+                            {a.target_verified ? (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                                <CheckCircle2 size={12} /> 已核验一致
+                              </span>
+                            ) : '目标告警'}
+                          </span>
+                          <div className="muted" style={{ marginTop: '0.2rem', maxInlineSize: '260px' }}>
+                            {a.verification_note || a.expected_target}
+                          </div>
+                        </td>
+                        <td style={{ fontSize: '0.84rem' }}>
+                          <div>
+                            <strong>{a.match_rate_pct}%</strong>{' '}
+                            <span className="muted">
+                              ({checkedCount > 0 ? `命中 ${a.matched_notes_count}/${checkedCount}` : `共看 ${a.notes_viewed} 篇`})
+                            </span>
+                          </div>
+                          <div className="muted">
+                            {a.strict_match ? '严格不盲点模式' : `偏好兜底 ${a.fallback_clicks_count} 次`}
+                          </div>
+                        </td>
+                        <td style={{ fontSize: '0.83rem' }}>
+                          <div>看 {a.notes_viewed} 篇 · 逛 {a.creators_visited} 博主</div>
+                          <div className="muted">
+                            纠偏 {a.drift_repairs_count} 次 · 拦广告 {a.ad_skipped_count} 次
+                          </div>
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setExpandedAuditId(isExp ? null : a.id)}
+                          >
+                            {isExp ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                            {isExp ? '收起明细' : `明细 (${a.entries.length} 篇 / ${a.screenshot_urls.length} 图)`}
+                          </button>
+                        </td>
+                      </tr>
+                      {isExp && (
+                        <tr>
+                          <td colSpan={5} style={{ background: 'var(--bg-page)', padding: '0.75rem' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', fontSize: '0.83rem' }}>
+                              <div>
+                                <strong>设定目标</strong>：{a.expected_target} &nbsp;|&nbsp; <strong>最终状态</strong>：{a.status} &nbsp;|&nbsp; <strong>耗时</strong>：{a.duration_seconds}s
+                              </div>
+                              <div>
+                                <strong>实际点开笔记核验（{a.entries.length} 篇）</strong>：
+                                {a.entries.length === 0 ? (
+                                  <span className="muted"> 无点入详情记录</span>
+                                ) : (
+                                  <ul style={{ margin: '0.3rem 0 0 1.1rem', padding: 0 }}>
+                                    {a.entries.map((en) => (
+                                      <li key={en.index} style={{ marginBottom: '0.2rem' }}>
+                                        <span>#{en.index}「{en.title}」</span>
+                                        {' — '}
+                                        <span style={{ color: en.matched ? '#059669' : '#b45309', fontWeight: 600 }}>
+                                          {en.matched
+                                            ? `命中(${en.matched_terms.join(',') || '频道内'})`
+                                            : '未命中规则词'}
+                                        </span>
+                                        {en.fallback_used && <span className="muted">（列表未见目标词后兜底打开）</span>}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                              {a.timeline.length > 0 && (
+                                <div>
+                                  <strong>闭环校验与自愈时间轴</strong>：
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', marginTop: '0.25rem' }}>
+                                    {a.timeline.map((ev, idx) => (
+                                      <span key={idx} className="badge" title={ev.ts}>
+                                        [{ev.kind}] {ev.detail}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                              {a.screenshot_urls.length > 0 && (
+                                <div>
+                                  <strong>真机落地留证截图</strong>（点击查看大图）：
+                                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.35rem' }}>
+                                    {a.screenshot_urls.map((url, idx) => (
+                                      <a key={idx} href={url} target="_blank" rel="noreferrer">
+                                        <img
+                                          src={url}
+                                          alt={`规则审计截图 ${idx + 1}`}
+                                          style={{
+                                            inlineSize: '92px',
+                                            blockSize: '180px',
+                                            objectFit: 'cover',
+                                            borderRadius: '8px',
+                                            border: '1px solid var(--border)',
+                                          }}
+                                        />
+                                      </a>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -666,6 +854,14 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
                 onChange={(e) => setForm((prev) => ({ ...prev, switch_content_modes: e.target.checked }))}
               />
               多关键词 / 频道内容自动轮换
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+              <input
+                type="checkbox"
+                checked={form.strict_match}
+                onChange={(e) => setForm((prev) => ({ ...prev, strict_match: e.target.checked }))}
+              />
+              严格命中关键词（未命中宁可继续下滑也不盲点偏题笔记）
             </label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
               <input

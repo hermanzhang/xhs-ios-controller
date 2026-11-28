@@ -256,6 +256,7 @@ export interface BrowseRuleItem {
   max_stay_sec: number;
   visit_creator_profiles: boolean;
   switch_content_modes: boolean;
+  strict_match?: boolean;
   weight: number;
   use_in_auto_rhythm: boolean;
   enabled: boolean;
@@ -281,14 +282,68 @@ export interface FreeBrowseSessionItem {
   max_stay_sec: number;
   visit_creator_profiles?: boolean;
   switch_content_modes?: boolean;
+  strict_match?: boolean;
   notes_viewed: number;
   creators_visited?: number;
   channel_switches?: number;
   current_channel_label?: string;
+  target_verified?: boolean;
+  verification_note?: string;
+  matched_notes_count?: number;
+  off_topic_notes_count?: number;
+  fallback_clicks_count?: number;
+  drift_repairs_count?: number;
+  ad_skipped_count?: number;
+  audit_id?: number | null;
+  screenshot_urls?: string[];
   started_at: string;
   ends_at: string;
   status: string;
   message: string;
+}
+
+export interface BrowseAuditEntryItem {
+  index: number;
+  title: string;
+  matched: boolean;
+  matched_terms: string[];
+  fallback_used: boolean;
+  ts: string;
+}
+
+export interface BrowseAuditTimelineItem {
+  ts: string;
+  kind: string;
+  detail: string;
+}
+
+export interface BrowseExecutionAuditItem {
+  id: number;
+  device_udid: string;
+  rule_id: number | null;
+  rule_name: string;
+  rule_mode: BrowseRuleMode | string;
+  is_manual: boolean;
+  strict_match: boolean;
+  expected_target: string;
+  target_verified: boolean;
+  verification_note: string;
+  status: string;
+  duration_seconds: number;
+  notes_viewed: number;
+  matched_notes_count: number;
+  off_topic_notes_count: number;
+  match_rate_pct: number;
+  fallback_clicks_count: number;
+  drift_repairs_count: number;
+  ad_skipped_count: number;
+  creators_visited: number;
+  channel_switches: number;
+  entries: BrowseAuditEntryItem[];
+  timeline: BrowseAuditTimelineItem[];
+  screenshot_urls: string[];
+  started_at: string;
+  ended_at: string | null;
 }
 
 export interface RhythmPlanItem {

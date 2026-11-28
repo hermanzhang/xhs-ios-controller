@@ -23,6 +23,7 @@ from backend.core.virtual_device import VirtualDeviceSession
 from backend.database import get_db, get_session
 from backend.models.orm import (
     AppSetting,
+    BrowseExecutionAudit,
     BrowseRule,
     Device,
     DmRule,
@@ -1171,6 +1172,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                 max_stay_sec=body.max_stay_sec,
                 visit_creator_profiles=body.visit_creator_profiles,
                 switch_content_modes=body.switch_content_modes,
+                strict_match=body.strict_match,
                 auto_resume_worker=body.auto_resume_worker,
                 is_manual=True,
                 rule_mode=body.rule_mode,
@@ -1219,6 +1221,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "max_stay_sec": int(r.max_stay_sec or 20),
             "visit_creator_profiles": bool(r.visit_creator_profiles),
             "switch_content_modes": bool(r.switch_content_modes),
+            "strict_match": bool(getattr(r, "strict_match", False)),
             "weight": int(r.weight or 100),
             "use_in_auto_rhythm": bool(r.use_in_auto_rhythm),
             "enabled": bool(r.enabled),
@@ -1297,6 +1300,60 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "message": f"已停止 {len(sessions)} 台设备的模拟浏览",
             "sessions": sessions,
         }
+
+    def _serialize_browse_audit(a: BrowseExecutionAudit) -> dict[str, Any]:
+        def _safe_list(raw: str) -> list[Any]:
+            try:
+                parsed = json.loads(raw or "[]")
+                return parsed if isinstance(parsed, list) else []
+            except Exception:
+                return []
+
+        checked_total = int(a.matched_notes_count or 0) + int(a.off_topic_notes_count or 0)
+        match_rate = round(100.0 * int(a.matched_notes_count or 0) / checked_total, 1) if checked_total > 0 else 100.0
+        return {
+            "id": a.id,
+            "device_udid": a.device_udid,
+            "rule_id": a.rule_id,
+            "rule_name": a.rule_name,
+            "rule_mode": a.rule_mode,
+            "is_manual": bool(a.is_manual),
+            "strict_match": bool(a.strict_match),
+            "expected_target": a.expected_target,
+            "target_verified": bool(a.target_verified),
+            "verification_note": a.verification_note,
+            "status": a.status,
+            "duration_seconds": int(a.duration_seconds or 0),
+            "notes_viewed": int(a.notes_viewed or 0),
+            "matched_notes_count": int(a.matched_notes_count or 0),
+            "off_topic_notes_count": int(a.off_topic_notes_count or 0),
+            "match_rate_pct": match_rate,
+            "fallback_clicks_count": int(a.fallback_clicks_count or 0),
+            "drift_repairs_count": int(a.drift_repairs_count or 0),
+            "ad_skipped_count": int(a.ad_skipped_count or 0),
+            "creators_visited": int(a.creators_visited or 0),
+            "channel_switches": int(a.channel_switches or 0),
+            "entries": _safe_list(a.entries_json),
+            "timeline": _safe_list(a.timeline_json),
+            "screenshot_urls": _safe_list(a.screenshot_paths_json),
+            "started_at": a.started_at.isoformat(),
+            "ended_at": a.ended_at.isoformat() if a.ended_at else None,
+        }
+
+    @router.get("/browse-audits")
+    async def list_browse_audits(
+        rule_id: int | None = Query(default=None),
+        udid: str = Query(default=""),
+        limit: int = Query(default=15, ge=1, le=50),
+        db: AsyncSession = Depends(get_db),
+    ) -> list[dict[str, Any]]:
+        stmt = select(BrowseExecutionAudit).order_by(BrowseExecutionAudit.id.desc()).limit(limit)
+        if rule_id is not None:
+            stmt = stmt.where(BrowseExecutionAudit.rule_id == rule_id)
+        if udid.strip():
+            stmt = stmt.where(BrowseExecutionAudit.device_udid == udid.strip())
+        rows = (await db.execute(stmt)).scalars().all()
+        return [_serialize_browse_audit(a) for a in rows]
 
     # --- Daily Rhythm, Night Curfew & Golden Publish Windows ---
 

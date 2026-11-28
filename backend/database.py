@@ -99,6 +99,10 @@ async def init_db() -> None:
             await conn.execute(text("ALTER TABLE replied_records ADD COLUMN like_sent BOOLEAN DEFAULT 0"))
         if "replied_at" not in reply_cols:
             await conn.execute(text("ALTER TABLE replied_records ADD COLUMN replied_at DATETIME"))
+
+        rule_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(browse_rules)"))).fetchall()}
+        if "strict_match" not in rule_cols:
+            await conn.execute(text("ALTER TABLE browse_rules ADD COLUMN strict_match BOOLEAN DEFAULT 0"))
     await seed_defaults()
 
 
