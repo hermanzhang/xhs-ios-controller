@@ -2444,5 +2444,166 @@ async def test_manual_reply_fail_loud_and_timestamp_utc(isolated_db, monkeypatch
             worker_registry.workers.pop(udid, None)
 
 
+@pytest.mark.asyncio
+async def test_reply_checks_current_screen_and_target_recipient(isolated_db, monkeypatch) -> None:
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, find_note_comment_reply_xy
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import worker_registry
+    from backend.models.orm import Device, RepliedRecord
+
+    # 1. Inline '回复' extraction matches real XHS comment drawer layout ('1小时前 辽宁 回复')
+    detail_blocks = [
+        OCRBlock(text="评论 3", x=0.035, y=0.125, w=0.097, h=0.016),
+        OCRBlock(text="让大家听到你的声音", x=0.192, y=0.174, w=0.305, h=0.019),
+        OCRBlock(text="Mashimaro", x=0.154, y=0.231, w=0.173, h=0.016),
+        OCRBlock(text="酒红开衫", x=0.151, y=0.254, w=0.139, h=0.018),
+        OCRBlock(text="1小时前 辽宁 回复", x=0.151, y=0.282, w=0.270, h=0.015),
+    ]
+    inline_xy = find_note_comment_reply_xy(detail_blocks, "Mashimaro &", "酒红开衫")
+    assert inline_xy is not None
+    assert 0.36 <= inline_xy[0] <= 0.42 and abs(inline_xy[1] - 0.2895) < 0.01
+
+    udid = "FAKE-CUR-SCREEN-01"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="Test iPhone", alias="当前界面校验机", group_name="all", connection_type="usb"))
+        rec = RepliedRecord(
+            device_udid=udid,
+            channel="comment",
+            note_fingerprint="note-fp-cur",
+            note_title="一件烟蓝针织马甲",
+            user_name="Mashimaro &",
+            comment_hash="hash-cur-01",
+            comment_text="酒红开衫",
+            intent_type="PENDING",
+            reply_text="",
+            match_source="sync",
+            status="pending",
+        )
+        db.add(rec)
+        await db.commit()
+        await db.refresh(rec)
+
+    class _CurrentScreenDriver:
+        def __init__(self) -> None:
+            self.scene_state = "note_detail_comment"  # note_detail_comment | open_self | open_other
+            self.reply_drawer = False
+            self.typed_value = ""
+            self.other_draft = ""
+            self.back_tapped = False
+            self.taps: list[tuple[float, float]] = []
+
+        async def screenshot_bytes(self) -> bytes:
+            return b"fake-jpeg"
+
+        async def source_xml(self) -> str:
+            if self.reply_drawer or self.scene_state in ("open_self", "open_other"):
+                ph = "回复 @路人甲" if self.scene_state == "open_other" else "回复 @Mashimaro🐰"
+                val = self.other_draft if self.scene_state == "open_other" else self.typed_value
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    f'<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="{val}" enabled="true" visible="true" x="24" y="411" width="366" height="40">'
+                    f'<XCUIElementTypeStaticText value="{ph}" enabled="true" visible="true" x="29" y="411" width="356" height="17"/>'
+                    '</XCUIElementTypeTextView>'
+                    '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="344" y="470" width="58" height="32"/>'
+                    '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            return (
+                '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                '<XCUIElementTypeButton name="返回" label="返回" enabled="true" visible="true" x="16" y="59" width="26" height="26"/>'
+                '</XCUIElementTypeApplication>'
+            )
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            self.taps.append((x, y))
+            if x < 0.15 and y < 0.14:
+                self.back_tapped = True
+                return
+            if self.scene_state == "note_detail_comment" and not self.reply_drawer and 0.35 <= x <= 0.43 and 0.27 <= y <= 0.31:
+                self.reply_drawer = True
+                return
+            if (self.reply_drawer or self.scene_state == "open_self") and 0.85 <= x <= 0.96 and 0.50 <= y <= 0.58:
+                self.reply_drawer = False
+                self.scene_state = "sent_done"
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return
+
+        async def input_text(self, text: str, submit: bool = False) -> None:
+            self.typed_value = text
+
+        async def launch_app(self, bundle_id: str) -> None:
+            return
+
+    sim = _CurrentScreenDriver()
+    orig_sleep = asyncio.sleep
+
+    async def fake_analyze(image_bytes: bytes, source_xml: str = "") -> ScreenPerception:
+        if sim.scene_state == "open_other":
+            blocks = [
+                OCRBlock(text="回复 @路人甲", x=0.06, y=0.45, w=0.30, h=0.02),
+                OCRBlock(text="发送", x=0.86, y=0.53, w=0.08, h=0.02),
+            ]
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+        if sim.reply_drawer or sim.scene_state == "open_self":
+            blocks = [
+                OCRBlock(text="发送", x=0.86, y=0.53, w=0.08, h=0.02),
+                OCRBlock(text=sim.typed_value[:10] if sim.typed_value else "回复 @Mashimaro", x=0.06, y=0.45, w=0.45, h=0.02),
+            ]
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+        return ScreenPerception(
+            scene="XHS_NOTE_DETAIL", blocks=detail_blocks, full_text=" | ".join(b.text for b in detail_blocks)
+        )
+
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8198,
+        mjpeg_port=9198,
+        wda_ready=True,
+        developer_mode=True,
+        driver=sim,  # type: ignore[arg-type]
+    )
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        try:
+            # A. Refuse when open reply box is targeting a different user with draft text
+            sim.scene_state = "open_other"
+            sim.other_draft = "别人未发完的草稿"
+            ok_wrong, msg_wrong = await w.send_manual_reply_on_phone(rec, "测试回复内容")
+            assert ok_wrong is False
+            assert "路人甲" in msg_wrong
+            ok_submit_wrong, msg_submit_wrong, _ = await w._submit_reply_text(
+                sim, "测试回复内容", expected_user=rec.user_name
+            )
+            assert ok_submit_wrong is False
+            assert "不一致" in msg_submit_wrong
+
+            # B. Already open for Mashimaro -> sends directly without navigating away
+            sim.scene_state = "open_self"
+            sim.typed_value = ""
+            ok_open, msg_open = await w.send_manual_reply_on_phone(rec, "你是想看酒红开衫怎么搭吗？")
+            assert ok_open is True
+            assert "当前回复框" in msg_open
+            assert sim.back_tapped is False
+
+            # C. Already on XHS_NOTE_DETAIL comment sheet showing Mashimaro's comment -> taps inline '回复' & sends directly
+            sim.scene_state = "note_detail_comment"
+            sim.reply_drawer = False
+            sim.typed_value = ""
+            sim.back_tapped = False
+            ok_cur, msg_cur = await w.send_manual_reply_on_phone(rec, "直接在当前评论页回复你呀~")
+            assert ok_cur is True
+            assert "当前笔记评论区" in msg_cur
+            assert sim.back_tapped is False
+        finally:
+            device_manager.runtimes.pop(udid, None)
+            worker_registry.workers.pop(udid, None)
+
+
+
 
 

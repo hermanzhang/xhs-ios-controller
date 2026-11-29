@@ -312,11 +312,86 @@ def _el_norm_box(el: ET.Element, app_w: float, app_h: float) -> tuple[float, flo
     return (x + w / 2.0) / app_w, (y + h / 2.0) / app_h, y / app_h, (y + h) / app_h
 
 
+def compact_match_text(text: str) -> str:
+    """Normalize usernames and comment snippets by removing spaces and emoji/OCR symbol drift."""
+    return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", text or "").lower()
+
+
+def users_match(a: str, b: str) -> bool:
+    ca = compact_match_text(a)
+    cb = compact_match_text(b)
+    if not ca or not cb:
+        return False
+    return ca == cb or (min(len(ca), len(cb)) >= 2 and (ca in cb or cb in ca))
+
+
+def find_note_comment_reply_xy(
+    blocks: list[OCRBlock], user_name: str, comment_text: str
+) -> tuple[float, float] | None:
+    """Locate the inline '回复' button for a specific fan comment visible on XHS_NOTE_DETAIL / comment drawer."""
+    rec_comment = compact_match_text(comment_text)
+    if not rec_comment:
+        return None
+    prefix = rec_comment[:8]
+
+    user_blocks = sorted(
+        (b for b in blocks if 0.10 <= b.cy <= 0.86 and b.cx < 0.72 and users_match(b.text, user_name)),
+        key=lambda b: b.cy,
+    )
+    for ub in user_blocks:
+        body_candidates = [
+            b
+            for b in blocks
+            if 0.005 <= (b.cy - ub.cy) <= 0.11
+            and b.cx < 0.85
+            and "回复" not in b.text
+        ]
+        matched_body: OCRBlock | None = None
+        for cb in body_candidates:
+            comp = compact_match_text(cb.text)
+            if not comp:
+                continue
+            if comp.startswith(prefix) or rec_comment.startswith(comp[:8]):
+                matched_body = cb
+                break
+            if len(rec_comment) >= 8 and (prefix in comp or comp[:8] in rec_comment):
+                matched_body = cb
+                break
+        if matched_body is None:
+            continue
+
+        # Locate '回复' either standalone or at the tail of '1小时前 辽宁 回复' below matched comment
+        reply_candidates = sorted(
+            (
+                b
+                for b in blocks
+                if -0.005 <= (b.cy - matched_body.cy) <= 0.09
+                and b.cx < 0.72
+                and "回复" in b.text
+                and "回复了" not in b.text
+                and "回复 @" not in b.text
+                and "回复@" not in b.text
+                and "回复 " not in b.text.strip()[:3]  # exclude '回复 晓晚穿搭：买'
+            ),
+            key=lambda b: b.cy,
+        )
+        if not reply_candidates:
+            continue
+        rb = reply_candidates[0]
+        txt = rb.text.strip()
+        if txt == "回复" or txt.endswith("回复") and len(txt) <= 4:
+            return rb.cx, rb.cy
+        if txt.endswith("回复"):
+            return min(0.95, rb.x + max(rb.w * 0.88, rb.w - 0.03)), rb.cy
+    return None
+
+
 def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
-    """Extract visible keyboard, input field, non-keyboard send button, and back button from WDA XML."""
+    """Extract visible keyboard, input field, reply target, non-keyboard send button, and back button from WDA XML."""
     result: dict[str, Any] = {
         "keyboard_top": None,
         "input_box": None,
+        "reply_target": "",
         "send_btn": None,
         "back_btn": None,
     }
@@ -360,14 +435,18 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
 
         if el.tag in ("XCUIElementTypeTextView", "XCUIElementTypeTextField", "XCUIElementTypeSearchField"):
             if 0.12 <= cy <= 0.96 and el.attrib.get("enabled", "true") == "true":
-                val = (el.attrib.get("value") or el.attrib.get("label") or "").strip()
+                raw_val = (el.attrib.get("value") or el.attrib.get("label") or "").strip()
+                val = raw_val
+                child_texts = [
+                    (c.attrib.get("value") or c.attrib.get("label") or "").strip()
+                    for c in el
+                    if c.tag == "XCUIElementTypeStaticText"
+                ]
+                for ph in [raw_val, *child_texts]:
+                    m_target = re.match(r"回复\s*@(.+)", ph)
+                    if m_target and cy >= 0.30 and not result["reply_target"]:
+                        result["reply_target"] = m_target.group(1).strip()
                 if not val or any(val.startswith(p) for p in placeholder_prefixes):
-                    # Collect non-placeholder child StaticText if present
-                    child_texts = [
-                        (c.attrib.get("value") or c.attrib.get("label") or "").strip()
-                        for c in el
-                        if c.tag == "XCUIElementTypeStaticText"
-                    ]
                     non_ph = " ".join(
                         t for t in child_texts if t and not any(t.startswith(p) for p in placeholder_prefixes)
                     ).strip()
