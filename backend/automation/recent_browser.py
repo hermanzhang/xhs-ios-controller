@@ -135,24 +135,30 @@ async def handle_browse_risk_block(
 async def open_home_and_search(driver: Any, query: str, *, allow_suggestion: bool = True) -> tuple[Any, bytes]:
     is_virtual = isinstance(driver, VirtualDeviceSession)
     perc, shot = await check_screen_safe(driver)
-    home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
-    if home_tab:
-        await driver.tap_norm(home_tab.cx, home_tab.cy)
-        await asyncio.sleep(0.4 if is_virtual else random.uniform(0.9, 1.6))
+    was_search_page = perc.scene == "XHS_SEARCH_RESULTS"
+    if not was_search_page:
+        home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
+        if home_tab:
+            await driver.tap_norm(home_tab.cx, home_tab.cy)
+            await asyncio.sleep(0.4 if is_virtual else random.uniform(0.9, 1.6))
+            perc, shot = await check_screen_safe(driver)
+
+        search_btn = find_block([b for b in perc.blocks if b.cy < 0.16], ("搜索", "大家都在搜"))
+        if search_btn:
+            await driver.tap_norm(search_btn.cx, search_btn.cy)
+        else:
+            nav_ref = find_block([b for b in perc.blocks if b.cy < 0.16], ("发现", "关注", "附近"))
+            await driver.tap_norm(0.91, nav_ref.cy if nav_ref else 0.075)
+        await asyncio.sleep(0.25 if is_virtual else random.uniform(0.8, 1.4))
         perc, shot = await check_screen_safe(driver)
 
-    search_btn = find_block([b for b in perc.blocks if b.cy < 0.16], ("搜索", "大家都在搜"))
-    if search_btn:
-        await driver.tap_norm(search_btn.cx, search_btn.cy)
-    else:
-        nav_ref = find_block([b for b in perc.blocks if b.cy < 0.16], ("发现", "关注", "附近"))
-        await driver.tap_norm(0.91, nav_ref.cy if nav_ref else 0.075)
-    await asyncio.sleep(0.25 if is_virtual else random.uniform(0.8, 1.4))
-
-    perc, shot = await check_screen_safe(driver)
     search_box = find_block([b for b in perc.blocks if b.cy < 0.15 and b.cx < 0.75], ("搜",))
     await driver.tap_norm(search_box.cx if search_box else 0.42, search_box.cy if search_box else 0.075)
     await asyncio.sleep(0.15 if is_virtual else random.uniform(0.35, 0.65))
+    if (not is_virtual) and was_search_page:
+        # Clear existing search query via the inline 'x' icon on the right side of search bar
+        await driver.tap_norm(0.775, 0.078)
+        await asyncio.sleep(random.uniform(0.25, 0.45))
 
     clean_q = query[:24]
     picked_suggestion = False
@@ -177,7 +183,7 @@ async def open_home_and_search(driver: Any, query: str, *, allow_suggestion: boo
         await asyncio.sleep(0.3 if is_virtual else random.uniform(1.2, 2.0))
 
     perc, shot = await check_screen_safe(driver)
-    if not find_block([b for b in perc.blocks if b.cy < 0.24], ("全部", "综合", "最新", "笔记", "图文")):
+    if not find_block([b for b in perc.blocks if b.cy < 0.24], ("全部", "综合", "最新", "笔记", "图文", "图片")):
         search_trigger = find_block(
             [b for b in perc.blocks if (b.cy < 0.15 and b.cx > 0.78) or (b.cy > 0.72 and b.cx > 0.72)],
             ("搜索",),

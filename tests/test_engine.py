@@ -1429,6 +1429,20 @@ async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolate
             monkeypatch.setattr(ocr_mod, "recognize_image_bytes", _fake_rec)
             parsed_det = await ocr_mod.analyze_screen(b"fake")
             assert parsed_det.scene == "XHS_NOTE_DETAIL"
+
+            # Verify real Xiaohongshu Search Results bar ('搜索' + '全部=' + '图片/视频/综合' without '取消')
+            async def _fake_search_rec(_: bytes):
+                return [
+                    OCRBlock(text="美拉德风衣", x=0.22, y=0.06, w=0.30, h=0.04),
+                    OCRBlock(text="搜索", x=0.86, y=0.06, w=0.08, h=0.04),
+                    OCRBlock(text="全部=", x=0.08, y=0.11, w=0.08, h=0.04),
+                    OCRBlock(text="图片", x=0.51, y=0.11, w=0.08, h=0.04),
+                    OCRBlock(text="视频", x=0.65, y=0.11, w=0.08, h=0.04),
+                    OCRBlock(text="最新", x=0.39, y=0.15, w=0.08, h=0.04),
+                ]
+            monkeypatch.setattr(ocr_mod, "recognize_image_bytes", _fake_search_rec)
+            parsed_sr = await ocr_mod.analyze_screen(b"fake")
+            assert parsed_sr.scene == "XHS_SEARCH_RESULTS"
             monkeypatch.undo()
 
             stage_calls: list[tuple[str, float, float]] = []

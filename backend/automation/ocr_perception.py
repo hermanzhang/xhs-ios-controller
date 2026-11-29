@@ -221,6 +221,17 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
                 risk_reason=f"检测到登录状态异常：{cue}",
             )
 
+    top_joined = " | ".join(b.text for b in blocks if b.cy <= 0.22)
+    is_search_results = (
+        'scene="XHS_SEARCH_RESULTS"' in source_xml
+        or ("取消" in joined and ("全部" in joined or "最新" in joined or "猜你想搜" in joined))
+        or (
+            "搜索" in top_joined
+            and "全部" in top_joined
+            and any(k in top_joined for k in ("用户", "商品", "图片", "视频", "图文", "综合", "最新"))
+        )
+    )
+
     if (
         'scene="XHS_COMMENT_NOTIFICATIONS"' in source_xml
         or (("收到的评论" in joined or "评论和" in joined or "评论了你的笔记" in joined) and "赞和收藏" not in joined)
@@ -241,7 +252,7 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         or ("消息" in joined and "评论和" in joined and "评论了你的笔记" not in joined)
     ):
         scene = "XHS_MESSAGES_LIST"
-    elif 'scene="XHS_SEARCH_RESULTS"' in source_xml or ("取消" in joined and ("全部" in joined or "最新" in joined or "猜你想搜" in joined)):
+    elif is_search_results:
         scene = "XHS_SEARCH_RESULTS"
     elif 'scene="XHS_CREATOR_PROFILE"' in source_xml or (
         "获赞与收藏" in joined and ("发私信" in joined or "TA的" in joined or ("粉丝" in joined and "编辑资料" not in joined and "我" not in joined))

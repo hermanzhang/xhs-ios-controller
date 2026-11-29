@@ -31,6 +31,16 @@ NAV_LABELS = frozenset(
     {"首页", "发现", "附近", "关注", "全部", "最新", "最热", "用户", "取消", "购物", "消息", "我", "搜索", "推荐"}
 )
 DISCOVER_CATEGORY_CUES = ("穿搭", "日常", "护肤", "美妆", "摄影", "家居", "旅行", "美食", "健身")
+SEARCH_TAB_ALIASES: dict[str, tuple[str, ...]] = {
+    "图文": ("图文", "图片", "笔记"),
+    "图片": ("图片", "图文"),
+    "全部": ("全部",),
+    "视频": ("视频",),
+    "最新": ("最新",),
+    "最热": ("最热", "热门"),
+    "用户": ("用户",),
+    "商品": ("商品",),
+}
 AD_FILTER_CUES = ("广告", "赞助", "直播中", "去购买", "热卖", "旗舰店", "带货", "立即购买", "商品详情")
 COMMERCE_DETAIL_CUES = ("立即购买", "加入购物车", "商品详情", "去店铺", "已售")
 MAX_AUDIT_SCREENSHOTS = 2
@@ -440,15 +450,16 @@ class FreeBrowseSimulator:
         if not tab or tab == "全部":
             state.current_channel_label = f"搜索:{kw}"
             return True, pre_perc
+        tab_cues = SEARCH_TAB_ALIASES.get(tab, (tab,))
         perc = pre_perc
         if perc is None:
             perc, _ = await check_screen_safe(driver)
-        target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.24], (tab,))
+        target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.24], tab_cues)
         if not target_btn:
             await driver.swipe_norm(0.78, 0.145, 0.30, 0.145, duration_ms=280, bezier=True)
             await self._sleep_cancellable(state, 0.15 if is_virtual else 0.6)
             perc, _ = await check_screen_safe(driver)
-            target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.24], (tab,))
+            target_btn = find_block([b for b in perc.blocks if 0.09 <= b.cy <= 0.24], tab_cues)
         if target_btn:
             await driver.tap_norm(target_btn.cx, target_btn.cy)
             await self._sleep_cancellable(state, 0.15 if is_virtual else 1.1)
@@ -548,7 +559,7 @@ class FreeBrowseSimulator:
         if expect_search and perc.scene != "XHS_SEARCH_RESULTS":
             await self._return_to_feed(driver, state, is_virtual)
             perc, shot = await check_screen_safe(driver)
-            if perc.scene != "XHS_SEARCH_RESULTS":
+            if perc.scene != "XHS_SEARCH_RESULTS" and state.drift_repairs_count < 3:
                 state.drift_repairs_count += 1
                 kw = state.active_search_keyword or (state.keywords_pool[0] if state.keywords_pool else "穿搭")
                 self._record_event(state, "drift_repaired", f"检测到偏离页({perc.scene})，自动重进搜索[{kw}]")
@@ -558,7 +569,7 @@ class FreeBrowseSimulator:
         if state.rule_mode in ("discover_category", "channel") and perc.scene != "XHS_HOME_FEED":
             await self._return_to_feed(driver, state, is_virtual)
             perc, shot = await check_screen_safe(driver)
-            if perc.scene != "XHS_HOME_FEED":
+            if perc.scene != "XHS_HOME_FEED" and state.drift_repairs_count < 3:
                 state.drift_repairs_count += 1
                 self._record_event(state, "drift_repaired", f"检测到偏离页({perc.scene})，恢复首页[{state.current_channel_label}]")
                 _, perc, shot = await self._apply_home_channel_and_category(driver, state, is_virtual)
@@ -887,7 +898,8 @@ class FreeBrowseSimulator:
 
         seen_snippets: set[str] = set()
         last_switch_notes = 0
-        next_switch_delta = 1 if isinstance(rt.driver, VirtualDeviceSession) else random.randint(1, 3)
+        is_virtual_init = isinstance(rt.driver, VirtualDeviceSession)
+        next_switch_delta = 1 if is_virtual_init else (random.randint(3, 5) if state.rule_mode == "search" else random.randint(2, 4))
 
         async with self._lock_for(udid):
             existing_worker = self.workers.workers.get(udid)
@@ -949,7 +961,7 @@ class FreeBrowseSimulator:
                         and rem_sec > (0.5 if is_virtual else 4.0)
                     ):
                         last_switch_notes = state.notes_viewed
-                        next_switch_delta = 2 if is_virtual else random.randint(1, 3)
+                        next_switch_delta = 2 if is_virtual else (random.randint(3, 5) if state.rule_mode == "search" else random.randint(2, 4))
                         initial_perc = None
                         await self._switch_content_channel(state, rt.driver, is_virtual)
                         if self._is_expired(state):
