@@ -23,6 +23,14 @@ from backend.automation.daily_rhythm import (
     to_local,
 )
 from backend.automation.ocr_perception import analyze_screen, find_block
+from backend.automation.photo_picker import (
+    PickerCell,
+    PickerLayout,
+    compute_thumb_vector,
+    find_matching_cell,
+    find_xml_action_button,
+    parse_picker_xml,
+)
 from backend.automation.recent_browser import RecentPublishBrowser
 from backend.automation.user_simulator import FreeBrowseSimulator
 from backend.automation.worker import WorkerRegistry
@@ -231,6 +239,58 @@ XHS_EDITOR_CUES = ("填写标题", "添加标题", "添加正文", "发笔记", 
 XHS_ACTION_SHEET_CUES = ("从相册选择",)
 XHS_BOTTOM_TAB_LABELS = frozenset({"首页", "市集", "购物", "消息", "我"})
 XHS_POPUP_DISMISS_CUES = ("允许完全访问", "允许访问所有照片", "允许所有照片", "允许", "以后再说", "我知道了", "跳过", "暂不更新")
+
+
+def _load_target_vectors(media_paths: list[Path] | None) -> list[list[float]]:
+    if not media_paths:
+        return []
+    vecs: list[list[float]] = []
+    for p in media_paths[:9]:
+        if not p.exists() or not p.is_file():
+            return []
+        try:
+            with Image.open(p) as im:
+                vecs.append(compute_thumb_vector(im, crop_square=True))
+        except Exception:
+            return []
+    return vecs
+
+
+def _picker_layout_signature(layout: PickerLayout) -> tuple[Any, ...]:
+    return (
+        layout.photos_tab_selected,
+        layout.selected_count,
+        tuple(
+            (round(c.x, 1), round(c.y, 1), round(c.w, 1), round(c.h, 1), c.is_selected, c.is_video)
+            for c in layout.cells[:24]
+        ),
+    )
+
+
+def _nearest_cell_selected(layout: PickerLayout, ref: PickerCell) -> bool:
+    best = min(
+        layout.cells,
+        key=lambda c: abs(c.x - ref.x) + abs(c.y - ref.y),
+        default=None,
+    )
+    if best is None:
+        return False
+    if abs(best.x - ref.x) + abs(best.y - ref.y) > max(ref.w, 40.0):
+        return False
+    return best.is_selected
+
+
+def _find_nearest_unselected_cell(layout: PickerLayout, ref: PickerCell) -> PickerCell | None:
+    best = min(
+        (c for c in layout.cells if not c.is_selected and not c.is_video),
+        key=lambda c: abs(c.x - ref.x) + abs(c.y - ref.y),
+        default=None,
+    )
+    if best is None:
+        return None
+    if abs(best.x - ref.x) + abs(best.y - ref.y) > max(ref.w, 40.0):
+        return None
+    return best
 
 
 class PublishManager:
@@ -533,9 +593,10 @@ class PublishManager:
             tags = json.loads(task.tags_json or "[]")
             full_content = _format_full_content(task.content, tags)
 
-            # Push in reverse order so the first image appears as newest/top-left cover in Photos
+            # Push in forward order so chronological bottom-up pickers align 01..N left-to-right;
+            # real-iOS picker matches each saved image visually regardless of album sort order.
             is_virtual_drv = isinstance(rt.driver, VirtualDeviceSession)
-            for img_path in reversed(media_paths):
+            for img_path in media_paths:
                 await rt.driver.save_media_to_photos(img_path.read_bytes())
                 await asyncio.sleep(0.1 if is_virtual_drv else random.uniform(0.85, 2.05))
 
@@ -566,6 +627,7 @@ class PublishManager:
                     bool(task.mark_ai_content),
                     humanize_typing=bool(getattr(setting, "humanize_typing_enabled", True)) if setting else True,
                     pre_warmup=bool(getattr(setting, "publish_pre_warmup_enabled", True)) if setting else True,
+                    media_paths=media_paths,
                 )
                 if not ok:
                     if err == "CAPTCHA_BLOCK":
@@ -873,21 +935,252 @@ class PublishManager:
 
         raise RuntimeError(f"未能进入小红书选图页面（当前场景：{perc.scene} / 识别：{perc.full_text[:45] or '空屏或未解锁'}）")
 
-    async def _advance_to_editor(self, task_id: int, driver: Any, image_count: int) -> Any:
+    async def _capture_picker_state(
+        self, driver: Any
+    ) -> tuple[Any, PickerLayout | None, Image.Image | None]:
+        shot = await driver.screenshot_bytes()
+        perc = await analyze_screen(shot)
+        if perc.is_risk_blocked:
+            raise RuntimeError("CAPTCHA_BLOCK")
+        if any(k in perc.full_text for k in XHS_EDITOR_CUES):
+            return perc, None, None
+        if not hasattr(driver, "source_xml") or not hasattr(driver, "window_size"):
+            return perc, None, None
+        try:
+            with Image.open(io.BytesIO(shot)) as im:
+                screen_img = im.convert("RGB")
+        except Exception:
+            return perc, None, None
+        xml_text = await driver.source_xml()
+        win_w, win_h = await driver.window_size()
+        layout = parse_picker_xml(xml_text, win_w, win_h)
+        return perc, layout, screen_img
+
+    async def _resolve_button_xy(
+        self,
+        driver: Any,
+        perc: Any,
+        cues: tuple[str, ...],
+        *,
+        exact_fallback: str | None = None,
+    ) -> tuple[float, float] | None:
+        btn = find_block(perc.blocks, cues)
+        if btn is None and exact_fallback:
+            btn = next((b for b in perc.blocks if b.text.strip() == exact_fallback), None)
+        if btn is not None:
+            return btn.cx, btn.cy
+        if hasattr(driver, "source_xml") and hasattr(driver, "window_size"):
+            xml_text = await driver.source_xml()
+            win_w, win_h = await driver.window_size()
+            xml_cues = (*cues, exact_fallback) if exact_fallback else cues
+            return find_xml_action_button(xml_text, win_w, win_h, xml_cues)
+        return None
+
+    async def _locate_target_with_nudges(
+        self,
+        driver: Any,
+        target_vecs: list[list[float]],
+        target_idx: int,
+        perc: Any,
+        layout: PickerLayout,
+        screen_img: Image.Image,
+    ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
+        for _ in range(3):
+            tappable, clipped, clip_dir, _ = find_matching_cell(
+                target_vecs, target_idx, layout, screen_img
+            )
+            if tappable is not None:
+                return perc, layout, screen_img, tappable
+            if clipped is None or not clip_dir:
+                break
+            prev_sig = _picker_layout_signature(layout)
+            if clip_dir == "clipped_bottom":
+                await driver.swipe_norm(0.50, 0.58, 0.50, 0.36, duration_ms=280, bezier=False)
+            else:
+                await driver.swipe_norm(0.50, 0.36, 0.50, 0.58, duration_ms=280, bezier=False)
+            await asyncio.sleep(0.55)
+            perc, new_layout, new_img = await self._capture_picker_state(driver)
+            if new_layout is None or new_img is None:
+                return perc, new_layout, new_img, None
+            layout, screen_img = new_layout, new_img
+            if _picker_layout_signature(layout) == prev_sig:
+                tappable2, _, _, _ = find_matching_cell(target_vecs, target_idx, layout, screen_img)
+                return perc, layout, screen_img, tappable2
+        return perc, layout, screen_img, None
+
+    async def _sweep_for_target(
+        self,
+        driver: Any,
+        target_vecs: list[list[float]],
+        target_idx: int,
+        perc: Any,
+        layout: PickerLayout,
+        screen_img: Image.Image,
+        *,
+        swipe_args: tuple[float, float, float, float],
+        max_swipes: int,
+    ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
+        fx, fy, tx, ty = swipe_args
+        for _ in range(max_swipes):
+            prev_sig = _picker_layout_signature(layout)
+            await driver.swipe_norm(fx, fy, tx, ty, duration_ms=300, bezier=False)
+            await asyncio.sleep(0.60)
+            perc, new_layout, new_img = await self._capture_picker_state(driver)
+            if new_layout is None or new_img is None:
+                return perc, new_layout, new_img, None
+            layout, screen_img = new_layout, new_img
+            perc, layout2, img2, found = await self._locate_target_with_nudges(
+                driver, target_vecs, target_idx, perc, layout, screen_img
+            )
+            if layout2 is None or img2 is None:
+                return perc, layout2, img2, None
+            layout, screen_img = layout2, img2
+            if found is not None:
+                return perc, layout, screen_img, found
+            if _picker_layout_signature(layout) == prev_sig:
+                break
+        return perc, layout, screen_img, None
+
+    async def _pick_visual_media_cells(
+        self,
+        task_id: int,
+        driver: Any,
+        target_vecs: list[list[float]],
+        perc: Any,
+        layout: PickerLayout,
+        screen_img: Image.Image,
+    ) -> tuple[Any, PickerLayout | None]:
+        total = len(target_vecs)
+        for target_idx in range(total):
+            await self._update_task(
+                task_id, progress=f"正在视觉匹配并勾选第 {target_idx + 1}/{total} 张待发布图片..."
+            )
+            perc, layout2, img2, found = await self._locate_target_with_nudges(
+                driver, target_vecs, target_idx, perc, layout, screen_img
+            )
+            if layout2 is None or img2 is None:
+                return perc, layout2
+            layout, screen_img = layout2, img2
+
+            if found is None:
+                # Tray popup covers bottom row (or multi-row sets need scroll down toward newest items first)
+                perc, layout2, img2, found = await self._sweep_for_target(
+                    driver, target_vecs, target_idx, perc, layout, screen_img,
+                    swipe_args=(0.50, 0.62, 0.50, 0.28), max_swipes=4,
+                )
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+
+            if found is None:
+                # Scan upward toward earlier items (multi-screen batches or newest-at-top sorting)
+                perc, layout2, img2, found = await self._sweep_for_target(
+                    driver, target_vecs, target_idx, perc, layout, screen_img,
+                    swipe_args=(0.50, 0.30, 0.50, 0.72), max_swipes=8,
+                )
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+
+            if found is None and layout.photos_tab_center and not layout.photos_tab_selected:
+                # Switch to pure '照片' tab to exclude mixed videos cleanly and rescan
+                await driver.tap_norm(*layout.photos_tab_center, jitter=False)
+                await asyncio.sleep(1.0)
+                perc, layout2, img2 = await self._capture_picker_state(driver)
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+                perc, layout2, img2, found = await self._locate_target_with_nudges(
+                    driver, target_vecs, target_idx, perc, layout, screen_img
+                )
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+                if found is None:
+                    perc, layout2, img2, found = await self._sweep_for_target(
+                        driver, target_vecs, target_idx, perc, layout, screen_img,
+                        swipe_args=(0.50, 0.70, 0.50, 0.24), max_swipes=10,
+                    )
+                    if layout2 is None or img2 is None:
+                        return perc, layout2
+                    layout, screen_img = layout2, img2
+                if found is None:
+                    perc, layout2, img2, found = await self._sweep_for_target(
+                        driver, target_vecs, target_idx, perc, layout, screen_img,
+                        swipe_args=(0.50, 0.30, 0.50, 0.74), max_swipes=10,
+                    )
+                    if layout2 is None or img2 is None:
+                        return perc, layout2
+                    layout, screen_img = layout2, img2
+
+            if found is None:
+                raise RuntimeError(
+                    f"未能在小红书相册中匹配到第 {target_idx + 1}/{total} 张待发布图片（已停止选图，避免误选相册中其他照片或视频）"
+                )
+
+            prev_count = layout.selected_count
+            tap_x = found.btn_cx / layout.win_w
+            tap_y = found.btn_cy / layout.win_h
+            confirmed = False
+            for tap_try in range(2):
+                await driver.tap_norm(tap_x, tap_y, jitter=False)
+                await asyncio.sleep(random.uniform(0.45, 0.72))
+                perc, post_layout, post_img = await self._capture_picker_state(driver)
+                if post_layout is None or post_img is None:
+                    return perc, post_layout
+                layout, screen_img = post_layout, post_img
+                if layout.selected_count > prev_count or _nearest_cell_selected(layout, found):
+                    confirmed = True
+                    break
+                if tap_try == 0:
+                    re_cell = _find_nearest_unselected_cell(layout, found)
+                    if re_cell is not None:
+                        tap_x = re_cell.btn_cx / layout.win_w
+                        tap_y = re_cell.btn_cy / layout.win_h
+
+            if not confirmed:
+                raise RuntimeError(
+                    f"已定位第 {target_idx + 1}/{total} 张待发布图片但勾选未生效（当前已选 {layout.selected_count} 张），已中止以防错发"
+                )
+
+        return perc, layout
+
+    async def _advance_to_editor(
+        self,
+        task_id: int,
+        driver: Any,
+        image_count: int,
+        media_paths: list[Path] | None = None,
+    ) -> Any:
         await self._update_task(task_id, progress=f"正在选取刚推送的 {image_count} 张穿搭图...")
         pick_total = min(9, max(1, image_count))
-        for i in range(pick_total):
-            col = i % 4
-            row = i // 4
-            cx = 0.21 + col * 0.25
-            cy = 0.21 + row * 0.145
-            await driver.tap_norm(cx, cy, jitter=True)
-            await asyncio.sleep(random.uniform(0.32, 0.68))
+        target_vecs = _load_target_vectors(media_paths)
+        perc, layout, screen_img = await self._capture_picker_state(driver)
 
-        perc = await self._snap_and_check_risk(driver)
+        if target_vecs and layout is not None and screen_img is not None:
+            perc, layout = await self._pick_visual_media_cells(
+                task_id, driver, target_vecs, perc, layout, screen_img
+            )
+        elif not any(k in perc.full_text for k in XHS_EDITOR_CUES):
+            # Fallback 3-column checkbox grid (used only when XML / image bytes are unavailable, e.g. mock drivers)
+            for i in range(pick_total):
+                col = i % 3
+                row = i // 3
+                cx = 0.291 + col * 0.333
+                cy = 0.210 + row * 0.154
+                await driver.tap_norm(cx, cy, jitter=True)
+                await asyncio.sleep(random.uniform(0.32, 0.68))
+            perc = await self._snap_and_check_risk(driver)
+
         if not any(k in perc.full_text for k in XHS_EDITOR_CUES):
-            next_btn = find_block(perc.blocks, ("下一步",))
-            await driver.tap_norm(next_btn.cx if next_btn else 0.86, next_btn.cy if next_btn else 0.94)
+            next_xy: tuple[float, float] | None = None
+            if layout is not None and layout.next_btn_visible and layout.next_btn_center:
+                if layout.selected_count <= 0:
+                    raise RuntimeError("选图数量为 0，已中止点击「下一步」以防误触发空选状态")
+                next_xy = layout.next_btn_center
+            else:
+                next_xy = await self._resolve_button_xy(driver, perc, ("下一步",))
+            await driver.tap_norm(next_xy[0] if next_xy else 0.74, next_xy[1] if next_xy else 0.93)
             await asyncio.sleep(random.uniform(1.4, 2.3))
             perc = await self._snap_and_check_risk(driver)
 
@@ -895,9 +1188,9 @@ class PublishManager:
         for _ in range(2):
             if any(k in perc.full_text for k in XHS_EDITOR_CUES):
                 return perc
-            next_btn2 = find_block(perc.blocks, ("下一步",))
-            if next_btn2:
-                await driver.tap_norm(next_btn2.cx, next_btn2.cy)
+            next2_xy = await self._resolve_button_xy(driver, perc, ("下一步",))
+            if next2_xy:
+                await driver.tap_norm(next2_xy[0], next2_xy[1])
                 await asyncio.sleep(random.uniform(1.2, 2.0))
                 perc = await self._snap_and_check_risk(driver)
             else:
@@ -924,11 +1217,12 @@ class PublishManager:
         *,
         humanize_typing: bool = True,
         pre_warmup: bool = True,
+        media_paths: list[Path] | None = None,
     ) -> tuple[bool, str]:
         try:
             perc = await self._ensure_xhs_open_picker(task_id, driver, pre_warmup=pre_warmup)
             if not any(k in perc.full_text for k in XHS_EDITOR_CUES):
-                perc = await self._advance_to_editor(task_id, driver, image_count)
+                perc = await self._advance_to_editor(task_id, driver, image_count, media_paths=media_paths)
         except RuntimeError as exc:
             return False, str(exc)
 
@@ -973,18 +1267,15 @@ class PublishManager:
         if perc.is_risk_blocked:
             return False, "CAPTCHA_BLOCK"
         if mode == "draft":
-            draft_btn = find_block(perc.blocks, ("存草稿", "保存草稿"))
-            if not draft_btn:
+            draft_xy = await self._resolve_button_xy(driver, perc, ("存草稿", "保存草稿"))
+            if not draft_xy:
                 return False, "未在发布页识别到「存草稿」按钮"
-            await driver.tap_norm(draft_btn.cx, draft_btn.cy)
+            await driver.tap_norm(draft_xy[0], draft_xy[1])
         else:
-            pub_btn = find_block(perc.blocks, ("发笔记", "发布笔记")) or next(
-                (b for b in perc.blocks if b.text.strip() == "发布"),
-                None,
-            )
-            if not pub_btn:
+            pub_xy = await self._resolve_button_xy(driver, perc, ("发笔记", "发布笔记"), exact_fallback="发布")
+            if not pub_xy:
                 return False, "未在发布页识别到「发笔记 / 发布笔记」按钮"
-            await driver.tap_norm(pub_btn.cx, pub_btn.cy)
+            await driver.tap_norm(pub_xy[0], pub_xy[1])
 
         # Post-publish OCR outcome verification to catch silent rejections or captchas
         await asyncio.sleep(random.uniform(3.0, 4.8))

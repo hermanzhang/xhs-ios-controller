@@ -1576,3 +1576,264 @@ async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolate
             assert "真实UI适配测试" in flow_drv.typed
         finally:
             await device_manager.remove_virtual_device(v_udid)
+
+
+@pytest.mark.asyncio
+async def test_visual_photo_picker_matches_exact_images_and_fails_loud_when_missing(isolated_db, monkeypatch, tmp_path):
+    """Verify XML + visual picker ignores videos, picks newest duplicates & scrolls uncovered tray rows."""
+    import io
+    from PIL import Image, ImageDraw
+    from backend.automation.photo_picker import parse_picker_xml
+    from backend.automation.worker import WorkerRegistry
+    from backend.automation.publisher import PublishManager
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.core.device_manager import DeviceManager
+    import backend.automation.publisher as pub_mod
+
+    def _make_pattern_img(path: Path, bg: tuple[int, int, int], fg: tuple[int, int, int], shape: str) -> Image.Image:
+        im = Image.new("RGB", (300, 400), bg)
+        draw = ImageDraw.Draw(im)
+        if shape == "diag":
+            draw.polygon([(20, 40), (280, 60), (240, 360), (40, 320)], fill=fg)
+            draw.ellipse((90, 120, 210, 240), fill=(250, 245, 235))
+        elif shape == "bars":
+            draw.rectangle((30, 50, 130, 360), fill=fg)
+            draw.rectangle((160, 80, 270, 340), fill=(bg[0] // 2, 200, fg[2]))
+        elif shape == "cross":
+            draw.rectangle((110, 20, 190, 380), fill=fg)
+            draw.rectangle((20, 150, 280, 230), fill=(240, 190, 70))
+        else:
+            draw.ellipse((40, 60, 260, 340), fill=fg)
+        im.save(path, format="JPEG", quality=95)
+        return im
+
+    def _center_sq(im: Image.Image, size: int = 138) -> Image.Image:
+        cw, ch = im.size
+        m = min(cw, ch)
+        return im.crop(((cw - m) // 2, (ch - m) // 2, (cw + m) // 2, (ch + m) // 2)).resize((size, size))
+
+    p1 = tmp_path / "01.jpg"
+    p2 = tmp_path / "02.jpg"
+    p3 = tmp_path / "03.jpg"
+    distract_a = tmp_path / "dist_a.jpg"
+    distract_b = tmp_path / "dist_b.jpg"
+    im1 = _make_pattern_img(p1, (235, 220, 205), (45, 75, 130), "diag")
+    im2 = _make_pattern_img(p2, (220, 235, 210), (165, 65, 75), "bars")
+    im3 = _make_pattern_img(p3, (210, 220, 240), (35, 115, 95), "cross")
+    dis_a = _make_pattern_img(distract_a, (60, 60, 65), (210, 210, 180), "circle")
+    dis_b = _make_pattern_img(distract_b, (240, 235, 230), (120, 95, 75), "circle")
+
+    # 15 cells (5 rows x 3 cols):
+    # Row 0 (y=171): [video 3:36, older img2 copy, distractor A]
+    # Row 1 (y=310): [distractor B, img1, distractor A]
+    # Row 2 (y=448): [distractor B, distractor A, img2 (newer!)]
+    # Row 3 (y=586): [distractor A, distractor B, distractor A]
+    # Row 4 (y=725): [distractor B, img3 (covered once tray opens at y=735!), distractor A]
+    grid_spec = [
+        ("video_336", dis_a, True),
+        ("img2_old", im2, False),
+        ("dis_a", dis_a, False),
+        ("dis_b", dis_b, False),
+        ("img1", im1, False),
+        ("dis_a2", dis_a, False),
+        ("dis_b2", dis_b, False),
+        ("dis_a3", dis_a, False),
+        ("img2_new", im2, False),
+        ("dis_a4", dis_a, False),
+        ("dis_b3", dis_b, False),
+        ("dis_a5", dis_a, False),
+        ("dis_b4", dis_b, False),
+        ("img3", im3, False),
+        ("dis_a6", dis_a, False),
+    ]
+
+    class _PickerSimDriver:
+        def __init__(self, spec):
+            self.spec = spec
+            self.stage = "picker"
+            self.scroll_offset = 0.0
+            self.selected_indices: list[int] = []
+            self.tapped_tags: list[str] = []
+            self.typed: list[str] = []
+
+        async def launch_app(self, bundle_id: str = "") -> None:
+            return None
+
+        async def active_app_bundle_id(self) -> str:
+            return "com.xingin.discover"
+
+        async def window_size(self) -> tuple[int, int]:
+            return (414, 896)
+
+        def _tray_top(self) -> float:
+            return 735.0 if self.selected_indices else 896.0
+
+        def _cell_rect(self, idx: int) -> tuple[float, float, float, float]:
+            row = idx // 3
+            col = idx % 3
+            x = col * 138.0
+            y = 171.0 + row * 138.5 - self.scroll_offset
+            return (x, y, 138.0, 138.0)
+
+        async def screenshot_bytes(self) -> bytes:
+            im = Image.new("RGB", (414, 896), (20, 20, 22))
+            draw = ImageDraw.Draw(im)
+            if self.stage == "picker":
+                for idx, (_, src_im, _) in enumerate(self.spec):
+                    x, y, w, h = self._cell_rect(idx)
+                    if y + h < 132 or y > 896:
+                        continue
+                    im.paste(_center_sq(src_im, 138), (int(x), int(y)))
+                    # Draw circle checkbox overlay top-right to verify robustness against overlay
+                    fill_col = (255, 50, 75) if idx in self.selected_indices else (60, 60, 60)
+                    draw.ellipse((x + 108, y + 5, x + 132, y + 29), fill=fill_col, outline=(255, 255, 255), width=2)
+                # Header mask (y=0..132)
+                draw.rectangle((0, 0, 414, 132), fill=(18, 18, 20))
+                if self.selected_indices:
+                    draw.rectangle((0, 735, 414, 896), fill=(22, 22, 25))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        async def source_xml(self) -> str:
+            if self.stage != "picker":
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeButton type="XCUIElementTypeButton" name="存草稿" label="存草稿" visible="true" x="28" y="810" width="52" height="44"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            tray_top = self._tray_top()
+            lines = [
+                '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">',
+                '<XCUIElementTypeButton type="XCUIElementTypeButton" name="全部" label="全部" value="1" traits="Selected, Button" visible="true" x="0" y="88" width="83" height="44"/>',
+                '<XCUIElementTypeButton type="XCUIElementTypeButton" name="照片" label="照片" visible="true" x="165" y="88" width="84" height="44"/>',
+                '<XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" visible="true" x="0" y="132" width="414" height="764">',
+            ]
+            for idx, (_, _, is_vid) in enumerate(self.spec):
+                x, y, w, h = self._cell_rect(idx)
+                bx, by = x + 108, y + 5
+                bvis = "true" if (by + 12 >= 136 and by + 12 <= tray_top - 4) else "false"
+                sel = idx in self.selected_indices
+                bname = str(self.selected_indices.index(idx) + 1) if sel else "capa photo3 c"
+                btraits = "Selected, Button" if sel else "Button"
+                bval = ' value="1"' if sel else ""
+                lines.append(f'<XCUIElementTypeCell type="XCUIElementTypeCell" index="{idx}" visible="true" x="{int(x)}" y="{int(y)}" width="138" height="138">')
+                lines.append(f'<XCUIElementTypeButton type="XCUIElementTypeButton" name="{bname}" label="{bname}"{bval} traits="{btraits}" visible="{bvis}" x="{int(bx)}" y="{int(by)}" width="25" height="25"/>')
+                if is_vid:
+                    lines.append(f'<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="3:36" label="3:36" value="3:36" visible="true" x="{int(x + 95)}" y="{int(y + 115)}" width="38" height="18"/>')
+                lines.append("</XCUIElementTypeCell>")
+            lines.append("</XCUIElementTypeCollectionView>")
+            if self.selected_indices:
+                # Tray CollectionView with 54x54 cells must NOT pollute grid cell list
+                lines.append('<XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" visible="true" x="0" y="735" width="414" height="75">')
+                lines.append('<XCUIElementTypeCell type="XCUIElementTypeCell" visible="true" x="16" y="738" width="54" height="54"/>')
+                lines.append("</XCUIElementTypeCollectionView>")
+                lines.append('<XCUIElementTypeButton type="XCUIElementTypeButton" name="下一步" label="下一步" visible="true" x="212" y="814" width="186" height="40">')
+                lines.append(f'<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="下一步({len(self.selected_indices)})" label="下一步({len(self.selected_indices)})" value="下一步({len(self.selected_indices)})" visible="false" x="275" y="825" width="61" height="18"/>')
+                lines.append("</XCUIElementTypeButton>")
+            lines.append("</XCUIElementTypeApplication>")
+            return "\n".join(lines)
+
+        async def tap_norm(self, nx: float, ny: float, jitter: bool = True) -> None:
+            px, py = nx * 414.0, ny * 896.0
+            if self.stage == "picker":
+                if self.selected_indices and 210 <= px <= 400 and 812 <= py <= 858:
+                    self.tapped_tags.append("下一步")
+                    self.stage = "editor"
+                    return
+                tray_top = self._tray_top()
+                for idx, (tag, _, _) in enumerate(self.spec):
+                    x, y, w, h = self._cell_rect(idx)
+                    bx, by = x + 108, y + 5
+                    if by + 12 >= 136 and by + 12 <= tray_top - 4 and (bx - 4) <= px <= (bx + 29) and (by - 4) <= py <= (by + 29):
+                        if idx in self.selected_indices:
+                            self.selected_indices.remove(idx)
+                        else:
+                            self.selected_indices.append(idx)
+                        self.tapped_tags.append(tag)
+                        return
+            elif self.stage == "editor" and py >= 800 and px <= 100:
+                self.tapped_tags.append("存草稿")
+                self.stage = "drafted"
+
+        async def swipe_norm(self, fx: float, fy: float, tx: float, ty: float, **kwargs) -> None:
+            if self.stage == "picker":
+                dy_pts = (fy - ty) * 896.0
+                max_scroll = 150.0 if self.selected_indices else 0.0
+                self.scroll_offset = max(0.0, min(max_scroll, self.scroll_offset + dy_pts * 0.5))
+
+        async def input_text(self, text: str, **kwargs) -> None:
+            self.typed.append(text)
+
+    # First verify XML parser ignores 54x54 tray cells and identifies 3:36 video
+    sim = _PickerSimDriver(grid_spec)
+    sim.selected_indices.append(4)
+    parsed = parse_picker_xml(await sim.source_xml(), 414.0, 896.0)
+    assert parsed is not None
+    assert len(parsed.cells) == 15  # 54x54 tray cell excluded
+    assert parsed.cells[0].is_video is True
+    assert parsed.cells[4].is_selected is True
+    assert parsed.selected_count == 1
+    assert parsed.next_btn_visible is True
+    sim.selected_indices.clear()
+
+    dm = DeviceManager()
+    pm = PublishManager(dm, WorkerRegistry(dm))
+
+    async def fake_picker_analyze(_: bytes) -> ScreenPerception:
+        if sim.stage == "picker":
+            # Simulate OCR missing white-on-red '下一步' text so XML fallback must also work
+            return ScreenPerception(scene="OTHER", blocks=[], full_text="最近项目 | 全部 | 照片")
+        if sim.stage == "editor":
+            # Simulate OCR missing small bottom-left '存草稿' label so XML fallback is verified
+            return ScreenPerception(
+                scene="OTHER",
+                blocks=[
+                    OCRBlock(text="填写标题", x=0.08, y=0.22, w=0.20, h=0.04),
+                    OCRBlock(text="添加正文", x=0.08, y=0.30, w=0.20, h=0.04),
+                ],
+                full_text="填写标题 | 添加正文",
+            )
+        return ScreenPerception(scene="OTHER", blocks=[], full_text="已保存草稿")
+
+    monkeypatch.setattr(pub_mod, "analyze_screen", fake_picker_analyze)
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(pub_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+
+    ok, err = await pm._execute_real_xhs_publish(
+        99,
+        sim,
+        "马甲通勤8套",
+        "正文内容测试",
+        ["穿搭"],
+        3,
+        "draft",
+        mark_ai_content=False,
+        pre_warmup=False,
+        media_paths=[p1, p2, p3],
+    )
+    assert ok is True, f"unexpected failure: {err}"
+    assert sim.stage == "drafted"
+    # Selected order must be img1 -> img2_new (not img2_old!) -> img3 (uncovered by scrolling!) -> 下一步 -> 存草稿
+    assert sim.tapped_tags == ["img1", "img2_new", "img3", "下一步", "存草稿"]
+
+    # Negative test: when target images are missing from album, fail loudly without picking wrong cells
+    bad_spec = [("video_336", dis_a, True), ("dis_a", dis_a, False), ("dis_b", dis_b, False)] * 5
+    bad_sim = _PickerSimDriver(bad_spec)
+    sim = bad_sim  # reuse fake_picker_analyze reference
+    ok_bad, err_bad = await pm._execute_real_xhs_publish(
+        100,
+        bad_sim,
+        "不存在的图片",
+        "正文内容测试",
+        ["穿搭"],
+        1,
+        "draft",
+        mark_ai_content=False,
+        pre_warmup=False,
+        media_paths=[p1],
+    )
+    assert ok_bad is False
+    assert "匹配到第 1/1 张" in err_bad
+    assert bad_sim.tapped_tags == []
+

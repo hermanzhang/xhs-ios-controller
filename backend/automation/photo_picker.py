@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import math
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+
+from PIL import Image
+
+
+PICKER_TAB_NAMES = frozenset({"全部", "视频", "照片", "实况图", "全屏图"})
+_DURATION_RE = re.compile(r"^\d+:\d{2}$")
+_NEXT_COUNT_RE = re.compile(r"下一步\s*\((\d+)\)")
+
+
+@dataclass(slots=True)
+class PickerCell:
+    index: int
+    x: float
+    y: float
+    w: float
+    h: float
+    btn_x: float
+    btn_y: float
+    btn_w: float
+    btn_h: float
+    btn_visible: bool
+    is_selected: bool
+    is_video: bool
+
+    @property
+    def btn_cx(self) -> float:
+        return self.btn_x + self.btn_w / 2.0
+
+    @property
+    def btn_cy(self) -> float:
+        return self.btn_y + self.btn_h / 2.0
+
+
+@dataclass(slots=True)
+class PickerLayout:
+    win_w: float
+    win_h: float
+    header_bottom: float
+    tray_top: float
+    photos_tab_center: tuple[float, float] | None
+    photos_tab_selected: bool
+    next_btn_center: tuple[float, float] | None
+    next_btn_visible: bool
+    selected_count: int
+    cells: list[PickerCell]
+
+
+def _fattr(el: ET.Element, key: str, default: float = 0.0) -> float:
+    raw = el.attrib.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _is_true(val: str | None) -> bool:
+    return str(val or "").strip().lower() == "true"
+
+
+def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout | None:
+    """Parse WDA accessibility XML of Xiaohongshu's media picker into structured cells & safe bounds."""
+    if not xml_text or not xml_text.strip():
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    win_w = max(1.0, float(win_w))
+    win_h = max(1.0, float(win_h))
+
+    tab_bottoms: list[float] = []
+    photos_tab_center: tuple[float, float] | None = None
+    photos_tab_selected = False
+    tray_tops: list[float] = []
+    next_btn_center: tuple[float, float] | None = None
+    next_btn_visible = False
+    next_count: int | None = None
+
+    for el in root.iter():
+        etype = el.attrib.get("type", "")
+        name = (el.attrib.get("name") or "").strip()
+        label = (el.attrib.get("label") or "").strip()
+        val = (el.attrib.get("value") or "").strip()
+        traits = el.attrib.get("traits") or ""
+        vis = _is_true(el.attrib.get("visible"))
+        x = _fattr(el, "x")
+        y = _fattr(el, "y")
+        w = _fattr(el, "width")
+        h = _fattr(el, "height")
+
+        if etype == "XCUIElementTypeButton":
+            btn_name = name or label
+            if btn_name in PICKER_TAB_NAMES and w > 20 and h > 16:
+                tab_bottoms.append(y + h)
+                if btn_name == "照片":
+                    photos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
+                    photos_tab_selected = val == "1" or "Selected" in traits
+            if btn_name == "下一步" and w > 40 and h > 20:
+                next_btn_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
+                next_btn_visible = vis
+                if vis and y > win_h * 0.65:
+                    tray_tops.append(y)
+            elif vis and y > win_h * 0.60 and (
+                btn_name.startswith("已选中")
+                or btn_name in {"一键成片", "删除"}
+            ):
+                tray_tops.append(y)
+
+        if vis and h > 0:
+            for candidate_txt in (name, label, val):
+                m = _NEXT_COUNT_RE.search(candidate_txt)
+                if m:
+                    next_count = int(m.group(1))
+                    break
+
+    # Locate the primary grid CollectionView (distinguish from the small ~82pt bottom selection tray)
+    grid_cv: ET.Element | None = None
+    grid_area = -1.0
+    for el in root.iter():
+        if el.attrib.get("type") != "XCUIElementTypeCollectionView":
+            continue
+        w = _fattr(el, "width")
+        h = _fattr(el, "height")
+        y = _fattr(el, "y")
+        if w >= win_w * 0.70 and h >= win_h * 0.28 and y < win_h * 0.45:
+            area = w * h
+            if area > grid_area:
+                grid_area = area
+                grid_cv = el
+        elif _is_true(el.attrib.get("visible")) and 40 <= h <= 140 and y > win_h * 0.60:
+            tray_tops.append(y)
+
+    if grid_cv is None:
+        return None
+
+    grid_y = _fattr(grid_cv, "y")
+    header_bottom = max(tab_bottoms) if tab_bottoms else grid_y
+    if header_bottom <= 0:
+        header_bottom = win_h * 0.145
+    tray_top = min(tray_tops) if tray_tops else (win_h - 24.0)
+
+    cells: list[PickerCell] = []
+    for idx, el in enumerate(grid_cv.iter()):
+        if el.attrib.get("type") != "XCUIElementTypeCell":
+            continue
+        cx = _fattr(el, "x")
+        cy = _fattr(el, "y")
+        cw = _fattr(el, "width")
+        ch = _fattr(el, "height")
+        if cw < 60 or ch < 60:
+            continue
+
+        btn_el: ET.Element | None = None
+        is_video = False
+        for child in el.iter():
+            ctype = child.attrib.get("type", "")
+            if ctype == "XCUIElementTypeButton" and btn_el is None:
+                btn_el = child
+            elif ctype == "XCUIElementTypeStaticText":
+                txt = (child.attrib.get("name") or child.attrib.get("label") or child.attrib.get("value") or "").strip()
+                if txt and _DURATION_RE.match(txt):
+                    is_video = True
+
+        if btn_el is not None:
+            bx = _fattr(btn_el, "x")
+            by = _fattr(btn_el, "y")
+            bw = max(16.0, _fattr(btn_el, "width", 25.0))
+            bh = max(16.0, _fattr(btn_el, "height", 25.0))
+            btn_vis = _is_true(btn_el.attrib.get("visible"))
+            bname = (btn_el.attrib.get("name") or "").strip()
+            btraits = btn_el.attrib.get("traits") or ""
+            bval = (btn_el.attrib.get("value") or "").strip()
+            is_selected = ("Selected" in btraits) or (bval == "1") or bname.isdigit()
+        else:
+            bx = cx + cw - 30.0
+            by = cy + 5.0
+            bw = 25.0
+            bh = 25.0
+            btn_vis = (by + bh / 2.0) >= (header_bottom + 4.0) and (by + bh / 2.0) <= (tray_top - 4.0)
+            is_selected = False
+
+        try:
+            raw_idx = int(el.attrib.get("index", idx))
+        except ValueError:
+            raw_idx = idx
+
+        cells.append(
+            PickerCell(
+                index=raw_idx,
+                x=cx,
+                y=cy,
+                w=cw,
+                h=ch,
+                btn_x=bx,
+                btn_y=by,
+                btn_w=bw,
+                btn_h=bh,
+                btn_visible=btn_vis,
+                is_selected=is_selected,
+                is_video=is_video,
+            )
+        )
+
+    if not cells:
+        return None
+
+    selected_cells = sum(1 for c in cells if c.is_selected)
+    selected_count = next_count if next_count is not None else selected_cells
+
+    return PickerLayout(
+        win_w=win_w,
+        win_h=win_h,
+        header_bottom=header_bottom,
+        tray_top=tray_top,
+        photos_tab_center=photos_tab_center,
+        photos_tab_selected=photos_tab_selected,
+        next_btn_center=next_btn_center,
+        next_btn_visible=next_btn_visible,
+        selected_count=selected_count,
+        cells=cells,
+    )
+
+
+def compute_thumb_vector(im: Image.Image, *, crop_square: bool = True, size: int = 32) -> list[float]:
+    """Compute masked RGB vector invariant to 1px grid borders and top-right/top-left picker overlays."""
+    rgb = im.convert("RGB")
+    if crop_square:
+        cw, ch = rgb.size
+        m = min(cw, ch)
+        left = (cw - m) // 2
+        top = (ch - m) // 2
+        rgb = rgb.crop((left, top, left + m, top + m))
+
+    cw, ch = rgb.size
+    ix = max(1, int(cw * 0.03))
+    iy = max(1, int(ch * 0.03))
+    if cw > 2 * ix + 8 and ch > 2 * iy + 8:
+        rgb = rgb.crop((ix, iy, cw - ix, ch - iy))
+
+    small = rgb.resize((size, size), Image.Resampling.BILINEAR)
+    px = small.load()
+    vals: list[float] = []
+    for y in range(size):
+        fy = y / size
+        for x in range(size):
+            fx = x / size
+            # Exclude top-right selection badge (○ / number) and top-left GIF badge
+            if (fx >= 0.66 and fy <= 0.34) or (fx <= 0.28 and fy <= 0.25):
+                continue
+            r, g, b = px[x, y]
+            vals.extend((float(r), float(g), float(b)))
+    return vals
+
+
+def score_thumb_vectors(v1: list[float], v2: list[float]) -> tuple[float, float]:
+    """Return (pearson_correlation, channel_mae) between two equally sized thumbnail vectors."""
+    n = len(v1)
+    if n == 0 or n != len(v2):
+        return 0.0, 255.0
+    m1 = sum(v1) / n
+    m2 = sum(v2) / n
+    mae = sum(abs(a - b) for a, b in zip(v1, v2)) / n
+    d1 = math.sqrt(sum((a - m1) ** 2 for a in v1))
+    d2 = math.sqrt(sum((b - m2) ** 2 for b in v2))
+    # Handle synthetic solid-color test images where variance is ~0
+    if d1 < 3.0 * math.sqrt(n) and d2 < 3.0 * math.sqrt(n):
+        return max(0.0, 1.0 - mae / 64.0), mae
+    if d1 < 1e-6 or d2 < 1e-6:
+        return 0.0, mae
+    num = sum((a - m1) * (b - m2) for a, b in zip(v1, v2))
+    return num / (d1 * d2), mae
+
+
+def cell_viewport_status(cell: PickerCell, layout: PickerLayout) -> tuple[float, str]:
+    """Return (visible_height_ratio, 'tappable'|'clipped_top'|'clipped_bottom')."""
+    vis_top = max(cell.y, layout.header_bottom)
+    vis_bot = min(cell.y + cell.h, layout.tray_top)
+    vis_ratio = max(0.0, vis_bot - vis_top) / max(1.0, cell.h)
+    if (
+        vis_ratio >= 0.72
+        and cell.btn_visible
+        and (layout.header_bottom + 4.0) <= cell.btn_cy <= (layout.tray_top - 4.0)
+    ):
+        return vis_ratio, "tappable"
+    if cell.btn_cy < (layout.header_bottom + 4.0) or cell.y < (layout.header_bottom - 10.0):
+        return vis_ratio, "clipped_top"
+    return vis_ratio, "clipped_bottom"
+
+
+def _crop_cell_from_screenshot(
+    cell: PickerCell, layout: PickerLayout, screen_img: Image.Image
+) -> Image.Image | None:
+    sw, sh = screen_img.size
+    x1 = max(0, int(round(cell.x / layout.win_w * sw)))
+    y1 = max(0, int(round(cell.y / layout.win_h * sh)))
+    x2 = min(sw, int(round((cell.x + cell.w) / layout.win_w * sw)))
+    y2 = min(sh, int(round((cell.y + cell.h) / layout.win_h * sh)))
+    if x2 - x1 < 24 or y2 - y1 < 24:
+        return None
+    return screen_img.crop((x1, y1, x2, y2))
+
+
+def find_matching_cell(
+    target_vecs: list[list[float]],
+    target_idx: int,
+    layout: PickerLayout,
+    screen_img: Image.Image,
+    *,
+    min_corr: float = 0.84,
+    max_mae: float = 34.0,
+) -> tuple[PickerCell | None, PickerCell | None, str | None, float]:
+    """Find the best matching unselected photo cell for target_vecs[target_idx].
+
+    Returns (best_tappable, best_clipped, clipped_direction, best_corr).
+    """
+    tappable: list[tuple[float, float, PickerCell]] = []
+    clipped: list[tuple[float, float, str, PickerCell]] = []
+    cur_vec = target_vecs[target_idx]
+    other_vecs = [v for k, v in enumerate(target_vecs) if k > target_idx]
+
+    for cell in layout.cells:
+        if cell.is_selected or cell.is_video:
+            continue
+        vis_ratio, status = cell_viewport_status(cell, layout)
+        if vis_ratio < 0.72:
+            continue
+        crop = _crop_cell_from_screenshot(cell, layout, screen_img)
+        if crop is None:
+            continue
+        # Only crop square cleanly if cell itself is close to full height; otherwise crop_square
+        # on a heavily clipped cell would distort vertical alignment.
+        cvec = compute_thumb_vector(crop, crop_square=False)
+        corr, mae = score_thumb_vectors(cur_vec, cvec)
+        if corr < min_corr or mae > max_mae:
+            continue
+
+        # Anti-steal guard: do not match a cell that strongly belongs to a subsequent image
+        if other_vecs:
+            other_best = max(score_thumb_vectors(ov, cvec)[0] for ov in other_vecs)
+            if other_best >= 0.90 and other_best > corr + 0.04:
+                continue
+
+        if status == "tappable":
+            tappable.append((corr, mae, cell))
+        else:
+            clipped.append((corr, mae, status, cell))
+
+    if tappable:
+        max_corr = max(c[0] for c in tappable)
+        near_best = [c for c in tappable if c[0] >= max_corr - 0.025]
+        # Prefer bottom-most, right-most among near-tied matches (newest item in Xiaohongshu '最近项目')
+        near_best.sort(key=lambda item: (round(item[2].y / 24.0), item[2].x, item[0]), reverse=True)
+        chosen = near_best[0]
+        return chosen[2], None, None, chosen[0]
+
+    if clipped:
+        max_corr = max(c[0] for c in clipped)
+        near_best = [c for c in clipped if c[0] >= max_corr - 0.025]
+        near_best.sort(key=lambda item: (round(item[3].y / 24.0), item[3].x, item[0]), reverse=True)
+        chosen_c = near_best[0]
+        return None, chosen_c[3], chosen_c[2], chosen_c[0]
+
+    return None, None, None, 0.0
+
+
+def find_xml_action_button(
+    xml_text: str, win_w: float, win_h: float, cues: tuple[str, ...]
+) -> tuple[float, float] | None:
+    """Fallback locator for Xiaohongshu buttons (e.g. '存草稿', '发笔记', '下一步') in WDA XML."""
+    if not xml_text or not xml_text.strip():
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    win_w = max(1.0, float(win_w))
+    win_h = max(1.0, float(win_h))
+    # Prefer XCUIElementTypeButton exact matches, then substring/StaticText
+    for exact in (True, False):
+        for target_type in ("XCUIElementTypeButton", "XCUIElementTypeStaticText"):
+            for el in root.iter():
+                if el.attrib.get("type") != target_type:
+                    continue
+                if not _is_true(el.attrib.get("visible")):
+                    continue
+                w = _fattr(el, "width")
+                h = _fattr(el, "height")
+                if w <= 8 or h <= 8:
+                    continue
+                x = _fattr(el, "x")
+                y = _fattr(el, "y")
+                texts = [
+                    (el.attrib.get("name") or "").strip(),
+                    (el.attrib.get("label") or "").strip(),
+                    (el.attrib.get("value") or "").strip(),
+                ]
+                for cue in cues:
+                    matched = any(t == cue for t in texts) if exact else any(cue in t for t in texts)
+                    if matched:
+                        return ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
+    return None
