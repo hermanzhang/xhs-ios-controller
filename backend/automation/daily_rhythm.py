@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any, Callable
@@ -62,25 +64,212 @@ def today_local_bounds_utc(now_local: datetime | None = None) -> tuple[datetime,
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
-def assign_golden_publish_time(
+def _sbool(setting: Any, attr: str, default: bool) -> bool:
+    val = getattr(setting, attr, None)
+    return default if val is None else bool(val)
+
+
+def _sint(setting: Any, attr: str, default: int) -> int:
+    val = getattr(setting, attr, None)
+    return default if val is None else int(val)
+
+
+def _sstr(setting: Any, attr: str, default: str) -> str:
+    val = getattr(setting, attr, None)
+    return default if (val is None or str(val).strip() == "") else str(val).strip()
+
+
+@dataclass(slots=True)
+class GoldenSlotSpec:
+    slot_key: str
+    name: str
+    start_hm: str
+    end_hm: str
+    weight: int
+    allow_curfew_wake: bool = False
+
+
+@dataclass(slots=True)
+class GoldenSchedulePlan:
+    scheduled_utc: datetime
+    window_expires_utc: datetime
+    slot_key: str
+    slot_name: str
+    slot_start_local: datetime
+    slot_end_local: datetime
+
+
+def get_golden_slots(setting: Any, *, include_disabled: bool = False) -> list[GoldenSlotSpec]:
+    """Return configured golden publish slots ordered chronologically by daily start time."""
+    raw = [
+        (
+            _sbool(setting, "golden_slot_3_enabled", True),
+            GoldenSlotSpec(
+                slot_key="slot_3",
+                name="早班晨发档",
+                start_hm=_sstr(setting, "golden_slot_3_start", "06:15"),
+                end_hm=_sstr(setting, "golden_slot_3_end", "06:50"),
+                weight=max(1, _sint(setting, "golden_slot_3_weight", 20)),
+                allow_curfew_wake=_sbool(setting, "golden_slot_3_allow_curfew_wake", True),
+            ),
+        ),
+        (
+            _sbool(setting, "golden_slot_1_enabled", True),
+            GoldenSlotSpec(
+                slot_key="slot_1",
+                name="午休高峰第 1 档",
+                start_hm=_sstr(setting, "golden_slot_1_start", "12:05"),
+                end_hm=_sstr(setting, "golden_slot_1_end", "13:15"),
+                weight=max(1, _sint(setting, "golden_slot_1_weight", 35)),
+                allow_curfew_wake=False,
+            ),
+        ),
+        (
+            _sbool(setting, "golden_slot_2_enabled", True),
+            GoldenSlotSpec(
+                slot_key="slot_2",
+                name="晚间流量第 2 档",
+                start_hm=_sstr(setting, "golden_slot_2_start", "18:45"),
+                end_hm=_sstr(setting, "golden_slot_2_end", "20:30"),
+                weight=max(1, _sint(setting, "golden_slot_2_weight", 45)),
+                allow_curfew_wake=False,
+            ),
+        ),
+    ]
+    slots = [spec for enabled, spec in raw if (enabled or include_disabled)]
+    if not slots:
+        slots = [raw[1][1], raw[2][1]]
+    slots.sort(key=lambda s: (_parse_hm(s.start_hm, (12, 0)), s.slot_key))
+    return slots
+
+
+def _slot_bounds_for_day(slot: GoldenSlotSpec, target_day: date, tz: Any) -> tuple[datetime, datetime]:
+    s_dt = datetime.combine(target_day, _parse_hm(slot.start_hm, (12, 5)), tzinfo=tz)
+    e_dt = datetime.combine(target_day, _parse_hm(slot.end_hm, (13, 15)), tzinfo=tz)
+    if e_dt <= s_dt:
+        e_dt += timedelta(days=1)
+    return s_dt, e_dt
+
+
+def _slot_allowed_by_curfew(slot: GoldenSlotSpec, s_dt: datetime, setting: AppSetting) -> bool:
+    if slot.allow_curfew_wake:
+        return True
+    curfew_s, curfew_e = effective_curfew_bounds(s_dt, setting)
+    return not is_in_time_window(slot.start_hm, curfew_s, curfew_e)
+
+
+def _subtract_interval(
+    intervals: list[tuple[datetime, datetime]], bad_l: datetime, bad_r: datetime, min_span_sec: int = 45
+) -> list[tuple[datetime, datetime]]:
+    out: list[tuple[datetime, datetime]] = []
+    for a, b in intervals:
+        if bad_r <= a or bad_l >= b:
+            out.append((a, b))
+            continue
+        if a < bad_l and (bad_l - a).total_seconds() >= min_span_sec:
+            out.append((a, bad_l))
+        if bad_r < b and (b - bad_r).total_seconds() >= min_span_sec:
+            out.append((bad_r, b))
+    return out
+
+
+def _valid_sampling_ranges(
+    s_dt: datetime,
+    e_dt: datetime,
+    now_local: datetime,
+    existing_local: list[datetime],
+    *,
+    in_window_random: bool,
+    min_gap_minutes: int,
+    force_different_from: datetime | None = None,
+) -> list[tuple[datetime, datetime]]:
+    if e_dt <= now_local + timedelta(seconds=35):
+        return []
+    if any(s_dt <= dt <= e_dt for dt in existing_local):
+        return []
+
+    slot_sec = max(60.0, (e_dt - s_dt).total_seconds())
+    pad_start = min(120, int(slot_sec * 0.08))
+    pad_end = min(300, max(45, int(slot_sec * 0.10)))
+
+    if now_local < s_dt:
+        low = s_dt + timedelta(seconds=pad_start)
+        high = e_dt - timedelta(seconds=pad_end)
+    else:
+        if in_window_random:
+            low = max(s_dt + timedelta(seconds=pad_start), now_local + timedelta(seconds=90))
+            high = e_dt - timedelta(seconds=min(180, pad_end))
+            if low > high:
+                tail_low = now_local + timedelta(seconds=15)
+                tail_high = e_dt - timedelta(seconds=35)
+                if tail_low <= tail_high:
+                    low, high = tail_low, tail_high
+                else:
+                    return []
+        else:
+            low = now_local + timedelta(seconds=15)
+            high = min(e_dt - timedelta(seconds=35), now_local + timedelta(seconds=75))
+            if low > high:
+                return []
+
+    if low > high:
+        high = low
+
+    intervals = [(low, high)]
+    gap_sec = max(0, min_gap_minutes) * 60
+    if gap_sec > 0:
+        for dt in existing_local:
+            intervals = _subtract_interval(
+                intervals,
+                dt - timedelta(seconds=gap_sec),
+                dt + timedelta(seconds=gap_sec),
+                min_span_sec=45,
+            )
+            if not intervals:
+                return []
+
+    if force_different_from is not None:
+        total_span = sum((b - a).total_seconds() for a, b in intervals)
+        if total_span >= 180:
+            trimmed = _subtract_interval(
+                intervals,
+                force_different_from - timedelta(seconds=60),
+                force_different_from + timedelta(seconds=60),
+                min_span_sec=30,
+            )
+            if trimmed:
+                intervals = trimmed
+    return intervals
+
+
+def _sample_from_intervals(intervals: list[tuple[datetime, datetime]], rng: random.Random) -> datetime:
+    spans = [max(1, int((b - a).total_seconds()) + 1) for a, b in intervals]
+    chosen_idx = rng.choices(range(len(intervals)), weights=spans, k=1)[0]
+    a, b = intervals[chosen_idx]
+    span_sec = max(0, int((b - a).total_seconds()))
+    return a + timedelta(seconds=rng.randint(0, span_sec)) if span_sec > 0 else a
+
+
+def assign_golden_publish_plan(
     now_local: datetime,
     setting: AppSetting,
     existing_publish_times_local: list[datetime],
-) -> datetime:
+    *,
+    force_different_from: datetime | None = None,
+    rng: random.Random | None = None,
+) -> GoldenSchedulePlan:
     """
-    Pick the next open golden publish timestamp (default 12:05-13:15 and 18:45-20:30),
-    honoring curfew_start..curfew_end and daily_publish_limit (default 2/day).
-    Returns timezone-aware UTC datetime.
+    Pick an open golden publish slot (supporting morning 06:15-06:50, lunch, evening)
+    with weighted slot choice, full continuous-second randomness inside the remaining
+    window, minimum inter-post spacing, and strict window expiration metadata.
     """
+    rnd = rng or random
     tz = now_local.tzinfo or _local_tz()
-    curfew_s = setting.curfew_start or "00:00"
-    curfew_e = setting.curfew_end or "10:00"
-    daily_cap = max(1, int(setting.daily_publish_limit or 2))
-
-    raw_slots = [
-        (setting.golden_slot_1_start or "12:05", setting.golden_slot_1_end or "13:15"),
-        (setting.golden_slot_2_start or "18:45", setting.golden_slot_2_end or "20:30"),
-    ]
+    daily_cap = max(1, _sint(setting, "daily_publish_limit", 2))
+    pick_mode = _sstr(setting, "golden_slot_pick_mode", "weighted_random")
+    in_window_random = _sbool(setting, "golden_in_window_random", True)
+    min_gap_min = max(0, _sint(setting, "publish_min_gap_minutes", 90))
+    slots = get_golden_slots(setting)
 
     for day_offset in range(0, 14):
         target_day: date = (now_local + timedelta(days=day_offset)).date()
@@ -88,34 +277,198 @@ def assign_golden_publish_time(
         if day_count >= daily_cap:
             continue
 
-        for s_hm, e_hm in raw_slots:
-            s_dt = datetime.combine(target_day, _parse_hm(s_hm, (12, 5)), tzinfo=tz)
-            e_dt = datetime.combine(target_day, _parse_hm(e_hm, (13, 15)), tzinfo=tz)
-            if e_dt <= s_dt:
-                e_dt += timedelta(days=1)
-
-            if is_in_time_window(s_hm, curfew_s, curfew_e):
+        candidates: list[tuple[GoldenSlotSpec, datetime, datetime, list[tuple[datetime, datetime]]]] = []
+        for slot in slots:
+            s_dt, e_dt = _slot_bounds_for_day(slot, target_day, tz)
+            if not _slot_allowed_by_curfew(slot, s_dt, setting):
                 continue
+            intervals = _valid_sampling_ranges(
+                s_dt,
+                e_dt,
+                now_local,
+                existing_publish_times_local,
+                in_window_random=in_window_random,
+                min_gap_minutes=min_gap_min,
+                force_different_from=force_different_from,
+            )
+            if intervals:
+                candidates.append((slot, s_dt, e_dt, intervals))
 
-            if e_dt <= now_local + timedelta(seconds=30):
-                continue
+        if not candidates:
+            continue
 
-            slot_busy = any(s_dt <= dt <= e_dt for dt in existing_publish_times_local)
-            if slot_busy:
-                continue
+        if pick_mode == "weighted_random" and len(candidates) > 1:
+            weights = [max(1, c[0].weight) for c in candidates]
+            chosen_slot, s_dt, e_dt, intervals = rnd.choices(candidates, weights=weights, k=1)[0]
+        else:
+            chosen_slot, s_dt, e_dt, intervals = candidates[0]
 
+        chosen_local = _sample_from_intervals(intervals, rnd)
+        expires_local = max(chosen_local + timedelta(seconds=30), e_dt - timedelta(seconds=45))
+        return GoldenSchedulePlan(
+            scheduled_utc=chosen_local.astimezone(timezone.utc),
+            window_expires_utc=expires_local.astimezone(timezone.utc),
+            slot_key=chosen_slot.slot_key,
+            slot_name=chosen_slot.name,
+            slot_start_local=s_dt,
+            slot_end_local=e_dt,
+        )
+
+    fallback_local = now_local + timedelta(minutes=30)
+    return GoldenSchedulePlan(
+        scheduled_utc=fallback_local.astimezone(timezone.utc),
+        window_expires_utc=(fallback_local + timedelta(minutes=30)).astimezone(timezone.utc),
+        slot_key="fallback",
+        slot_name="顺延待发",
+        slot_start_local=fallback_local,
+        slot_end_local=fallback_local + timedelta(minutes=30),
+    )
+
+
+def assign_golden_publish_time(
+    now_local: datetime,
+    setting: AppSetting,
+    existing_publish_times_local: list[datetime],
+) -> datetime:
+    """Backward-compatible wrapper returning the scheduled UTC timestamp."""
+    return assign_golden_publish_plan(now_local, setting, existing_publish_times_local).scheduled_utc
+
+
+def is_curfew_wake_golden_time(now_local: datetime, setting: AppSetting) -> GoldenSlotSpec | None:
+    """Return active slot if now_local falls inside an enabled allow_curfew_wake golden slot."""
+    tz = now_local.tzinfo or _local_tz()
+    for slot in get_golden_slots(setting):
+        if not slot.allow_curfew_wake:
+            continue
+        for delta_days in (0, -1):
+            s_dt, e_dt = _slot_bounds_for_day(slot, (now_local + timedelta(days=delta_days)).date(), tz)
             if s_dt <= now_local <= e_dt:
-                candidate = min(e_dt - timedelta(seconds=15), now_local + timedelta(seconds=random.randint(6, 25)))
-                return candidate.astimezone(timezone.utc)
+                return slot
+    return None
 
-            pad_start = s_dt + timedelta(minutes=2)
-            pad_end = max(pad_start, e_dt - timedelta(minutes=5))
-            span = max(0, int((pad_end - pad_start).total_seconds()))
-            chosen = pad_start + timedelta(seconds=random.randint(0, span)) if span else s_dt
-            return chosen.astimezone(timezone.utc)
 
-    fallback = (now_local + timedelta(minutes=30)).astimezone(timezone.utc)
-    return fallback
+def _shannon_entropy_bits(bucket_counts: Counter[int]) -> float:
+    total = sum(bucket_counts.values())
+    if total <= 0:
+        return 0.0
+    h = 0.0
+    for cnt in bucket_counts.values():
+        p = cnt / total
+        if p > 0:
+            h -= p * math.log2(p)
+    return round(h, 3)
+
+
+def benchmark_golden_scheduler(
+    setting: AppSetting, *, trials: int = 600, seed: int = 2026
+) -> dict[str, Any]:
+    """Run offline Monte Carlo benchmark comparing scheduling strategies across safety & entropy metrics."""
+    rng = random.Random(seed)
+    tz = _local_tz()
+    base_day = date(2026, 12, 1)
+    slots = get_golden_slots(setting)
+
+    def _in_any_golden(dt_l: datetime) -> bool:
+        for sl in slots:
+            for d_off in (-1, 0, 1):
+                s_dt, e_dt = _slot_bounds_for_day(sl, dt_l.date() + timedelta(days=d_off), tz)
+                if s_dt <= dt_l <= e_dt:
+                    return True
+        return False
+
+    results: dict[str, Any] = {}
+    for strategy in ("fixed_cron", "legacy_hold", "blind_24h", "upgraded_golden"):
+        cold_leaks = 0
+        burst_or_round = 0
+        total_executed = 0
+        buckets: Counter[int] = Counter()
+        deadlock_ratios: list[float] = []
+
+        for _ in range(trials):
+            # Sample realistic enqueue times: daytime (40%), inside golden window (40%), evening late (20%)
+            r_kind = rng.random()
+            if r_kind < 0.40:
+                now_min = rng.randint(10 * 60 + 5, 11 * 60 + 55)
+            elif r_kind < 0.80:
+                sl = rng.choice(slots)
+                s_dt, e_dt = _slot_bounds_for_day(sl, base_day, tz)
+                span_m = max(1, int((e_dt - s_dt).total_seconds() // 60) - 2)
+                now_min = (s_dt + timedelta(minutes=rng.randint(0, span_m))).hour * 60 + (
+                    s_dt + timedelta(minutes=rng.randint(0, span_m))
+                ).minute
+            else:
+                now_min = rng.randint(20 * 60 + 35, 23 * 60 + 15)
+            now_l = datetime.combine(base_day, dtime(hour=(now_min // 60) % 24, minute=now_min % 60, second=rng.randint(0, 59)), tzinfo=tz)
+
+            # Simulate occasional host sleep / offline delay (20% chance of +75..150 min outage)
+            outage_min = rng.randint(75, 150) if rng.random() < 0.20 else 0
+
+            if strategy == "fixed_cron":
+                cand = datetime.combine(base_day, dtime(19, 0, 0), tzinfo=tz)
+                if cand <= now_l:
+                    cand += timedelta(days=1)
+                exec_t = cand + timedelta(minutes=outage_min)
+                window_len = 105.0
+                locked_min = 105.0
+            elif strategy == "legacy_hold":
+                # Chronological slot 1/2 only, in-window fires in 6..25s, no window expiry guard on outage
+                cand = None
+                for d_off in (0, 1):
+                    d_t = base_day + timedelta(days=d_off)
+                    for hm_s, hm_e in ((_sstr(setting, "golden_slot_1_start", "12:05"), _sstr(setting, "golden_slot_1_end", "13:15")), (_sstr(setting, "golden_slot_2_start", "18:45"), _sstr(setting, "golden_slot_2_end", "20:30"))):
+                        s_dt = datetime.combine(d_t, _parse_hm(hm_s), tzinfo=tz)
+                        e_dt = datetime.combine(d_t, _parse_hm(hm_e), tzinfo=tz)
+                        if e_dt <= now_l + timedelta(seconds=30):
+                            continue
+                        if s_dt <= now_l <= e_dt:
+                            cand = now_l + timedelta(seconds=rng.randint(6, 25))
+                        else:
+                            cand = s_dt + timedelta(minutes=2, seconds=rng.randint(0, max(60, int((e_dt - s_dt).total_seconds()) - 420)))
+                        window_len = (e_dt - s_dt).total_seconds() / 60.0
+                        locked_min = max(0.0, (cand - s_dt).total_seconds() / 60.0)
+                        break
+                    if cand is not None:
+                        break
+                exec_t = (cand or now_l) + timedelta(minutes=outage_min)
+            elif strategy == "blind_24h":
+                cand = datetime.combine(base_day, dtime(rng.randint(10, 23), rng.randint(0, 59), rng.randint(0, 59)), tzinfo=tz)
+                exec_t = cand + timedelta(minutes=outage_min)
+                window_len = 105.0
+                locked_min = 5.0
+            else:
+                plan = assign_golden_publish_plan(now_l, setting, [], rng=rng)
+                sched_l = to_local(plan.scheduled_utc)
+                exp_l = to_local(plan.window_expires_utc)
+                wake_t = sched_l + timedelta(minutes=outage_min)
+                if wake_t > exp_l:
+                    # Strict window guard reschedules instead of firing in cold hours
+                    plan2 = assign_golden_publish_plan(wake_t, setting, [], rng=rng)
+                    exec_t = to_local(plan2.scheduled_utc)
+                    s_len = max(10.0, (plan2.slot_end_local - plan2.slot_start_local).total_seconds() / 60.0)
+                else:
+                    exec_t = wake_t
+                    s_len = max(10.0, (plan.slot_end_local - plan.slot_start_local).total_seconds() / 60.0)
+                window_len = s_len
+                locked_min = min(window_len, float(_sint(setting, "publish_pre_lock_minutes", 8)))
+                cand = sched_l
+
+            total_executed += 1
+            if not _in_any_golden(exec_t):
+                cold_leaks += 1
+            if abs((cand - now_l).total_seconds()) <= 45 or exec_t.second == 0:
+                burst_or_round += 1
+            buckets[(exec_t.hour * 60 + exec_t.minute) // 5] += 1
+            deadlock_ratios.append(min(1.0, locked_min / max(1.0, window_len)))
+
+        results[strategy] = {
+            "trials": total_executed,
+            "cold_hour_leakage_pct": round(cold_leaks / max(1, total_executed) * 100.0, 2),
+            "burst_or_round_tick_pct": round(burst_or_round / max(1, total_executed) * 100.0, 2),
+            "shannon_entropy_bits": _shannon_entropy_bits(buckets),
+            "unique_5min_buckets": len(buckets),
+            "rhythm_deadlock_pct": round(sum(deadlock_ratios) / max(1, len(deadlock_ratios)) * 100.0, 2),
+        }
+    return results
 
 
 def pick_adaptive_browse_seconds(setting: AppSetting, past_durations_sec_today: list[int]) -> int:
@@ -310,15 +663,60 @@ class DailyRhythmCoordinator:
     def _active_golden_window(self, now_local: datetime, setting: AppSetting) -> tuple[bool, datetime | None, datetime | None]:
         tz = now_local.tzinfo or _local_tz()
         day = now_local.date()
-        for s_hm, e_hm in (
-            (setting.golden_slot_1_start or "12:05", setting.golden_slot_1_end or "13:15"),
-            (setting.golden_slot_2_start or "18:45", setting.golden_slot_2_end or "20:30"),
-        ):
-            s_dt = datetime.combine(day, _parse_hm(s_hm, (12, 5)), tzinfo=tz)
-            e_dt = datetime.combine(day, _parse_hm(e_hm, (13, 15)), tzinfo=tz)
-            if s_dt <= now_local <= e_dt:
-                return True, s_dt, e_dt
+        for slot in get_golden_slots(setting):
+            for d_off in (0, -1):
+                s_dt, e_dt = _slot_bounds_for_day(slot, day + timedelta(days=d_off), tz)
+                if s_dt <= now_local <= e_dt:
+                    return True, s_dt, e_dt
         return False, None, None
+
+    def _is_curfew_publish_exempt(
+        self,
+        *,
+        now_local: datetime,
+        setting: AppSetting,
+        udid: str,
+        plan: DeviceRhythmPlan,
+        dev_pubs: list[PublishTask],
+        handled_pub_ids: set[int],
+    ) -> bool:
+        """Allow morning golden-slot wake publishing & its post-publish browse even inside curfew."""
+        if plan.active_browse_type == "post_publish_browse":
+            return True
+        if any(p.status == "running" for p in dev_pubs) or self._lock_for(udid).locked():
+            if is_curfew_wake_golden_time(now_local, setting) is not None:
+                return True
+        pre_lock_td = timedelta(minutes=max(1, _sint(setting, "publish_pre_lock_minutes", 8)))
+        wake_slot = is_curfew_wake_golden_time(now_local, setting)
+        if wake_slot is None:
+            # Also peek slightly ahead (pre_lock_td) so waiting_publish wakes cleanly right before slot start
+            tz = now_local.tzinfo or _local_tz()
+            for slot in get_golden_slots(setting):
+                if not slot.allow_curfew_wake:
+                    continue
+                s_dt, e_dt = _slot_bounds_for_day(slot, now_local.date(), tz)
+                if (s_dt - pre_lock_td) <= now_local <= e_dt:
+                    wake_slot = slot
+                    break
+        if wake_slot is not None:
+            for p in dev_pubs:
+                if p.status != "queued":
+                    continue
+                sched_l = to_local(p.scheduled_at) if p.scheduled_at else now_local
+                if (sched_l - pre_lock_td) <= now_local:
+                    return True
+        now_utc = datetime.now(timezone.utc)
+        for p in dev_pubs:
+            if p.status != "completed" or p.completed_at is None:
+                continue
+            if p.id in handled_pub_ids or p.id == plan.last_handled_publish_id:
+                continue
+            comp_utc = p.completed_at if p.completed_at.tzinfo else p.completed_at.replace(tzinfo=timezone.utc)
+            comp_l = to_local(comp_utc)
+            if comp_l.date() == now_local.date() and (now_utc - comp_utc).total_seconds() <= 1800:
+                if is_curfew_wake_golden_time(comp_l, setting) is not None:
+                    return True
+        return False
 
     async def _tick_device(
         self,
@@ -340,9 +738,24 @@ class DailyRhythmCoordinator:
         now_hm = now_local.strftime("%H:%M")
         today_str = now_local.strftime("%Y-%m-%d")
         curfew_s, curfew_e = effective_curfew_bounds(now_local, setting)
+        in_curfew_now = is_in_time_window(now_hm, curfew_s, curfew_e)
 
-        # 1. Strict Night Curfew Lock (00:00 ~ 10:00 + weekend offset) with cold terminate
-        if is_in_time_window(now_hm, curfew_s, curfew_e):
+        dev_logs = [lg for lg in log_rows if lg.device_udid == udid and lg.session_type in ("free_browse", "post_publish_browse")]
+        past_durations = [int(lg.duration_seconds) for lg in dev_logs if lg.duration_seconds > 0]
+        handled_pub_ids = {int(lg.related_publish_task_id) for lg in dev_logs if lg.related_publish_task_id}
+        dev_pubs = [p for p in pub_rows if p.device_udid == udid]
+
+        curfew_exempt = in_curfew_now and self._is_curfew_publish_exempt(
+            now_local=now_local,
+            setting=setting,
+            udid=udid,
+            plan=plan,
+            dev_pubs=dev_pubs,
+            handled_pub_ids=handled_pub_ids,
+        )
+
+        # 1. Strict Night Curfew Lock (00:00 ~ 10:00 + weekend offset), yielding only to manual rules or active morning golden wake
+        if in_curfew_now and not curfew_exempt:
             sess = self.user_sim.sessions.get(udid)
             if sess and sess.running:
                 if getattr(sess, "is_manual", False):
@@ -378,9 +791,6 @@ class DailyRhythmCoordinator:
             return
 
         plan.curfew_home_pressed = False
-        dev_logs = [lg for lg in log_rows if lg.device_udid == udid and lg.session_type in ("free_browse", "post_publish_browse")]
-        past_durations = [int(lg.duration_seconds) for lg in dev_logs if lg.duration_seconds > 0]
-        handled_pub_ids = {int(lg.related_publish_task_id) for lg in dev_logs if lg.related_publish_task_id}
 
         # 2. Check if managed browse session just completed -> optional fragmented reply pass -> home/cold exit -> rest
         sess = self.user_sim.sessions.get(udid)
@@ -443,18 +853,21 @@ class DailyRhythmCoordinator:
             stagger_sec = max(0, int(getattr(setting, "multi_device_stagger_minutes", 20) or 0)) * device_index * 60
             plan.next_open_at = now_local + timedelta(seconds=rest_sec + stagger_sec)
             plan.last_exit_at = datetime.now(timezone.utc)
-            plan.stage = "resting"
+            plan.stage = "curfew_sleep" if in_curfew_now else "resting"
             exit_mode_label = "清后台冷退出回桌面" if did_cold else "退回桌面热挂起"
-            plan.note = f"刚结束刷小红书（{round(elapsed / 60, 1)} 分钟{reply_summary}），已{exit_mode_label}休息至 {plan.next_open_at.strftime('%H:%M')}"
+            if in_curfew_now:
+                plan.note = f"晨发及发后留存浏览完成（{round(elapsed / 60, 1)} 分钟{reply_summary}），已{exit_mode_label}继续休眠至 {curfew_e}"
+            else:
+                plan.note = f"刚结束刷小红书（{round(elapsed / 60, 1)} 分钟{reply_summary}），已{exit_mode_label}休息至 {plan.next_open_at.strftime('%H:%M')}"
             await self._save_plan_state(plan)
             rt.monitor_stage = "sleeping"
-            rt.current_scene = "手机桌面（不规律休息中）"
+            rt.current_scene = f"手机桌面（{curfew_s}-{curfew_e} 休眠）" if in_curfew_now else "手机桌面（不规律休息中）"
             rt.current_action = plan.note
             return
 
-        # 3. Publish window priority: wait for publish completion BEFORE post-publish browse!
+        # 3. Publish window priority: only lock inside pre_lock_minutes before scheduled_at so long windows stay natural
         in_golden, g_start, g_end = self._active_golden_window(now_local, setting)
-        dev_pubs = [p for p in pub_rows if p.device_udid == udid]
+        pre_lock_td = timedelta(minutes=max(1, _sint(setting, "publish_pre_lock_minutes", 8)))
         has_running_pub = any(p.status == "running" for p in dev_pubs) or self._lock_for(udid).locked()
         has_due_golden_pub = False
         if in_golden and g_start and g_end:
@@ -462,13 +875,14 @@ class DailyRhythmCoordinator:
                 if p.status != "queued":
                     continue
                 sched_l = to_local(p.scheduled_at) if p.scheduled_at else now_local
-                if sched_l <= g_end + timedelta(minutes=1):
+                exp_l = to_local(p.window_expires_at) if getattr(p, "window_expires_at", None) else g_end
+                if (sched_l - pre_lock_td) <= now_local <= max(g_end, exp_l) + timedelta(minutes=1):
                     has_due_golden_pub = True
                     break
 
         if has_running_pub or has_due_golden_pub:
             plan.stage = "waiting_publish"
-            plan.note = "当前处于发布时段，严格等待发布成功后再模拟真人刷小红书"
+            plan.note = "临近黄金发布时刻，待机等待发布完成再触发真人刷小红书"
             rt.current_action = plan.note
             return
 
@@ -518,6 +932,14 @@ class DailyRhythmCoordinator:
                 return
 
         # 4. Irregular daytime rest -> wake -> short (<10m avg) browse -> back to desktop
+        if in_curfew_now:
+            plan.stage = "curfew_sleep"
+            plan.note = f"晨间黄金发布/留存已完成，恢复宵禁休眠至 {curfew_e}"
+            rt.monitor_stage = "sleeping"
+            rt.current_scene = f"手机桌面（{curfew_s}-{curfew_e} 休眠）"
+            rt.current_action = plan.note
+            return
+
         if len(dev_logs) >= max(1, int(setting.daily_browse_sessions_limit or 5)):
             plan.stage = "resting"
             plan.note = f"今日已达 {len(dev_logs)} 次开屏浏览目标，手机保持桌面休眠等待黄金发布或明日"

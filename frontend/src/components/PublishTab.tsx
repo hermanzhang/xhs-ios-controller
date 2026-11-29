@@ -414,7 +414,10 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                       </div>
                       {t.status === 'queued' && t.scheduled_at && (
                         <div className="muted" style={{ fontSize: '0.75rem', marginBlockStart: '0.15rem', color: 'var(--accent)' }}>
-                          计划时段：{new Date(t.scheduled_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}（未到点暂不发）
+                          {t.golden_slot_name ? `${t.golden_slot_name} · ` : '计划时段：'}
+                          {new Date(t.scheduled_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+                          {t.window_expires_at ? `（最晚 ${new Date(t.window_expires_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })} 前发）` : '（未到点暂不发）'}
+                          {(t.reschedule_count ?? 0) > 0 ? ` · 已顺延/重抽 ${t.reschedule_count} 次` : ''}
                         </div>
                       )}
                       {t.mode === 'publish' && (
@@ -480,6 +483,20 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                             }}
                           >
                             <Play size={13} /> 立即执行
+                          </button>
+                        )}
+                        {t.status !== 'running' && t.mode === 'publish' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="在有效黄金时间段内重新随机摇号发帖时刻"
+                            onClick={async () => {
+                              const res = await apiFetch<{ message: string }>(`/api/publish/tasks/${t.id}/reschedule-golden`, { method: 'POST' });
+                              notify(res.message);
+                              await loadTasks();
+                            }}
+                          >
+                            <RefreshCw size={13} /> 重抽时刻
                           </button>
                         )}
                         {t.status === 'queued' ? (
@@ -657,7 +674,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
             <input type="checkbox" checked={respectGoldenWindow} onChange={(e) => setRespectGoldenWindow(e.target.checked)} />
-            遵循每日 2 条黄金时段排队发布（{rhythm?.golden_slots.map((s) => `${s.start}–${s.end}`).join(' / ') || '12:05–13:15 / 18:45–20:30'}，取消勾选则非宵禁时立即执行）
+            遵循每日 {rhythm?.daily_publish_limit ?? 2} 条黄金时段随机发布（{rhythm?.golden_slots.map((s) => `${s.start}–${s.end}`).join(' / ') || '06:15–06:50 / 12:05–13:15 / 18:45–20:30'}，取消勾选则非宵禁时立即执行）
           </label>
 
           <button type="submit" className="btn btn-primary" disabled={submitting}>

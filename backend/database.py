@@ -46,6 +46,12 @@ async def init_db() -> None:
             await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN mark_ai_content BOOLEAN DEFAULT 1"))
         if "media_hashes_json" not in col_names:
             await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN media_hashes_json TEXT DEFAULT '[]'"))
+        if "golden_slot_name" not in col_names:
+            await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN golden_slot_name VARCHAR(64) DEFAULT ''"))
+        if "window_expires_at" not in col_names:
+            await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN window_expires_at DATETIME"))
+        if "reschedule_count" not in col_names:
+            await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN reschedule_count INTEGER DEFAULT 0"))
 
         setting_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(app_settings)"))).fetchall()}
         setting_alters = {
@@ -58,10 +64,24 @@ async def init_db() -> None:
             "curfew_start": "VARCHAR(8) DEFAULT '00:00'",
             "curfew_end": "VARCHAR(8) DEFAULT '10:00'",
             "daily_publish_limit": "INTEGER DEFAULT 2",
+            "golden_slot_1_enabled": "BOOLEAN DEFAULT 1",
             "golden_slot_1_start": "VARCHAR(8) DEFAULT '12:05'",
             "golden_slot_1_end": "VARCHAR(8) DEFAULT '13:15'",
+            "golden_slot_1_weight": "INTEGER DEFAULT 35",
+            "golden_slot_2_enabled": "BOOLEAN DEFAULT 1",
             "golden_slot_2_start": "VARCHAR(8) DEFAULT '18:45'",
             "golden_slot_2_end": "VARCHAR(8) DEFAULT '20:30'",
+            "golden_slot_2_weight": "INTEGER DEFAULT 45",
+            "golden_slot_3_enabled": "BOOLEAN DEFAULT 1",
+            "golden_slot_3_start": "VARCHAR(8) DEFAULT '06:15'",
+            "golden_slot_3_end": "VARCHAR(8) DEFAULT '06:50'",
+            "golden_slot_3_weight": "INTEGER DEFAULT 20",
+            "golden_slot_3_allow_curfew_wake": "BOOLEAN DEFAULT 1",
+            "golden_slot_pick_mode": "VARCHAR(24) DEFAULT 'weighted_random'",
+            "golden_in_window_random": "BOOLEAN DEFAULT 1",
+            "golden_strict_window_guard": "BOOLEAN DEFAULT 1",
+            "publish_min_gap_minutes": "INTEGER DEFAULT 90",
+            "publish_pre_lock_minutes": "INTEGER DEFAULT 8",
             "browse_min_minutes": "INTEGER DEFAULT 4",
             "browse_max_minutes": "INTEGER DEFAULT 10",
             "daily_browse_sessions_limit": "INTEGER DEFAULT 5",

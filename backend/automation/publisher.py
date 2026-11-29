@@ -17,8 +17,11 @@ from sqlalchemy import select
 
 from backend.automation.daily_rhythm import (
     DailyRhythmCoordinator,
+    GoldenSchedulePlan,
+    assign_golden_publish_plan,
     assign_golden_publish_time,
     effective_curfew_bounds,
+    is_curfew_wake_golden_time,
     is_in_time_window,
     to_local,
 )
@@ -474,6 +477,8 @@ class PublishManager:
             stagger_step = max(0, int(getattr(setting, "multi_device_stagger_minutes", 20) or 0))
             for idx, udid in enumerate(udids):
                 sched_at = req.scheduled_at
+                win_expires = None
+                slot_name = ""
                 prog_msg = "已入队，等待发布"
                 use_golden = (
                     req.respect_golden_window
@@ -481,23 +486,19 @@ class PublishManager:
                     else bool(setting.daily_rhythm_enabled and setting.publish_hold_for_golden_window)
                 )
                 if sched_at is None and req.mode == "publish" and use_golden:
-                    existing_rows = (
-                        await db.execute(
-                            select(PublishTask).where(
-                                PublishTask.device_udid == udid,
-                                PublishTask.mode == "publish",
-                                PublishTask.status.in_(["queued", "running", "completed"]),
-                            )
-                        )
-                    ).scalars().all()
-                    existing_local = [
-                        to_local(r.scheduled_at or r.completed_at or r.created_at)
-                        for r in existing_rows
-                    ]
-                    sched_at = assign_golden_publish_time(now_local, setting, existing_local)
-                    if idx > 0 and stagger_step > 0:
-                        sched_at = sched_at + timedelta(minutes=idx * stagger_step + random.randint(2, 9))
-                    prog_msg = f"已排期至每日黄金发布时段 ({to_local(sched_at).strftime('%m-%d %H:%M')})"
+                    plan = await self.schedule_task_into_golden_slot(
+                        db,
+                        setting,
+                        udid,
+                        now_local,
+                        stagger_idx=idx,
+                        stagger_step=stagger_step,
+                    )
+                    sched_at = plan.scheduled_utc
+                    win_expires = plan.window_expires_utc
+                    slot_name = plan.slot_name
+                    sched_local_str = to_local(sched_at).strftime("%m-%d %H:%M:%S")
+                    prog_msg = f"已排期至 {slot_name} ({sched_local_str})"
 
                 row = PublishTask(
                     device_udid=udid,
@@ -514,6 +515,9 @@ class PublishManager:
                     dm_guide_text=req.link_mapping.dm_guide_text if req.link_mapping else "",
                     auto_resume_worker=req.auto_resume_worker,
                     scheduled_at=sched_at,
+                    golden_slot_name=slot_name,
+                    window_expires_at=win_expires,
+                    reschedule_count=0,
                     status="queued",
                     progress_message=prog_msg,
                 )
@@ -526,37 +530,136 @@ class PublishManager:
         await self.manager.broadcast("publish_updated", {"task_ids": [r.id for r in created]})
         return created
 
+    async def schedule_task_into_golden_slot(
+        self,
+        db: Any,
+        setting: AppSetting,
+        udid: str,
+        now_local: datetime,
+        *,
+        stagger_idx: int = 0,
+        stagger_step: int = 0,
+        force_different_from: datetime | None = None,
+        skip_task_id: int | None = None,
+    ) -> GoldenSchedulePlan:
+        """Assign an open golden window plan with bounded multi-device stagger that never overflows slot end."""
+        stmt = select(PublishTask).where(
+            PublishTask.device_udid == udid,
+            PublishTask.mode == "publish",
+            PublishTask.status.in_(["queued", "running", "completed"]),
+        )
+        if skip_task_id is not None:
+            stmt = stmt.where(PublishTask.id != skip_task_id)
+        existing_rows = (await db.execute(stmt)).scalars().all()
+        existing_local = [
+            to_local(r.scheduled_at or r.completed_at or r.created_at)
+            for r in existing_rows
+        ]
+        plan = assign_golden_publish_plan(
+            now_local,
+            setting,
+            existing_local,
+            force_different_from=force_different_from,
+        )
+        if stagger_idx > 0 and stagger_step > 0:
+            sched_l = to_local(plan.scheduled_utc)
+            exp_l = to_local(plan.window_expires_utc)
+            shifted = sched_l + timedelta(minutes=stagger_idx * stagger_step + random.randint(2, 9))
+            latest_safe = exp_l - timedelta(seconds=45)
+            earliest_safe = max(now_local + timedelta(seconds=30), plan.slot_start_local + timedelta(seconds=60))
+            if shifted <= latest_safe:
+                plan.scheduled_utc = shifted.astimezone(timezone.utc)
+            elif earliest_safe <= latest_safe:
+                span = max(0, int((latest_safe - earliest_safe).total_seconds()))
+                bounded = earliest_safe + timedelta(seconds=random.randint(0, span)) if span > 0 else latest_safe
+                plan.scheduled_utc = bounded.astimezone(timezone.utc)
+        return plan
+
+    async def _process_queue_tick(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        now_local: datetime | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Run one scheduler tick: enforce window-expiry guard, curfew-wake exceptions & dispatch due tasks."""
+        now = now_utc or datetime.now(timezone.utc)
+        cur_local = now_local or datetime.now().astimezone()
+        cur_hm = cur_local.strftime("%H:%M")
+        dispatched: list[int] = []
+        rescheduled: list[int] = []
+
+        async with get_session() as db:
+            setting = await db.get(AppSetting, 1)
+            in_curfew = False
+            wake_slot = None
+            if setting and setting.daily_rhythm_enabled:
+                curfew_s, curfew_e = effective_curfew_bounds(cur_local, setting)
+                in_curfew = is_in_time_window(cur_hm, curfew_s, curfew_e)
+                if in_curfew:
+                    wake_slot = is_curfew_wake_golden_time(cur_local, setting)
+
+            due_tasks = (
+                await db.execute(
+                    select(PublishTask)
+                    .where(PublishTask.status == "queued")
+                    .order_by(PublishTask.created_at.asc())
+                )
+            ).scalars().all()
+
+            strict_guard = bool(getattr(setting, "golden_strict_window_guard", True)) if setting else True
+            for task in due_tasks:
+                if task.id in self._inflight_task_ids:
+                    continue
+                if task.scheduled_at is not None:
+                    sched = task.scheduled_at if task.scheduled_at.tzinfo else task.scheduled_at.replace(tzinfo=timezone.utc)
+                    if sched > now:
+                        continue
+
+                if (
+                    task.mode == "publish"
+                    and setting
+                    and setting.daily_rhythm_enabled
+                    and strict_guard
+                    and task.window_expires_at is not None
+                ):
+                    exp = task.window_expires_at if task.window_expires_at.tzinfo else task.window_expires_at.replace(tzinfo=timezone.utc)
+                    if now > exp:
+                        new_plan = await self.schedule_task_into_golden_slot(
+                            db, setting, task.device_udid, cur_local, skip_task_id=task.id
+                        )
+                        task.scheduled_at = new_plan.scheduled_utc
+                        task.window_expires_at = new_plan.window_expires_utc
+                        task.golden_slot_name = new_plan.slot_name
+                        task.reschedule_count = int(task.reschedule_count or 0) + 1
+                        task.progress_message = (
+                            f"已错过原黄金窗，顺延至 {new_plan.slot_name} "
+                            f"({to_local(new_plan.scheduled_utc).strftime('%m-%d %H:%M:%S')})"
+                        )
+                        rescheduled.append(task.id)
+                        continue
+
+                if in_curfew:
+                    allow_wake_pub = bool(
+                        wake_slot is not None and task.scheduled_at is not None and task.mode == "publish"
+                    )
+                    if not allow_wake_pub:
+                        continue
+
+                self._inflight_task_ids.add(task.id)
+                asyncio.create_task(self._run_with_lock(task.id, task.device_udid))
+                dispatched.append(task.id)
+
+            if rescheduled:
+                await db.commit()
+
+        if rescheduled:
+            await self.manager.broadcast("publish_updated", {"task_ids": rescheduled})
+        return dispatched, rescheduled
+
     async def _queue_loop(self) -> None:
         while self._running:
             try:
-                now = datetime.now(timezone.utc)
-                now_local = datetime.now().astimezone()
-                now_hm = now_local.strftime("%H:%M")
-                async with get_session() as db:
-                    setting = await db.get(AppSetting, 1)
-                    if setting and setting.daily_rhythm_enabled:
-                        curfew_s, curfew_e = effective_curfew_bounds(now_local, setting)
-                        if is_in_time_window(now_hm, curfew_s, curfew_e):
-                            await asyncio.sleep(15.0)
-                            continue
-                    due_tasks = (
-                        await db.execute(
-                            select(PublishTask)
-                            .where(PublishTask.status == "queued")
-                            .order_by(PublishTask.created_at.asc())
-                        )
-                    ).scalars().all()
-
-                for task in due_tasks:
-                    if task.id in self._inflight_task_ids:
-                        continue
-                    if task.scheduled_at is not None:
-                        sched = task.scheduled_at if task.scheduled_at.tzinfo else task.scheduled_at.replace(tzinfo=timezone.utc)
-                        if sched > now:
-                            continue
-                    self._inflight_task_ids.add(task.id)
-                    asyncio.create_task(self._run_with_lock(task.id, task.device_udid))
-
+                await self._process_queue_tick()
                 await asyncio.sleep(2.0)
             except asyncio.CancelledError:
                 break

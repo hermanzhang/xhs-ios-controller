@@ -479,7 +479,7 @@ async def test_daily_rhythm_curfew_golden_slots_and_avg_cap(isolated_db) -> None
     assert is_in_time_window("12:30", "00:00", "10:00") is False
     assert is_in_time_window("23:30", "23:00", "08:00") is True
 
-    # 2. Golden slots (2/day cap) + next-day rollover
+    # 2. Chronological 2-slot rollover (explicit 2-slot mode) + next-day rollover
     tz = datetime.now().astimezone().tzinfo
     setting = AppSetting(
         id=1,
@@ -491,6 +491,8 @@ async def test_daily_rhythm_curfew_golden_slots_and_avg_cap(isolated_db) -> None
         golden_slot_1_end="13:15",
         golden_slot_2_start="18:45",
         golden_slot_2_end="20:30",
+        golden_slot_3_enabled=False,
+        golden_slot_pick_mode="chronological",
         browse_min_minutes=4,
         browse_max_minutes=10,
     )
@@ -530,7 +532,7 @@ async def test_daily_rhythm_curfew_golden_slots_and_avg_cap(isolated_db) -> None
         assert body["curfew_start"] == "00:00"
         assert body["curfew_end"] == "10:00"
         assert body["daily_publish_limit"] == 2
-        assert len(body["golden_slots"]) == 2
+        assert len(body["golden_slots"]) == 3
 
         res_vdev = await client.post("/api/devices/virtual")
         assert res_vdev.status_code == 200
@@ -1400,23 +1402,23 @@ async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolate
                 )
 
             import backend.automation.publisher as pub_mod
-            monkeypatch.setattr(pub_mod, "analyze_screen", fake_analyze)
-            ok, err = await publish_manager._execute_real_xhs_publish(
-                tid,
-                _FakePhotosTrappedDriver(),
-                "测试标题",
-                "测试正文",
-                ["穿搭"],
-                1,
-                "draft",
-                pre_warmup=False,
-            )
+            with monkeypatch.context() as mp:
+                mp.setattr(pub_mod, "analyze_screen", fake_analyze)
+                ok, err = await publish_manager._execute_real_xhs_publish(
+                    tid,
+                    _FakePhotosTrappedDriver(),
+                    "测试标题",
+                    "测试正文",
+                    ["穿搭"],
+                    1,
+                    "draft",
+                    pre_warmup=False,
+                )
             assert ok is False
             assert ("选图页面" in err or "编辑页" in err)
             assert typed_calls == []
 
             # 4. Full real-iOS state-machine simulation (NoteDetail recovery -> '+' Action Sheet -> Picker -> Editor -> AI modal dismiss -> 发笔记)
-            monkeypatch.undo()
             # Verify OCR scene classifier distinguishes Note Detail with 相关搜索+关注+发现 from Home Feed
             import backend.automation.ocr_perception as ocr_mod
             async def _fake_rec(_: bytes):
@@ -1426,8 +1428,9 @@ async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolate
                     OCRBlock(text="发现穿搭好物", x=0.2, y=0.35, w=0.4, h=0.05),
                     OCRBlock(text="相关搜索：卫仕爆爆袋", x=0.2, y=0.80, w=0.5, h=0.04),
                 ]
-            monkeypatch.setattr(ocr_mod, "recognize_image_bytes", _fake_rec)
-            parsed_det = await ocr_mod.analyze_screen(b"fake")
+            with monkeypatch.context() as mp:
+                mp.setattr(ocr_mod, "recognize_image_bytes", _fake_rec)
+                parsed_det = await ocr_mod.analyze_screen(b"fake")
             assert parsed_det.scene == "XHS_NOTE_DETAIL"
 
             # Verify real Xiaohongshu Search Results bar ('搜索' + '全部=' + '图片/视频/综合' without '取消')
@@ -1440,10 +1443,10 @@ async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolate
                     OCRBlock(text="视频", x=0.65, y=0.11, w=0.08, h=0.04),
                     OCRBlock(text="最新", x=0.39, y=0.15, w=0.08, h=0.04),
                 ]
-            monkeypatch.setattr(ocr_mod, "recognize_image_bytes", _fake_search_rec)
-            parsed_sr = await ocr_mod.analyze_screen(b"fake")
+            with monkeypatch.context() as mp:
+                mp.setattr(ocr_mod, "recognize_image_bytes", _fake_search_rec)
+                parsed_sr = await ocr_mod.analyze_screen(b"fake")
             assert parsed_sr.scene == "XHS_SEARCH_RESULTS"
-            monkeypatch.undo()
 
             stage_calls: list[tuple[str, float, float]] = []
 
@@ -1994,5 +1997,223 @@ async def test_ai_content_declaration_real_sheet_scroll_spacing_and_verification
     assert ok_fail is False
     assert "含 AI 合成内容" in err_fail
     assert "tap_save_draft" not in cur_drv.events
+
+
+@pytest.mark.asyncio
+async def test_golden_window_weighted_random_morning_curfew_wake_and_benchmark(isolated_db) -> None:
+    """Verify 06:15-06:50 curfew wake, in-window randomness, window guard, stagger clamp, pre-lock & benchmark."""
+    import base64
+    import io
+    import random
+    from datetime import datetime, timedelta, timezone
+    from PIL import Image
+    from backend.automation.daily_rhythm import (
+        assign_golden_publish_plan,
+        benchmark_golden_scheduler,
+        to_local,
+    )
+    from backend.models.orm import AppSetting, PublishTask
+
+    tz = datetime.now().astimezone().tzinfo
+    day = datetime(2026, 12, 2, tzinfo=tz)  # Wednesday
+    setting = AppSetting(
+        id=1,
+        daily_rhythm_enabled=True,
+        curfew_start="00:00",
+        curfew_end="10:00",
+        daily_publish_limit=2,
+        golden_slot_1_enabled=True,
+        golden_slot_1_start="12:05",
+        golden_slot_1_end="13:15",
+        golden_slot_1_weight=35,
+        golden_slot_2_enabled=True,
+        golden_slot_2_start="18:45",
+        golden_slot_2_end="20:30",
+        golden_slot_2_weight=45,
+        golden_slot_3_enabled=True,
+        golden_slot_3_start="06:15",
+        golden_slot_3_end="06:50",
+        golden_slot_3_weight=20,
+        golden_slot_3_allow_curfew_wake=True,
+        golden_slot_pick_mode="weighted_random",
+        golden_in_window_random=True,
+        golden_strict_window_guard=True,
+        publish_min_gap_minutes=90,
+        publish_pre_lock_minutes=8,
+    )
+
+    # 1. In-window submit at 18:50 spreads randomly across remaining window [18:51:30, 20:27] (NOT 6~25s)
+    rng = random.Random(123)
+    in_win_now = day.replace(hour=18, minute=50, second=0)
+    samples = [to_local(assign_golden_publish_plan(in_win_now, setting, [], rng=rng).scheduled_utc) for _ in range(30)]
+    offsets_min = [(s - in_win_now).total_seconds() / 60.0 for s in samples]
+    assert min(offsets_min) >= 1.4
+    assert max(offsets_min) >= 35.0
+    assert all(s.hour * 60 + s.minute <= 20 * 60 + 27 for s in samples)
+
+    # 2. Weighted slot picking at 10:30 picks BOTH midday (12-13) and evening (18-20), not always slot 1
+    morning_now = day.replace(hour=10, minute=30, second=0)
+    picked_hours = [to_local(assign_golden_publish_plan(morning_now, setting, [], rng=rng).scheduled_utc).hour for _ in range(60)]
+    assert any(12 <= h <= 13 for h in picked_hours)
+    assert any(18 <= h <= 20 for h in picked_hours)
+
+    # 3. Morning 06:15-06:50 slot allowed at 05:30 despite 00:00-10:00 curfew when allow_curfew_wake=True
+    early_0530 = day.replace(hour=5, minute=30, second=0)
+    morning_plan = assign_golden_publish_plan(
+        early_0530,
+        AppSetting(
+            id=1,
+            daily_rhythm_enabled=True,
+            curfew_start="00:00",
+            curfew_end="10:00",
+            golden_slot_1_enabled=False,
+            golden_slot_2_enabled=False,
+            golden_slot_3_enabled=True,
+            golden_slot_3_start="06:15",
+            golden_slot_3_end="06:50",
+            golden_slot_3_allow_curfew_wake=True,
+        ),
+        [],
+        rng=rng,
+    )
+    m_loc = to_local(morning_plan.scheduled_utc)
+    assert m_loc.date() == day.date()
+    assert 6 * 60 + 15 <= m_loc.hour * 60 + m_loc.minute <= 6 * 60 + 50
+    assert morning_plan.slot_name == "早班晨发档"
+
+    # 4. API + Queue expiry guard + Curfew wake exemption + Pre-lock decoupling + Multi-device stagger clamp
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        v1 = (await client.post("/api/devices/virtual")).json()["data"]["udid"]
+        v2 = (await client.post("/api/devices/virtual")).json()["data"]["udid"]
+        try:
+            buf = io.BytesIO()
+            Image.new("RGB", (140, 140), (185, 165, 145)).save(buf, format="JPEG")
+            b64_img = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+            res_p = await client.post(
+                "/api/publish",
+                json={
+                    "target_udids": [v1, v2],
+                    "title": "三档黄金随机调度测试",
+                    "content": "测试多机防越窗错峰",
+                    "tags": ["穿搭"],
+                    "images": [b64_img],
+                    "mode": "publish",
+                    "respect_golden_window": True,
+                },
+            )
+            assert res_p.status_code == 200
+            tasks = res_p.json()["tasks"]
+            assert len(tasks) == 2
+            tid1, tid2 = tasks[0]["id"], tasks[1]["id"]
+            assert tasks[0]["golden_slot_name"] != ""
+            assert tasks[0]["window_expires_at"] is not None
+
+            # Verify multi-device scheduled times both stay within their golden window bounds
+            for t in tasks:
+                st = to_local(datetime.fromisoformat(t["scheduled_at"]))
+                exp = to_local(datetime.fromisoformat(t["window_expires_at"]))
+                assert st <= exp
+
+            # Reroll random time via API
+            old_sched = tasks[0]["scheduled_at"]
+            res_reroll = await client.post(f"/api/publish/tasks/{tid1}/reschedule-golden")
+            assert res_reroll.status_code == 200
+            assert res_reroll.json()["task"]["reschedule_count"] == 1
+            assert res_reroll.json()["task"]["scheduled_at"] != old_sched
+
+            # Simulate missed golden window at 15:30 -> _process_queue_tick MUST reschedule, NOT execute in cold hour!
+            async with isolated_db() as db:
+                row1 = await db.get(PublishTask, tid1)
+                row1.scheduled_at = day.replace(hour=12, minute=25, second=0).astimezone(timezone.utc)
+                row1.window_expires_at = day.replace(hour=13, minute=14, second=0).astimezone(timezone.utc)
+                row1.golden_slot_name = "午休高峰第 1 档"
+                row2 = await db.get(PublishTask, tid2)
+                row2.status = "cancelled"
+                await db.commit()
+
+            cold_1530 = day.replace(hour=15, minute=30, second=0)
+            dispatched, rescheduled = await publish_manager._process_queue_tick(
+                now_utc=cold_1530.astimezone(timezone.utc), now_local=cold_1530
+            )
+            assert tid1 not in dispatched
+            assert tid1 in rescheduled
+            t1_after = (await client.get(f"/api/publish/tasks/{tid1}")).json()
+            assert t1_after["reschedule_count"] >= 2
+            new_sched_loc = to_local(datetime.fromisoformat(t1_after["scheduled_at"]))
+            assert new_sched_loc > cold_1530
+
+            # Morning 06:30 curfew wake: schedule row1 at 06:22 inside 06:15-06:50 while curfew is 00:00-10:00
+            async with isolated_db() as db:
+                row1 = await db.get(PublishTask, tid1)
+                row1.scheduled_at = day.replace(hour=6, minute=22, second=0).astimezone(timezone.utc)
+                row1.window_expires_at = day.replace(hour=6, minute=49, second=0).astimezone(timezone.utc)
+                row1.golden_slot_name = "早班晨发档"
+                await db.commit()
+
+            # At 03:30 (curfew, outside 06:15-06:50): blocked cleanly
+            rt1 = device_manager.get_runtime(v1)
+            assert rt1 is not None
+            await publish_manager.rhythm._tick_device(
+                udid=v1, rt=rt1, setting=setting, now_local=day.replace(hour=3, minute=30), pub_rows=[], log_rows=[]
+            )
+            assert publish_manager.rhythm.plans[v1].stage == "curfew_sleep"
+
+            # At 06:28 (inside 06:15-06:50 morning golden slot, though < 10:00 curfew): rhythm yields to waiting_publish and queue dispatches!
+            async with isolated_db() as db:
+                r_live = await db.get(PublishTask, tid1)
+                pub_list = [r_live]
+            t_0628 = day.replace(hour=6, minute=28, second=0)
+            await publish_manager.rhythm._tick_device(
+                udid=v1, rt=rt1, setting=setting, now_local=t_0628, pub_rows=pub_list, log_rows=[]
+            )
+            assert publish_manager.rhythm.plans[v1].stage == "waiting_publish"
+            disp_morn, _ = await publish_manager._process_queue_tick(
+                now_utc=t_0628.astimezone(timezone.utc), now_local=t_0628
+            )
+            assert tid1 in disp_morn
+            # Wait deterministically until morning task finishes execution & releases device lock
+            for _ in range(50):
+                if tid1 not in publish_manager._inflight_task_ids and not publish_manager._lock_for(v1).locked():
+                    break
+                await asyncio.sleep(0.1)
+
+            # Pre-lock decoupling: at 18:46 when next publish is 20:20 (> 8m away), rhythm does NOT freeze in waiting_publish
+            far_pub = PublishTask(
+                id=9902,
+                device_udid=v1,
+                title="远期晚档任务",
+                status="queued",
+                scheduled_at=day.replace(hour=20, minute=20).astimezone(timezone.utc),
+                window_expires_at=day.replace(hour=20, minute=29).astimezone(timezone.utc),
+            )
+            publish_manager.rhythm.plans[v1].stage = "resting"
+            publish_manager.rhythm.plans[v1].next_open_at = day.replace(hour=19, minute=30)
+            await publish_manager.rhythm._tick_device(
+                udid=v1, rt=rt1, setting=setting, now_local=day.replace(hour=18, minute=46), pub_rows=[far_pub], log_rows=[]
+            )
+            assert publish_manager.rhythm.plans[v1].stage != "waiting_publish"
+
+            await publish_manager.rhythm._tick_device(
+                udid=v1, rt=rt1, setting=setting, now_local=day.replace(hour=20, minute=14), pub_rows=[far_pub], log_rows=[]
+            )
+            assert publish_manager.rhythm.plans[v1].stage == "waiting_publish"
+
+            # Offline Monte Carlo benchmark proof via API
+            res_bm = await client.post("/api/rhythm/benchmark-golden?trials=400")
+            assert res_bm.status_code == 200
+            m = res_bm.json()["metrics"]
+            assert m["upgraded_golden"]["cold_hour_leakage_pct"] == 0.0
+            assert m["legacy_hold"]["cold_hour_leakage_pct"] > 0.0
+            assert m["upgraded_golden"]["shannon_entropy_bits"] > m["fixed_cron"]["shannon_entropy_bits"]
+            assert m["upgraded_golden"]["shannon_entropy_bits"] > m["legacy_hold"]["shannon_entropy_bits"]
+            assert m["upgraded_golden"]["rhythm_deadlock_pct"] < m["legacy_hold"]["rhythm_deadlock_pct"]
+        finally:
+            await publish_manager.user_sim.stop_all()
+            await device_manager.remove_virtual_device(v1)
+            await device_manager.remove_virtual_device(v2)
+
 
 

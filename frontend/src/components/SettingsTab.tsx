@@ -142,10 +142,24 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
       curfew_start: form.curfew_start,
       curfew_end: form.curfew_end,
       daily_publish_limit: Number(form.daily_publish_limit),
+      golden_slot_1_enabled: form.golden_slot_1_enabled ?? true,
       golden_slot_1_start: form.golden_slot_1_start,
       golden_slot_1_end: form.golden_slot_1_end,
+      golden_slot_1_weight: Number(form.golden_slot_1_weight ?? 35),
+      golden_slot_2_enabled: form.golden_slot_2_enabled ?? true,
       golden_slot_2_start: form.golden_slot_2_start,
       golden_slot_2_end: form.golden_slot_2_end,
+      golden_slot_2_weight: Number(form.golden_slot_2_weight ?? 45),
+      golden_slot_3_enabled: form.golden_slot_3_enabled ?? true,
+      golden_slot_3_start: form.golden_slot_3_start || '06:15',
+      golden_slot_3_end: form.golden_slot_3_end || '06:50',
+      golden_slot_3_weight: Number(form.golden_slot_3_weight ?? 20),
+      golden_slot_3_allow_curfew_wake: form.golden_slot_3_allow_curfew_wake ?? true,
+      golden_slot_pick_mode: form.golden_slot_pick_mode || 'weighted_random',
+      golden_in_window_random: form.golden_in_window_random ?? true,
+      golden_strict_window_guard: form.golden_strict_window_guard ?? true,
+      publish_min_gap_minutes: Number(form.publish_min_gap_minutes ?? 90),
+      publish_pre_lock_minutes: Number(form.publish_pre_lock_minutes ?? 8),
       browse_min_minutes: Number(form.browse_min_minutes),
       browse_max_minutes: Number(form.browse_max_minutes),
       daily_browse_sessions_limit: Number(form.daily_browse_sessions_limit),
@@ -313,7 +327,31 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
               checked={form.publish_hold_for_golden_window ?? true}
               onChange={(e) => patchForm({ publish_hold_for_golden_window: e.target.checked })}
             />
-            未指定定时时间的发布自动排入每日黄金窗口（最多 2 条/天，先发布完成再触发真人刷小红书）
+            未指定定时时间的发布自动排入每日黄金窗口（按权重随机抽档、先发后刷，避免固定打点）
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+            <input
+              type="checkbox"
+              checked={form.golden_in_window_random ?? true}
+              onChange={(e) => patchForm({ golden_in_window_random: e.target.checked })}
+            />
+            黄金时段内提交时在剩余有效窗口内继续随机取点（防一开档或现场提交立刻扎堆）
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+            <input
+              type="checkbox"
+              checked={form.golden_strict_window_guard ?? true}
+              onChange={(e) => patchForm({ golden_strict_window_guard: e.target.checked })}
+            />
+            严格过窗顺延守卫（断线/休眠错过原黄金窗后禁止在冷时段补发，自动摇号顺延至下一黄金窗）
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+            <input
+              type="checkbox"
+              checked={form.golden_slot_3_allow_curfew_wake ?? true}
+              onChange={(e) => patchForm({ golden_slot_3_allow_curfew_wake: e.target.checked })}
+            />
+            允许早班晨发档（默认 06:15–06:50）在宵禁期特许唤醒完成发帖及发后留存后继续休眠至 10:00
           </label>
         </div>
         <div className="form-grid">
@@ -347,6 +385,17 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
             />
           </div>
           <div className="field">
+            <label htmlFor="s-golden-pick-mode">黄金档挑选方式</label>
+            <select
+              id="s-golden-pick-mode"
+              value={form.golden_slot_pick_mode || 'weighted_random'}
+              onChange={(e) => patchForm({ golden_slot_pick_mode: e.target.value as 'weighted_random' | 'chronological' })}
+            >
+              <option value="weighted_random">按流量权重随机抽档（推荐·防周期特征）</option>
+              <option value="chronological">按时间先后顺序依次排档</option>
+            </select>
+          </div>
+          <div className="field">
             <label htmlFor="s-browse-limit">每日最多碎片打开次数 (次/天)</label>
             <input
               id="s-browse-limit"
@@ -358,7 +407,85 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
             />
           </div>
           <div className="field">
-            <label htmlFor="s-g1-start">第 1 黄金时段开始（午休）</label>
+            <label htmlFor="s-pub-min-gap">同机发帖最小安全间隔 (分钟)</label>
+            <input
+              id="s-pub-min-gap"
+              type="number"
+              min={0}
+              max={360}
+              value={form.publish_min_gap_minutes ?? 90}
+              onChange={(e) => patchForm({ publish_min_gap_minutes: Number(e.target.value) })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="s-pub-prelock">发前作息锁窗缓冲 (分钟)</label>
+            <input
+              id="s-pub-prelock"
+              type="number"
+              min={1}
+              max={60}
+              value={form.publish_pre_lock_minutes ?? 8}
+              onChange={(e) => patchForm({ publish_pre_lock_minutes: Number(e.target.value) })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="s-g3-enabled">早班晨发档启用 &amp; 权重</label>
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+              <input
+                id="s-g3-enabled"
+                type="checkbox"
+                checked={form.golden_slot_3_enabled ?? true}
+                onChange={(e) => patchForm({ golden_slot_3_enabled: e.target.checked })}
+              />
+              <input
+                aria-label="早班档权重"
+                type="number"
+                min={1}
+                max={500}
+                value={form.golden_slot_3_weight ?? 20}
+                onChange={(e) => patchForm({ golden_slot_3_weight: Number(e.target.value) })}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="s-g3-start">早班晨发开始（6点半档）</label>
+            <input
+              id="s-g3-start"
+              type="time"
+              value={form.golden_slot_3_start || '06:15'}
+              onChange={(e) => patchForm({ golden_slot_3_start: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="s-g3-end">早班晨发结束</label>
+            <input
+              id="s-g3-end"
+              type="time"
+              value={form.golden_slot_3_end || '06:50'}
+              onChange={(e) => patchForm({ golden_slot_3_end: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="s-g1-enabled">午休高峰档启用 &amp; 权重</label>
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+              <input
+                id="s-g1-enabled"
+                type="checkbox"
+                checked={form.golden_slot_1_enabled ?? true}
+                onChange={(e) => patchForm({ golden_slot_1_enabled: e.target.checked })}
+              />
+              <input
+                aria-label="午休档权重"
+                type="number"
+                min={1}
+                max={500}
+                value={form.golden_slot_1_weight ?? 35}
+                onChange={(e) => patchForm({ golden_slot_1_weight: Number(e.target.value) })}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="s-g1-start">午休黄金时段开始</label>
             <input
               id="s-g1-start"
               type="time"
@@ -367,7 +494,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
             />
           </div>
           <div className="field">
-            <label htmlFor="s-g1-end">第 1 黄金时段结束</label>
+            <label htmlFor="s-g1-end">午休黄金时段结束</label>
             <input
               id="s-g1-end"
               type="time"
@@ -376,7 +503,26 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
             />
           </div>
           <div className="field">
-            <label htmlFor="s-g2-start">第 2 黄金时段开始（晚间）</label>
+            <label htmlFor="s-g2-enabled">晚间流量档启用 &amp; 权重</label>
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+              <input
+                id="s-g2-enabled"
+                type="checkbox"
+                checked={form.golden_slot_2_enabled ?? true}
+                onChange={(e) => patchForm({ golden_slot_2_enabled: e.target.checked })}
+              />
+              <input
+                aria-label="晚间档权重"
+                type="number"
+                min={1}
+                max={500}
+                value={form.golden_slot_2_weight ?? 45}
+                onChange={(e) => patchForm({ golden_slot_2_weight: Number(e.target.value) })}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="s-g2-start">晚间黄金时段开始</label>
             <input
               id="s-g2-start"
               type="time"
@@ -385,7 +531,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, onSaveSettings, notify 
             />
           </div>
           <div className="field">
-            <label htmlFor="s-g2-end">第 2 黄金时段结束</label>
+            <label htmlFor="s-g2-end">晚间黄金时段结束</label>
             <input
               id="s-g2-end"
               type="time"

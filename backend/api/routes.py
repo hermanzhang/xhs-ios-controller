@@ -14,6 +14,14 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.automation.daily_rhythm import (
+    benchmark_golden_scheduler,
+    effective_curfew_bounds,
+    get_golden_slots,
+    is_in_time_window,
+    to_local,
+    today_local_bounds_utc,
+)
 from backend.automation.publisher import PublishManager
 from backend.automation.reply_engine import decide_reply
 from backend.automation.worker import WorkerRegistry
@@ -533,10 +541,24 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "curfew_start": s.curfew_start or "00:00",
             "curfew_end": s.curfew_end or "10:00",
             "daily_publish_limit": int(s.daily_publish_limit or 2),
+            "golden_slot_1_enabled": bool(getattr(s, "golden_slot_1_enabled", True)),
             "golden_slot_1_start": s.golden_slot_1_start or "12:05",
             "golden_slot_1_end": s.golden_slot_1_end or "13:15",
+            "golden_slot_1_weight": int(getattr(s, "golden_slot_1_weight", 35) or 35),
+            "golden_slot_2_enabled": bool(getattr(s, "golden_slot_2_enabled", True)),
             "golden_slot_2_start": s.golden_slot_2_start or "18:45",
             "golden_slot_2_end": s.golden_slot_2_end or "20:30",
+            "golden_slot_2_weight": int(getattr(s, "golden_slot_2_weight", 45) or 45),
+            "golden_slot_3_enabled": bool(getattr(s, "golden_slot_3_enabled", True)),
+            "golden_slot_3_start": getattr(s, "golden_slot_3_start", None) or "06:15",
+            "golden_slot_3_end": getattr(s, "golden_slot_3_end", None) or "06:50",
+            "golden_slot_3_weight": int(getattr(s, "golden_slot_3_weight", 20) or 20),
+            "golden_slot_3_allow_curfew_wake": bool(getattr(s, "golden_slot_3_allow_curfew_wake", True)),
+            "golden_slot_pick_mode": getattr(s, "golden_slot_pick_mode", None) or "weighted_random",
+            "golden_in_window_random": bool(getattr(s, "golden_in_window_random", True)),
+            "golden_strict_window_guard": bool(getattr(s, "golden_strict_window_guard", True)),
+            "publish_min_gap_minutes": int(getattr(s, "publish_min_gap_minutes", 90) or 0),
+            "publish_pre_lock_minutes": int(getattr(s, "publish_pre_lock_minutes", 8) or 8),
             "browse_min_minutes": int(s.browse_min_minutes or 4),
             "browse_max_minutes": int(s.browse_max_minutes or 10),
             "daily_browse_sessions_limit": int(s.daily_browse_sessions_limit or 5),
@@ -930,6 +952,9 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "progress_message": t.progress_message,
             "error_message": t.error_message,
             "scheduled_at": t.scheduled_at.isoformat() if t.scheduled_at else None,
+            "golden_slot_name": getattr(t, "golden_slot_name", "") or "",
+            "window_expires_at": t.window_expires_at.isoformat() if getattr(t, "window_expires_at", None) else None,
+            "reschedule_count": int(getattr(t, "reschedule_count", 0) or 0),
             "created_at": t.created_at.isoformat(),
             "completed_at": t.completed_at.isoformat() if t.completed_at else None,
             "browse_count": browse_count,
@@ -1405,9 +1430,19 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "effective_curfew_end": curfew_e,
             "daily_publish_limit": int(setting.daily_publish_limit or 2),
             "published_or_queued_today": len(today_slot_pubs),
+            "golden_slot_pick_mode": getattr(setting, "golden_slot_pick_mode", None) or "weighted_random",
+            "golden_in_window_random": bool(getattr(setting, "golden_in_window_random", True)),
+            "golden_strict_window_guard": bool(getattr(setting, "golden_strict_window_guard", True)),
             "golden_slots": [
-                {"name": "午休高峰第 1 档", "start": setting.golden_slot_1_start or "12:05", "end": setting.golden_slot_1_end or "13:15"},
-                {"name": "晚间流量第 2 档", "start": setting.golden_slot_2_start or "18:45", "end": setting.golden_slot_2_end or "20:30"},
+                {
+                    "key": sl.slot_key,
+                    "name": sl.name,
+                    "start": sl.start_hm,
+                    "end": sl.end_hm,
+                    "weight": sl.weight,
+                    "allow_curfew_wake": sl.allow_curfew_wake,
+                }
+                for sl in get_golden_slots(setting)
             ],
             "browse_min_minutes": int(setting.browse_min_minutes or 4),
             "browse_max_minutes": int(setting.browse_max_minutes or 10),
@@ -1441,6 +1476,52 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "message": "已触发一轮真人碎片浏览（结束后将自动退出小红书回桌面休息）", "plan": plan}
+
+    @router.post("/rhythm/benchmark-golden")
+    async def run_golden_scheduler_benchmark(
+        trials: int = Query(default=600, ge=100, le=5000),
+        db: AsyncSession = Depends(get_db),
+    ) -> dict[str, Any]:
+        setting = await db.get(AppSetting, 1) or AppSetting(id=1)
+        return {
+            "ok": True,
+            "trials": trials,
+            "metrics": benchmark_golden_scheduler(setting, trials=trials),
+        }
+
+    @router.post("/publish/tasks/{task_id}/reschedule-golden")
+    async def reschedule_publish_task_golden(
+        task_id: int, db: AsyncSession = Depends(get_db)
+    ) -> dict[str, Any]:
+        row = await db.get(PublishTask, task_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        if row.status == "running":
+            raise HTTPException(status_code=400, detail="正在执行的任务不可重排")
+        setting = await db.get(AppSetting, 1) or AppSetting(id=1)
+        now_local = datetime.now().astimezone()
+        prev_local = to_local(row.scheduled_at) if row.scheduled_at else None
+        plan = await publisher.schedule_task_into_golden_slot(
+            db,
+            setting,
+            row.device_udid,
+            now_local,
+            force_different_from=prev_local,
+            skip_task_id=row.id,
+        )
+        row.scheduled_at = plan.scheduled_utc
+        row.window_expires_at = plan.window_expires_utc
+        row.golden_slot_name = plan.slot_name
+        row.reschedule_count = int(getattr(row, "reschedule_count", 0) or 0) + 1
+        if row.status in ("failed", "cancelled", "paused_captcha"):
+            row.status = "queued"
+            row.error_message = ""
+            row.completed_at = None
+        row.progress_message = f"已重抽至 {plan.slot_name} ({to_local(plan.scheduled_utc).strftime('%m-%d %H:%M:%S')})"
+        await db.commit()
+        await db.refresh(row)
+        await manager.broadcast("publish_updated", {"task_id": row.id, "status": row.status})
+        return {"ok": True, "message": row.progress_message, "task": _serialize_publish_task(row)}
 
     @router.patch("/publish/tasks/{task_id}")
     async def update_publish_task(
@@ -1491,8 +1572,25 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             raise HTTPException(status_code=400, detail="任务正在执行中，若已卡死请先点「中止重置」")
         if immediate:
             row.scheduled_at = None
+            row.window_expires_at = None
+        elif row.mode == "publish" and row.window_expires_at is not None:
+            exp = row.window_expires_at if row.window_expires_at.tzinfo else row.window_expires_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp:
+                setting = await db.get(AppSetting, 1) or AppSetting(id=1)
+                plan = await publisher.schedule_task_into_golden_slot(
+                    db, setting, row.device_udid, datetime.now().astimezone(), skip_task_id=row.id
+                )
+                row.scheduled_at = plan.scheduled_utc
+                row.window_expires_at = plan.window_expires_utc
+                row.golden_slot_name = plan.slot_name
+                row.reschedule_count = int(getattr(row, "reschedule_count", 0) or 0) + 1
         row.status = "queued"
-        row.progress_message = "已转为立即执行，等待调度..." if immediate else "已重新入队等待执行"
+        if immediate:
+            row.progress_message = "已转为立即执行，等待调度..."
+        elif row.scheduled_at:
+            row.progress_message = f"已重排至 {row.golden_slot_name or '黄金时段'} ({to_local(row.scheduled_at).strftime('%m-%d %H:%M:%S')})"
+        else:
+            row.progress_message = "已重新入队等待执行"
         row.error_message = ""
         row.completed_at = None
         await db.commit()
@@ -1507,6 +1605,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         if row.status == "running":
             raise HTTPException(status_code=400, detail="任务正在执行中，若已卡死请先点「中止重置」")
         row.scheduled_at = None
+        row.window_expires_at = None
+        row.golden_slot_name = ""
         row.status = "queued"
         row.progress_message = "已插队转为立即执行，等待真机调度..."
         row.error_message = ""

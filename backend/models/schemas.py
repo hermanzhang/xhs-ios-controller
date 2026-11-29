@@ -165,10 +165,24 @@ class AppSettingUpdate(BaseModel):
     curfew_start: str | None = None
     curfew_end: str | None = None
     daily_publish_limit: int | None = Field(default=None, ge=1, le=10)
+    golden_slot_1_enabled: bool | None = None
     golden_slot_1_start: str | None = None
     golden_slot_1_end: str | None = None
+    golden_slot_1_weight: int | None = Field(default=None, ge=1, le=500)
+    golden_slot_2_enabled: bool | None = None
     golden_slot_2_start: str | None = None
     golden_slot_2_end: str | None = None
+    golden_slot_2_weight: int | None = Field(default=None, ge=1, le=500)
+    golden_slot_3_enabled: bool | None = None
+    golden_slot_3_start: str | None = None
+    golden_slot_3_end: str | None = None
+    golden_slot_3_weight: int | None = Field(default=None, ge=1, le=500)
+    golden_slot_3_allow_curfew_wake: bool | None = None
+    golden_slot_pick_mode: Literal["weighted_random", "chronological"] | None = None
+    golden_in_window_random: bool | None = None
+    golden_strict_window_guard: bool | None = None
+    publish_min_gap_minutes: int | None = Field(default=None, ge=0, le=360)
+    publish_pre_lock_minutes: int | None = Field(default=None, ge=1, le=60)
     browse_min_minutes: int | None = Field(default=None, ge=1, le=10)
     browse_max_minutes: int | None = Field(default=None, ge=1, le=10)
     daily_browse_sessions_limit: int | None = Field(default=None, ge=1, le=20)
@@ -306,6 +320,9 @@ class PublishTaskOut(BaseModel):
     progress_message: str
     error_message: str
     scheduled_at: datetime | None
+    golden_slot_name: str = ""
+    window_expires_at: datetime | None = None
+    reschedule_count: int = 0
     created_at: datetime
     completed_at: datetime | None
     browse_count: int = 0
