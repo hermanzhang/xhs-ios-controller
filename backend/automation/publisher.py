@@ -26,6 +26,7 @@ from backend.automation.ocr_perception import analyze_screen, find_block
 from backend.automation.photo_picker import (
     PickerCell,
     PickerLayout,
+    _compact_ws,
     compute_thumb_vector,
     find_matching_cell,
     find_xml_action_button,
@@ -291,6 +292,46 @@ def _find_nearest_unselected_cell(layout: PickerLayout, ref: PickerCell) -> Pick
     if abs(best.x - ref.x) + abs(best.y - ref.y) > max(ref.w, 40.0):
         return None
     return best
+
+
+def _find_block_compact(blocks: list[Any], cues: tuple[str, ...]) -> Any | None:
+    hit = find_block(blocks, cues)
+    if hit is not None:
+        return hit
+    norm_cues = tuple(_compact_ws(c) for c in cues if _compact_ws(c))
+    for blk in blocks:
+        norm_txt = _compact_ws(getattr(blk, "text", ""))
+        if any(cue in norm_txt for cue in norm_cues):
+            return blk
+    return None
+
+
+def _sample_radio_stats(shot_bytes: bytes, nx: float, ny: float) -> tuple[float, float] | None:
+    """Measure (mean_luma, bright_pixel_ratio) around a radio/checkbox circle ROI; None for non-image mock bytes."""
+    if not shot_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(shot_bytes)) as im:
+            gray = im.convert("L")
+            w, h = gray.size
+            cx = int(round(nx * w))
+            cy = int(round(ny * h))
+            r = max(8, int(round(0.03 * w)))
+            x1 = max(0, cx - r)
+            y1 = max(0, cy - r)
+            x2 = min(w, cx + r + 1)
+            y2 = min(h, cy + r + 1)
+            if x2 <= x1 or y2 <= y1:
+                return None
+            crop = gray.crop((x1, y1, x2, y2))
+            vals = list((getattr(crop, "get_flattened_data", None) or crop.getdata)())
+    except Exception:
+        return None
+    if not vals:
+        return None
+    mean_v = sum(vals) / len(vals)
+    bright_frac = sum(1 for v in vals if v > 170) / len(vals)
+    return mean_v, bright_frac
 
 
 class PublishManager:
@@ -689,72 +730,131 @@ class PublishManager:
     async def _mark_ai_content_declaration(self, task_id: int, driver: Any) -> bool:
         """Locate and toggle Xiaohongshu's AI-generated content declaration on the publish editor."""
         await self._update_task(task_id, progress="正在勾选小红书「AI 生成内容」声明...")
-        ai_cues = ("AI生成", "AI合成", "AI创作", "AI内容", "含AI", "由AI")
-        decl_entry_cues = ("内容声明", "自主声明", "添加声明", "标记或声明")
+        ai_cues = ("含AI合成内容", "含AI合成", "AI生成", "AI合成", "AI创作", "AI内容", "含AI", "由AI")
+        decl_entry_cues = ("笔记内容声明", "内容声明", "自主声明", "添加声明", "标记或声明")
 
-        for attempt in range(2):
+        for attempt in range(3):
             shot = await driver.screenshot_bytes()
             perc = await analyze_screen(shot)
             if perc.is_risk_blocked:
                 raise RuntimeError("CAPTCHA_BLOCK")
 
-            # Open "高级选项" if the declaration menu is collapsed inside it
-            if not find_block(perc.blocks, (*decl_entry_cues, *ai_cues)):
-                adv_btn = find_block(perc.blocks, ("高级选项",))
-                if adv_btn:
-                    await driver.tap_norm(adv_btn.cx, adv_btn.cy)
+            ai_xy = await self._resolve_button_xy(
+                driver, perc, ai_cues, include_accessible_rows=True, ignore_spaces=True
+            )
+            if ai_xy is None:
+                entry_xy = await self._resolve_button_xy(
+                    driver, perc, decl_entry_cues, include_accessible_rows=True, ignore_spaces=True
+                )
+                # Scroll down before ever falling back to '高级选项' (on current XHS builds '高级选项' sits above '笔记内容声明')
+                if entry_xy is None and attempt == 2:
+                    adv_xy = await self._resolve_button_xy(
+                        driver, perc, ("高级选项",), include_accessible_rows=True, ignore_spaces=True
+                    )
+                    if adv_xy is not None:
+                        await driver.tap_norm(adv_xy[0], adv_xy[1])
+                        await asyncio.sleep(random.uniform(0.85, 1.35))
+                        shot = await driver.screenshot_bytes()
+                        perc = await analyze_screen(shot)
+                        if perc.is_risk_blocked:
+                            raise RuntimeError("CAPTCHA_BLOCK")
+                        entry_xy = await self._resolve_button_xy(
+                            driver, perc, decl_entry_cues, include_accessible_rows=True, ignore_spaces=True
+                        )
+
+                if entry_xy is not None:
+                    if entry_xy[1] > 0.875:
+                        await driver.swipe_norm(0.50, 0.65, 0.50, 0.42, duration_ms=280, bezier=False)
+                        await asyncio.sleep(0.65)
+                        shot = await driver.screenshot_bytes()
+                        perc = await analyze_screen(shot)
+                        entry_xy = await self._resolve_button_xy(
+                            driver, perc, decl_entry_cues, include_accessible_rows=True, ignore_spaces=True
+                        ) or entry_xy
+                    await driver.tap_norm(entry_xy[0], entry_xy[1])
                     await asyncio.sleep(random.uniform(0.85, 1.35))
                     shot = await driver.screenshot_bytes()
                     perc = await analyze_screen(shot)
+                    if perc.is_risk_blocked:
+                        raise RuntimeError("CAPTCHA_BLOCK")
+                    ai_xy = await self._resolve_button_xy(
+                        driver, perc, ai_cues, include_accessible_rows=True, ignore_spaces=True
+                    )
 
-            entry_btn = find_block(perc.blocks, decl_entry_cues)
-            if entry_btn:
-                await driver.tap_norm(entry_btn.cx, entry_btn.cy)
-                await asyncio.sleep(random.uniform(0.85, 1.35))
-                shot = await driver.screenshot_bytes()
-                perc = await analyze_screen(shot)
-
-            ai_option = find_block(perc.blocks, ai_cues)
-            if ai_option:
-                await driver.tap_norm(ai_option.cx, ai_option.cy)
+            if ai_xy is not None:
+                pre_radio = _sample_radio_stats(shot, 0.898, ai_xy[1])
+                unneeded_xy = await self._resolve_button_xy(
+                    driver, perc, ("无需声明",), include_accessible_rows=True, ignore_spaces=True
+                )
+                await driver.tap_norm(ai_xy[0], ai_xy[1])
                 await asyncio.sleep(random.uniform(0.60, 0.95))
                 shot2 = await driver.screenshot_bytes()
                 perc2 = await analyze_screen(shot2)
                 if perc2.is_risk_blocked:
                     raise RuntimeError("CAPTCHA_BLOCK")
+
+                decl_sheet_open = any(
+                    k in _compact_ws(perc2.full_text) for k in ("无需声明", "原创声明", "内容为自行拍摄")
+                )
+                radio_verified = True
+                if decl_sheet_open and pre_radio is not None:
+                    post_radio = _sample_radio_stats(shot2, 0.898, ai_xy[1])
+                    changed = bool(
+                        post_radio is not None
+                        and (abs(post_radio[0] - pre_radio[0]) >= 15.0 or abs(post_radio[1] - pre_radio[1]) >= 0.15)
+                    )
+                    if not changed:
+                        # Retry tapping the right-hand radio circle directly in case row label tap didn't toggle
+                        await driver.tap_norm(0.898, ai_xy[1], jitter=False)
+                        await asyncio.sleep(random.uniform(0.60, 0.90))
+                        shot2 = await driver.screenshot_bytes()
+                        perc2 = await analyze_screen(shot2)
+                        if perc2.is_risk_blocked:
+                            raise RuntimeError("CAPTCHA_BLOCK")
+                        post_radio2 = _sample_radio_stats(shot2, 0.898, ai_xy[1])
+                        changed = bool(
+                            post_radio2 is not None
+                            and (abs(post_radio2[0] - pre_radio[0]) >= 15.0 or abs(post_radio2[1] - pre_radio[1]) >= 0.15)
+                        )
+                        decl_sheet_open = any(
+                            k in _compact_ws(perc2.full_text) for k in ("无需声明", "原创声明", "内容为自行拍摄")
+                        )
+                    if decl_sheet_open and not changed and unneeded_xy is not None:
+                        unneeded_stats = _sample_radio_stats(shot2, 0.898, unneeded_xy[1])
+                        if unneeded_stats is not None and unneeded_stats[1] >= 0.30:
+                            radio_verified = False
+
                 confirm_btn = find_block(perc2.blocks, ("确定", "完成", "保存"))
                 if confirm_btn:
                     await driver.tap_norm(confirm_btn.cx, confirm_btn.cy)
                     await asyncio.sleep(random.uniform(0.55, 0.90))
                     shot2 = await driver.screenshot_bytes()
                     perc2 = await analyze_screen(shot2)
+                elif decl_sheet_open:
+                    await driver.tap_norm(0.50, 0.30)
+                    await asyncio.sleep(random.uniform(0.55, 0.90))
+                    shot2 = await driver.screenshot_bytes()
+                    perc2 = await analyze_screen(shot2)
+                    if any(k in _compact_ws(perc2.full_text) for k in ("无需声明", "原创声明", "内容为自行拍摄")):
+                        await driver.swipe_norm(0.50, 0.52, 0.50, 0.88, duration_ms=300)
+                        await asyncio.sleep(random.uniform(0.55, 0.85))
+                        shot2 = await driver.screenshot_bytes()
+                        perc2 = await analyze_screen(shot2)
                 else:
-                    # Handle Xiaohongshu bottom-sheet declaration modal ('无需声明' / '原创声明', no Confirm button)
-                    decl_sheet_open = any(k in perc2.full_text for k in ("无需声明", "原创声明", "内容为自行拍摄"))
-                    if decl_sheet_open:
-                        await driver.tap_norm(0.50, 0.30)
+                    close_btn = find_block(perc2.blocks, ("关闭", "返回"))
+                    if close_btn and not find_block(perc2.blocks, ("发笔记", "发布笔记", "存草稿")):
+                        await driver.tap_norm(close_btn.cx, close_btn.cy)
                         await asyncio.sleep(random.uniform(0.55, 0.90))
                         shot2 = await driver.screenshot_bytes()
                         perc2 = await analyze_screen(shot2)
-                        if any(k in perc2.full_text for k in ("无需声明", "原创声明", "内容为自行拍摄")):
-                            await driver.swipe_norm(0.50, 0.52, 0.50, 0.88, duration_ms=300)
-                            await asyncio.sleep(random.uniform(0.55, 0.85))
-                            shot2 = await driver.screenshot_bytes()
-                            perc2 = await analyze_screen(shot2)
-                    else:
-                        close_btn = find_block(perc2.blocks, ("关闭", "返回"))
-                        if close_btn and not find_block(perc2.blocks, ("发笔记", "发布笔记", "存草稿")):
-                            await driver.tap_norm(close_btn.cx, close_btn.cy)
-                            await asyncio.sleep(random.uniform(0.55, 0.90))
-                            shot2 = await driver.screenshot_bytes()
-                            perc2 = await analyze_screen(shot2)
-                if not any(k in perc2.full_text for k in ("无需声明", "原创声明")) and (
-                    find_block(perc2.blocks, ("发笔记", "发布笔记", "存草稿")) or any(k in perc2.full_text for k in ("AI", "已声明", "声明"))
-                ):
-                    return True
-                return True
 
-            if attempt == 0:
+                still_open = any(k in _compact_ws(perc2.full_text) for k in ("无需声明", "原创声明"))
+                if radio_verified and not still_open:
+                    return True
+                if not radio_verified:
+                    return False
+
+            if attempt < 2:
                 await driver.swipe_norm(0.5, 0.72, 0.5, 0.36, duration_ms=random.randint(290, 420))
                 await asyncio.sleep(random.uniform(0.65, 1.1))
 
@@ -963,8 +1063,10 @@ class PublishManager:
         cues: tuple[str, ...],
         *,
         exact_fallback: str | None = None,
+        include_accessible_rows: bool = False,
+        ignore_spaces: bool = False,
     ) -> tuple[float, float] | None:
-        btn = find_block(perc.blocks, cues)
+        btn = _find_block_compact(perc.blocks, cues) if ignore_spaces else find_block(perc.blocks, cues)
         if btn is None and exact_fallback:
             btn = next((b for b in perc.blocks if b.text.strip() == exact_fallback), None)
         if btn is not None:
@@ -973,7 +1075,13 @@ class PublishManager:
             xml_text = await driver.source_xml()
             win_w, win_h = await driver.window_size()
             xml_cues = (*cues, exact_fallback) if exact_fallback else cues
-            return find_xml_action_button(xml_text, win_w, win_h, xml_cues)
+            return find_xml_action_button(
+                xml_text,
+                win_w,
+                win_h,
+                xml_cues,
+                include_accessible_rows=include_accessible_rows,
+            )
         return None
 
     async def _locate_target_with_nudges(
@@ -1258,8 +1366,8 @@ class PublishManager:
                 if str(exc) == "CAPTCHA_BLOCK":
                     return False, "CAPTCHA_BLOCK"
                 raise
-            if not ai_marked and mode == "publish":
-                return False, "未在发布页识别到「AI 生成内容 / 内容声明」开关，为避免未标注AI声明违规已暂停发布，请先用 draft 模式测试"
+            if not ai_marked:
+                return False, "未在发布页成功识别或勾选「含 AI 合成内容」声明，已中止提交（如需跳过请关闭 AI 内容声明开关）"
 
         await self._update_task(task_id, progress="正在提交存草稿..." if mode == "draft" else "正在点击发布笔记...")
         shot = await driver.screenshot_bytes()

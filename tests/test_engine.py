@@ -1837,3 +1837,162 @@ async def test_visual_photo_picker_matches_exact_images_and_fails_loud_when_miss
     assert "匹配到第 1/1 张" in err_bad
     assert bad_sim.tapped_tags == []
 
+
+@pytest.mark.asyncio
+async def test_ai_content_declaration_real_sheet_scroll_spacing_and_verification(isolated_db, monkeypatch):
+    """Verify AI declaration scrolls past 高级选项, matches spaced '含 AI 合成内容', retries radio circle, and fails loud."""
+    import io
+    from PIL import Image, ImageDraw
+    from backend.automation.worker import WorkerRegistry
+    from backend.automation.publisher import PublishManager
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.core.device_manager import DeviceManager
+    import backend.automation.publisher as pub_mod
+
+    class _AIDeclDriver:
+        def __init__(self, *, require_radio_circle: bool = True, always_fail_toggle: bool = False):
+            self.stage = "editor_top"  # editor_top -> editor_scrolled -> sheet_open -> editor_done -> drafted
+            self.require_radio_circle = require_radio_circle
+            self.always_fail_toggle = always_fail_toggle
+            self.ai_checked = False
+            self.events: list[str] = []
+            self.typed: list[str] = []
+
+        async def launch_app(self, bundle_id: str = "") -> None:
+            return None
+
+        async def active_app_bundle_id(self) -> str:
+            return "com.xingin.discover"
+
+        async def window_size(self) -> tuple[int, int]:
+            return (414, 896)
+
+        async def screenshot_bytes(self) -> bytes:
+            im = Image.new("RGB", (414, 896), (22, 22, 24))
+            draw = ImageDraw.Draw(im)
+            if self.stage == "sheet_open":
+                draw.rectangle((0, 435, 414, 896), fill=(35, 35, 38))
+                # AI row at y=671..720 (center cy=695 -> 0.776); right circle at x=372 (0.898)
+                ai_col = (230, 230, 235) if self.ai_checked else (50, 50, 54)
+                draw.ellipse((360, 683, 384, 707), fill=ai_col)
+                # 无需声明 at y=828..876 (center cy=852 -> 0.951)
+                un_col = (50, 50, 54) if self.ai_checked else (230, 230, 235)
+                draw.ellipse((360, 840, 384, 864), fill=un_col)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        async def source_xml(self) -> str:
+            if self.stage == "editor_top":
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeButton type="XCUIElementTypeButton" name="存草稿" label="存草稿" visible="true" x="320" y="52" width="78" height="28"/>'
+                    '<XCUIElementTypeButton type="XCUIElementTypeButton" name="高级选项" label="高级选项" visible="true" x="0" y="680" width="414" height="44"/>'
+                    "</XCUIElementTypeApplication>"
+                )
+            if self.stage in ("editor_scrolled", "editor_done", "drafted"):
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeButton type="XCUIElementTypeButton" name="存草稿" label="存草稿" visible="true" x="320" y="52" width="78" height="28"/>'
+                    '<XCUIElementTypeButton type="XCUIElementTypeButton" name="高级选项" label="高级选项" visible="true" x="0" y="520" width="414" height="44"/>'
+                    '<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="笔记内容声明" label="笔记内容声明" value="笔记内容声明" visible="true" x="16" y="580" width="78" height="18"/>'
+                    "</XCUIElementTypeApplication>"
+                )
+            # sheet_open: includes accessible=false full-sheet wrapper AND accessible=true row with spaces
+            return (
+                '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                '<XCUIElementTypeOther type="XCUIElementTypeOther" name="原创声明 含 AI 合成内容 无需声明" accessible="false" visible="true" x="0" y="435" width="414" height="461">'
+                '<XCUIElementTypeOther type="XCUIElementTypeOther" name="含 AI 合成内容" label="含 AI 合成内容" accessible="true" visible="true" x="16" y="671" width="382" height="49"/>'
+                '<XCUIElementTypeOther type="XCUIElementTypeOther" name="无需声明" label="无需声明" accessible="true" visible="true" x="36" y="828" width="342" height="48"/>'
+                "</XCUIElementTypeOther>"
+                "</XCUIElementTypeApplication>"
+            )
+
+        async def tap_norm(self, nx: float, ny: float, jitter: bool = True) -> None:
+            px, py = nx * 414.0, ny * 896.0
+            if self.stage == "editor_top" and 675 <= py <= 725:
+                self.events.append("wrong_adv_options")
+                return
+            if self.stage == "editor_scrolled" and 570 <= py <= 605 and px <= 120:
+                self.events.append("open_decl_sheet")
+                self.stage = "sheet_open"
+                return
+            if self.stage == "sheet_open":
+                if 668 <= py <= 722:
+                    if self.always_fail_toggle:
+                        self.events.append("tap_ai_ignored")
+                    elif (not self.require_radio_circle) or px >= 340:
+                        self.ai_checked = True
+                        self.events.append("checked_ai_radio")
+                    else:
+                        self.events.append("tap_ai_row_center_no_toggle")
+                    return
+                if py <= 350:
+                    self.events.append("dismiss_sheet")
+                    self.stage = "editor_done"
+                    return
+            if self.stage in ("editor_done", "editor_scrolled") and px >= 310 and py <= 90:
+                self.events.append("tap_save_draft")
+                self.stage = "drafted"
+
+        async def swipe_norm(self, fx: float, fy: float, tx: float, ty: float, **kwargs) -> None:
+            if self.stage == "editor_top" and fy > ty:
+                self.events.append("scroll_down_for_decl")
+                self.stage = "editor_scrolled"
+
+        async def input_text(self, text: str, **kwargs) -> None:
+            self.typed.append(text)
+
+    dm = DeviceManager()
+    pm = PublishManager(dm, WorkerRegistry(dm))
+
+    async def fake_ai_analyze(_: bytes) -> ScreenPerception:
+        st = cur_drv.stage
+        if st in ("editor_top", "editor_scrolled", "editor_done"):
+            return ScreenPerception(
+                scene="OTHER",
+                blocks=[
+                    OCRBlock(text="存草稿", x=0.77, y=0.05, w=0.18, h=0.03),
+                    OCRBlock(text="添加标题", x=0.04, y=0.22, w=0.20, h=0.04),
+                    OCRBlock(text="添加正文", x=0.04, y=0.28, w=0.20, h=0.04),
+                ],
+                full_text="存草稿 | 添加标题 | 添加正文",
+            )
+        if st == "sheet_open":
+            # Keep literal spaces '含 AI 合成内容' as emitted by real Xiaohongshu React Native view
+            return ScreenPerception(
+                scene="OTHER",
+                blocks=[
+                    OCRBlock(text="原创声明", x=0.08, y=0.52, w=0.18, h=0.03),
+                    OCRBlock(text="含 AI 合成内容", x=0.06, y=0.76, w=0.30, h=0.03),
+                    OCRBlock(text="无需声明", x=0.08, y=0.93, w=0.16, h=0.03),
+                ],
+                full_text="原创声明 | 含 AI 合成内容 | 无需声明",
+            )
+        return ScreenPerception(scene="OTHER", blocks=[], full_text="已保存草稿")
+
+    monkeypatch.setattr(pub_mod, "analyze_screen", fake_ai_analyze)
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(pub_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+
+    # 1. Scroll finds 笔记内容声明 (without touching 高级选项), retries right radio circle, verifies & saves draft
+    cur_drv = _AIDeclDriver(require_radio_circle=True, always_fail_toggle=False)
+    ok_ai, err_ai = await pm._execute_real_xhs_publish(
+        201, cur_drv, "AI宣言测试", "正文", ["穿搭"], 1, "draft", mark_ai_content=True, pre_warmup=False
+    )
+    assert ok_ai is True, f"unexpected error: {err_ai}"
+    assert "wrong_adv_options" not in cur_drv.events
+    assert "checked_ai_radio" in cur_drv.events
+    assert cur_drv.ai_checked is True
+    assert cur_drv.stage == "drafted"
+
+    # 2. If radio still refuses to toggle on real modal, draft mode must FAIL loudly rather than save unmarked draft
+    cur_drv = _AIDeclDriver(always_fail_toggle=True)
+    ok_fail, err_fail = await pm._execute_real_xhs_publish(
+        202, cur_drv, "AI未勾选阻断测试", "正文", ["穿搭"], 1, "draft", mark_ai_content=True, pre_warmup=False
+    )
+    assert ok_fail is False
+    assert "含 AI 合成内容" in err_fail
+    assert "tap_save_draft" not in cur_drv.events
+
+

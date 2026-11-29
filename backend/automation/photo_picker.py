@@ -372,10 +372,19 @@ def find_matching_cell(
     return None, None, None, 0.0
 
 
+def _compact_ws(text: str) -> str:
+    return re.sub(r"\s+", "", text or "")
+
+
 def find_xml_action_button(
-    xml_text: str, win_w: float, win_h: float, cues: tuple[str, ...]
+    xml_text: str,
+    win_w: float,
+    win_h: float,
+    cues: tuple[str, ...],
+    *,
+    include_accessible_rows: bool = False,
 ) -> tuple[float, float] | None:
-    """Fallback locator for Xiaohongshu buttons (e.g. '存草稿', '发笔记', '下一步') in WDA XML."""
+    """Fallback locator for Xiaohongshu buttons and list rows (e.g. '存草稿', '笔记内容声明', '含 AI 合成内容') in WDA XML."""
     if not xml_text or not xml_text.strip():
         return None
     try:
@@ -385,27 +394,53 @@ def find_xml_action_button(
 
     win_w = max(1.0, float(win_w))
     win_h = max(1.0, float(win_h))
-    # Prefer XCUIElementTypeButton exact matches, then substring/StaticText
-    for exact in (True, False):
-        for target_type in ("XCUIElementTypeButton", "XCUIElementTypeStaticText"):
-            for el in root.iter():
-                if el.attrib.get("type") != target_type:
-                    continue
-                if not _is_true(el.attrib.get("visible")):
-                    continue
-                w = _fattr(el, "width")
-                h = _fattr(el, "height")
-                if w <= 8 or h <= 8:
-                    continue
-                x = _fattr(el, "x")
-                y = _fattr(el, "y")
-                texts = [
-                    (el.attrib.get("name") or "").strip(),
-                    (el.attrib.get("label") or "").strip(),
-                    (el.attrib.get("value") or "").strip(),
-                ]
-                for cue in cues:
-                    matched = any(t == cue for t in texts) if exact else any(cue in t for t in texts)
-                    if matched:
-                        return ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
-    return None
+    norm_cues = tuple(_compact_ws(c) for c in cues if _compact_ws(c))
+    if not norm_cues:
+        return None
+
+    target_types = (
+        ("XCUIElementTypeButton", "XCUIElementTypeStaticText", "XCUIElementTypeOther")
+        if include_accessible_rows
+        else ("XCUIElementTypeButton", "XCUIElementTypeStaticText")
+    )
+    type_rank = {
+        "XCUIElementTypeButton": 0,
+        "XCUIElementTypeStaticText": 1,
+        "XCUIElementTypeOther": 2,
+    }
+    candidates: list[tuple[int, int, float, float, float]] = []
+
+    for el in root.iter():
+        etype = el.attrib.get("type", "")
+        if etype not in target_types:
+            continue
+        if not _is_true(el.attrib.get("visible")):
+            continue
+        w = _fattr(el, "width")
+        h = _fattr(el, "height")
+        if w <= 8 or h <= 8:
+            continue
+        if etype == "XCUIElementTypeOther":
+            # Avoid giant container overlays; match only interactive row-sized accessible elements
+            if not _is_true(el.attrib.get("accessible")) or h > 110 or w < 24:
+                continue
+        x = _fattr(el, "x")
+        y = _fattr(el, "y")
+        texts = [
+            _compact_ws(el.attrib.get("name") or ""),
+            _compact_ws(el.attrib.get("label") or ""),
+            _compact_ws(el.attrib.get("value") or ""),
+        ]
+        for cue in norm_cues:
+            if any(t == cue for t in texts):
+                candidates.append((0, type_rank[etype], w * h, (x + w / 2.0) / win_w, (y + h / 2.0) / win_h))
+                break
+            if any(cue in t for t in texts):
+                candidates.append((1, type_rank[etype], w * h, (x + w / 2.0) / win_w, (y + h / 2.0) / win_h))
+                break
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    _, _, _, cx, cy = candidates[0]
+    return (cx, cy)
