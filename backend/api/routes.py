@@ -75,6 +75,13 @@ from backend.services.spintax import apply_safe_words, render_spintax
 from backend.services.webhook import send_webhook_alert
 
 
+def _iso_utc(dt: datetime | None) -> str | None:
+    """Serialize naive SQLite UTC datetimes with explicit UTC offset so browser local time matches."""
+    if dt is None:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+
+
 def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher: PublishManager) -> APIRouter:
     router = APIRouter(prefix="/api")
 
@@ -696,8 +703,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                 "fail_reason": r.fail_reason or "",
                 "like_sent": bool(r.like_sent),
                 "screenshot_path": r.screenshot_path,
-                "created_at": r.created_at.isoformat(),
-                "replied_at": r.replied_at.isoformat() if r.replied_at else None,
+                "created_at": _iso_utc(r.created_at),
+                "replied_at": _iso_utc(r.replied_at),
             }
             for r in rows
         ]
@@ -754,7 +761,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                     "sent_count": 0,
                     "pending_count": 0,
                     "skipped_count": 0,
-                    "latest_at": r.created_at.isoformat(),
+                    "latest_at": _iso_utc(r.created_at),
                     "items": [],
                 }
             grp = grouped[key]
@@ -779,8 +786,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                     "fail_reason": r.fail_reason or "",
                     "like_sent": bool(r.like_sent),
                     "screenshot_path": r.screenshot_path,
-                    "created_at": r.created_at.isoformat(),
-                    "replied_at": r.replied_at.isoformat() if r.replied_at else None,
+                    "created_at": _iso_utc(r.created_at),
+                    "replied_at": _iso_utc(r.replied_at),
                 }
             )
         return list(grouped.values())
@@ -869,8 +876,15 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         if body.execute_on_phone:
             ok, msg = await workers.get_or_create(row.device_udid).send_manual_reply_on_phone(row, reply_text)
             if not ok:
+                row.status = "failed"
                 row.fail_reason = msg[:250]
+                row.reply_text = reply_text
+                row.match_source = "manual"
                 await db.commit()
+                await manager.broadcast(
+                    "reply_log",
+                    {"device_udid": row.device_udid, "record_id": row.id, "status": "failed", "fail_reason": row.fail_reason},
+                )
                 raise HTTPException(status_code=400, detail=msg)
         row.reply_text = reply_text
         row.status = "sent"

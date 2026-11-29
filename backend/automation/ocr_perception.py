@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from backend.config import OCR_BINARY
 
@@ -240,8 +243,15 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
     elif (
         'scene="XHS_NOTE_DETAIL"' in source_xml
         or ("说点什么" in joined)
+        or ("让大家听到你的声音" in joined)
+        or ("爱评论的人" in joined)
         or ("相关搜索" in joined)
-        or ("评论区" in joined and "赞和收藏" not in joined)
+        or (
+            ("评论区" in joined or bool(re.search(r"评论\s*\d+", joined)))
+            and "收到的评论" not in joined
+            and "评论和" not in joined
+            and "新增关注" not in joined
+        )
     ):
         scene = "XHS_NOTE_DETAIL"
     elif 'scene="XHS_DM_CHAT"' in source_xml or ("发消息" in joined and "发送" in joined):
@@ -273,7 +283,7 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         or ("首页" in joined and "消息" in joined and "赞和收藏" not in joined and "获赞与收藏" not in joined)
     ):
         scene = "XHS_HOME_FEED"
-    elif any(b.cy < 0.14 and b.cx < 0.22 and b.text.strip() in {"<", "返回"} for b in blocks):
+    elif any(b.cy < 0.14 and b.cx < 0.22 and b.text.strip() in {"<", "〈", "返回"} for b in blocks):
         scene = "XHS_SUBPAGE"
     else:
         scene = "OTHER"
@@ -287,3 +297,93 @@ def find_block(blocks: list[OCRBlock], keywords: tuple[str, ...] | list[str]) ->
             if kw and kw in block.text:
                 return block
     return None
+
+
+def _el_norm_box(el: ET.Element, app_w: float, app_h: float) -> tuple[float, float, float, float] | None:
+    try:
+        x = float(el.attrib.get("x", 0))
+        y = float(el.attrib.get("y", 0))
+        w = float(el.attrib.get("width", 0))
+        h = float(el.attrib.get("height", 0))
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0 or app_w <= 0 or app_h <= 0:
+        return None
+    return (x + w / 2.0) / app_w, (y + h / 2.0) / app_h, y / app_h, (y + h) / app_h
+
+
+def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
+    """Extract visible keyboard, input field, non-keyboard send button, and back button from WDA XML."""
+    result: dict[str, Any] = {
+        "keyboard_top": None,
+        "input_box": None,
+        "send_btn": None,
+        "back_btn": None,
+    }
+    raw = (source_xml or "").strip()
+    if not raw or not raw.startswith("<"):
+        return result
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return result
+
+    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
+    try:
+        app_w = float(app.attrib.get("width", 414)) if app is not None else 414.0
+        app_h = float(app.attrib.get("height", 896)) if app is not None else 896.0
+    except (TypeError, ValueError):
+        app_w, app_h = 414.0, 896.0
+    app_w = max(app_w, 1.0)
+    app_h = max(app_h, 1.0)
+
+    keyboard_nodes: set[ET.Element] = set()
+    for el in root.iter():
+        if el.tag == "XCUIElementTypeKeyboard" and el.attrib.get("visible", "true") == "true":
+            box = _el_norm_box(el, app_w, app_h)
+            if box and 0.45 <= box[2] <= 0.90:
+                if result["keyboard_top"] is None or box[2] < result["keyboard_top"]:
+                    result["keyboard_top"] = box[2]
+            for child in el.iter():
+                keyboard_nodes.add(child)
+
+    kbd_top: float | None = result["keyboard_top"]
+    placeholder_prefixes = ("回复 @", "回复@", "说点什么", "爱评论的人", "让大家听到你的声音", "发消息")
+
+    for el in root.iter():
+        if el in keyboard_nodes or el.attrib.get("visible", "true") != "true":
+            continue
+        box = _el_norm_box(el, app_w, app_h)
+        if not box:
+            continue
+        cx, cy, top_y, _ = box
+
+        if el.tag in ("XCUIElementTypeTextView", "XCUIElementTypeTextField", "XCUIElementTypeSearchField"):
+            if 0.12 <= cy <= 0.96 and el.attrib.get("enabled", "true") == "true":
+                val = (el.attrib.get("value") or el.attrib.get("label") or "").strip()
+                if not val or any(val.startswith(p) for p in placeholder_prefixes):
+                    # Collect non-placeholder child StaticText if present
+                    child_texts = [
+                        (c.attrib.get("value") or c.attrib.get("label") or "").strip()
+                        for c in el
+                        if c.tag == "XCUIElementTypeStaticText"
+                    ]
+                    non_ph = " ".join(
+                        t for t in child_texts if t and not any(t.startswith(p) for p in placeholder_prefixes)
+                    ).strip()
+                    val = non_ph
+                if result["input_box"] is None or cy >= 0.35:
+                    result["input_box"] = (cx, cy, val)
+
+        elif el.tag == "XCUIElementTypeButton":
+            btn_text = (el.attrib.get("name") or el.attrib.get("label") or el.attrib.get("value") or "").strip()
+            if "发送" in btn_text and cx >= 0.65:
+                max_cy = kbd_top if kbd_top is not None else 0.78
+                if 0.30 <= cy < max_cy:
+                    result["send_btn"] = (cx, cy)
+            elif cy < 0.14 and cx < 0.22:
+                low_name = btn_text.lower()
+                if any(k in low_name for k in ("navi back", "back", "返回", "<", "〈")):
+                    result["back_btn"] = (cx, cy)
+
+    return result

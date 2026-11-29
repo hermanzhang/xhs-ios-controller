@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -11,11 +12,21 @@ from PIL import Image
 from sqlalchemy import func, select
 
 from backend.automation.daily_rhythm import is_in_time_window
-from backend.automation.ocr_perception import OCRBlock, ParsedCommentCard, SCENE_LABELS, analyze_screen, find_block, parse_comment_notifications
+from backend.automation.ocr_perception import (
+    OCRBlock,
+    ParsedCommentCard,
+    SCENE_LABELS,
+    ScreenPerception,
+    analyze_screen,
+    find_block,
+    parse_comment_notifications,
+    parse_xml_reply_ui,
+)
 from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint, decide_reply
 from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
+from backend.core.wda_client import format_exc_reason
 from backend.database import get_session
 from backend.models.orm import AppSetting, Device, PublishTask, RepliedRecord
 from backend.services.webhook import send_alert_async
@@ -40,13 +51,86 @@ def _is_bot_or_self(user_name: str, device: Device) -> bool:
     return False
 
 
-def _find_send_button(blocks: list[OCRBlock]) -> OCRBlock | None:
-    """Locate Xiaohongshu's send pill right above the open keyboard before falling back."""
-    above_kbd = [b for b in blocks if 0.38 <= b.cy <= 0.78 and b.cx >= 0.72 and "发送" in b.text]
+def _compact_match(text: str) -> str:
+    """Normalize usernames and comment snippets by stripping whitespace and emoji/OCR symbol noise."""
+    return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", text or "").lower()
+
+
+def _match_notification_card(cards: list[ParsedCommentCard], record: RepliedRecord) -> ParsedCommentCard | None:
+    """Find the notification card matching a saved DB record, resilient to OCR emoji drift and short quotes."""
+    rec_user = _compact_match(record.user_name)
+    rec_comment = _compact_match(record.comment_text)
+    if not rec_comment:
+        return None
+
+    prefix = rec_comment[:8]
+    # Pass 1: strict user match + prefix comment match (prevents colliding with quoted reply notifications)
+    for card in cards:
+        if card.reply_btn is None:
+            continue
+        card_user = _compact_match(card.user_name)
+        card_comment = _compact_match(card.comment_text)
+        if not card_comment:
+            continue
+        user_ok = (card_user == rec_user) or (bool(rec_user) and (rec_user in card_user or card_user in rec_user))
+        comment_ok = card_comment.startswith(prefix) or rec_comment.startswith(card_comment[:8])
+        if user_ok and comment_ok:
+            return card
+
+    # Pass 2: substring fallback only when comment snippet is long enough to avoid false positives
+    if len(rec_comment) >= 8:
+        for card in cards:
+            if card.reply_btn is None:
+                continue
+            card_user = _compact_match(card.user_name)
+            card_comment = _compact_match(card.comment_text)
+            user_ok = (card_user == rec_user) or (bool(rec_user) and (rec_user in card_user or card_user in rec_user))
+            if user_ok and (prefix in card_comment or card_comment[:8] in rec_comment):
+                return card
+    return None
+
+
+def _find_send_button(blocks: list[OCRBlock], source_xml: str = "") -> OCRBlock | None:
+    """Locate Xiaohongshu's send pill strictly above the open keyboard (excluding the iOS keyboard Return key)."""
+    xml_ui = parse_xml_reply_ui(source_xml)
+    kbd_top = xml_ui.get("keyboard_top")
+    max_cy = float(kbd_top) if kbd_top is not None else 0.78
+    above_kbd = [b for b in blocks if 0.35 <= b.cy < max_cy and b.cx >= 0.70 and "发送" in b.text]
     if above_kbd:
         return above_kbd[0]
-    any_send = [b for b in blocks if b.cx >= 0.65 and "发送" in b.text]
-    return any_send[0] if any_send else None
+    return None
+
+
+def _find_send_button_xy(blocks: list[OCRBlock], source_xml: str = "") -> tuple[float, float] | None:
+    """Resolve exact normalized coordinates of the non-keyboard '发送' pill from XML first, then OCR."""
+    xml_ui = parse_xml_reply_ui(source_xml)
+    if xml_ui.get("send_btn") is not None:
+        return xml_ui["send_btn"]
+    btn = _find_send_button(blocks, source_xml=source_xml)
+    return (btn.cx, btn.cy) if btn is not None else None
+
+
+def _reply_text_entered(reply_text: str, blocks: list[OCRBlock], source_xml: str = "") -> bool:
+    """Verify the intended reply text (or prefix) is actually present in the open input field or strip."""
+    probe = _compact_match(reply_text)
+    xml_ui = parse_xml_reply_ui(source_xml)
+    input_box = xml_ui.get("input_box")
+    kbd_top = xml_ui.get("keyboard_top")
+    max_cy = float(kbd_top) if kbd_top is not None else 0.78
+
+    if input_box is not None and input_box[1] >= 0.30:
+        val = (input_box[2] or "").strip()
+        if val:
+            if len(probe) < 2:
+                return True
+            norm_val = _compact_match(val)
+            return probe[:4] in norm_val or probe[-4:] in norm_val or len(norm_val) >= min(4, len(probe))
+        # Fall back to OCR check in the input region in case custom TextView value attribute is unexposed
+
+    strip_text = _compact_match("".join(b.text for b in blocks if 0.28 <= b.cy < max_cy))
+    if len(probe) < 2:
+        return bool(input_box and (input_box[2] or "").strip())
+    return probe[:3] in strip_text or (len(probe) >= 6 and probe[2:6] in strip_text)
 
 
 def _thumb_sig(image_bytes: bytes, anchor_cy: float) -> str:
@@ -610,47 +694,109 @@ class DeviceWorker:
             await self.manager.broadcast("reply_log", {"device_udid": self.udid, "synced": inserted})
         return inserted
 
-    async def _submit_reply_text(self, driver: Any, reply_text: str, input_cy_hint: float = 0.62) -> tuple[bool, str, bytes | None]:
+    async def _capture_screen_and_xml(self, driver: Any) -> tuple[bytes, str, ScreenPerception]:
+        shot = await driver.screenshot_bytes()
+        xml = ""
+        try:
+            xml = await driver.source_xml()
+        except Exception:
+            xml = ""
+        perc = await analyze_screen(shot, xml)
+        return shot, xml, perc
+
+    async def _submit_reply_text(self, driver: Any, reply_text: str, input_cy_hint: float = 0.58) -> tuple[bool, str, bytes | None]:
+        # 1. Confirm reply input field / keyboard is genuinely open before typing
+        shot = b""
+        xml = ""
+        perc: ScreenPerception | None = None
+        input_ready = False
+        for attempt in range(3):
+            shot, xml, perc = await self._capture_screen_and_xml(driver)
+            if perc.is_risk_blocked:
+                return False, perc.risk_reason, shot
+            xml_ui = parse_xml_reply_ui(xml)
+            has_send = _find_send_button_xy(perc.blocks, xml) is not None
+            has_kbd = xml_ui.get("keyboard_top") is not None
+            input_box = xml_ui.get("input_box")
+            has_ocr_box = any(
+                0.34 <= b.cy <= 0.78 and ("回复 @" in b.text or "回复@" in b.text or "发送" in b.text)
+                for b in perc.blocks
+            )
+            if has_kbd or has_send or has_ocr_box:
+                input_ready = True
+                break
+            if attempt == 0 and input_box is not None and input_box[1] >= 0.35:
+                await driver.tap_norm(input_box[0], input_box[1])
+            await asyncio.sleep(0.45)
+
+        if not input_ready:
+            return False, "未能打开评论输入框/键盘（未检测到输入栏或发送按钮），已中止以免误报发送成功", shot or None
+
+        # 2. Enter text and verify it actually reached the open input box before tapping 发送
         await driver.input_text(reply_text, submit=False)
         await asyncio.sleep(0.55)
-        shot = await driver.screenshot_bytes()
-        perc = await analyze_screen(shot)
+        shot, xml, perc = await self._capture_screen_and_xml(driver)
         if perc.is_risk_blocked:
             return False, perc.risk_reason, shot
-        send_btn = _find_send_button(perc.blocks)
-        if send_btn:
-            await driver.tap_norm(send_btn.cx, send_btn.cy)
-        else:
-            await driver.tap_norm(0.90, input_cy_hint)
 
-        await asyncio.sleep(0.9)
-        shot_after = await driver.screenshot_bytes()
-        perc_after = await analyze_screen(shot_after)
+        if not _reply_text_entered(reply_text, perc.blocks, xml):
+            xml_ui = parse_xml_reply_ui(xml)
+            input_box = xml_ui.get("input_box")
+            if input_box is not None and input_box[1] >= 0.35:
+                await driver.tap_norm(input_box[0], input_box[1])
+                await asyncio.sleep(0.30)
+                await driver.input_text(reply_text, submit=False)
+                await asyncio.sleep(0.55)
+                shot, xml, perc = await self._capture_screen_and_xml(driver)
+                if perc.is_risk_blocked:
+                    return False, perc.risk_reason, shot
+            if not _reply_text_entered(reply_text, perc.blocks, xml):
+                return False, "评论输入框未接收到回复文本，已中止以免误报已发送", shot
+
+        # 3. Require explicit non-keyboard 发送 button (never tap blind background coords and pretend success)
+        send_xy = _find_send_button_xy(perc.blocks, xml)
+        if send_xy is None:
+            return False, "未识别到输入框旁「发送」按钮，未能发出回复", shot
+        await driver.tap_norm(send_xy[0], send_xy[1])
+
+        # 4. Verify post-send outcome: no risk/error cues and reply box/draft actually dismissed
+        await asyncio.sleep(1.0)
+        shot_after, xml_after, perc_after = await self._capture_screen_and_xml(driver)
         if perc_after.is_risk_blocked:
             return False, perc_after.risk_reason, shot_after
 
-        fail_cues = ("发送失败", "包含敏感", "无法发送", "操作过于频繁", "休息一下", "不符合规范")
+        fail_cues = ("发送失败", "包含敏感", "无法发送", "操作过于频繁", "休息一下", "不符合规范", "评论已删除", "网络异常", "暂时无法")
         for cue in fail_cues:
             if cue in perc_after.full_text:
                 return False, f"小红书提示：{cue}", shot_after
 
-        # If Xiaohongshu's keyboard send pill is still open right above the keyboard, retry tap once
-        still_open = [b for b in perc_after.blocks if 0.38 <= b.cy <= 0.78 and b.cx >= 0.72 and "发送" in b.text]
-        if still_open:
-            await driver.tap_norm(still_open[0].cx, still_open[0].cy)
-            await asyncio.sleep(0.9)
-            shot_after2 = await driver.screenshot_bytes()
-            perc_after2 = await analyze_screen(shot_after2)
+        still_send = _find_send_button_xy(perc_after.blocks, xml_after)
+        xml_after_ui = parse_xml_reply_ui(xml_after)
+        still_typing = (
+            still_send is not None
+            or (xml_after_ui.get("keyboard_top") is not None and _reply_text_entered(reply_text, perc_after.blocks, xml_after))
+        )
+        if still_typing:
+            retry_xy = still_send or send_xy
+            await driver.tap_norm(retry_xy[0], retry_xy[1])
+            await asyncio.sleep(1.0)
+            shot_after2, xml_after2, perc_after2 = await self._capture_screen_and_xml(driver)
             if perc_after2.is_risk_blocked:
                 return False, perc_after2.risk_reason, shot_after2
-            still_open2 = [b for b in perc_after2.blocks if 0.38 <= b.cy <= 0.78 and b.cx >= 0.72 and "发送" in b.text]
-            if still_open2:
+            for cue in fail_cues:
+                if cue in perc_after2.full_text:
+                    return False, f"小红书提示：{cue}", shot_after2
+            still_send2 = _find_send_button_xy(perc_after2.blocks, xml_after2)
+            xml_after2_ui = parse_xml_reply_ui(xml_after2)
+            if still_send2 is not None or (
+                xml_after2_ui.get("keyboard_top") is not None and _reply_text_entered(reply_text, perc_after2.blocks, xml_after2)
+            ):
                 return False, "点击发送后输入框仍未收起，未能确认发出", shot_after2
 
         return True, "", None
 
     async def _navigate_toward_inbox(
-        self, driver: Any, scene: str, blocks: list[OCRBlock], *, for_sync: bool = False
+        self, driver: Any, scene: str, blocks: list[OCRBlock], *, for_sync: bool = False, source_xml: str = ""
     ) -> bool:
         """Autonomously guide Xiaohongshu toward Message Center -> Received Comments."""
         if isinstance(driver, VirtualDeviceSession):
@@ -695,15 +841,22 @@ class DeviceWorker:
             await driver.tap_norm(msg_tab.cx if msg_tab else 0.70, msg_tab.cy if msg_tab else 0.95)
             return True
 
-        back_btn = find_block([b for b in blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<"))
-        if back_btn or scene in ("XHS_SUBPAGE", "XHS_SEARCH_RESULTS", "XHS_NOTE_DETAIL"):
+        xml_ui = parse_xml_reply_ui(source_xml)
+        xml_back = xml_ui.get("back_btn")
+        back_btn = find_block([b for b in blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
+        if xml_back or back_btn or scene in ("XHS_SUBPAGE", "XHS_SEARCH_RESULTS", "XHS_NOTE_DETAIL"):
             await self._set_device_status(
                 "running" if self.is_running else "online",
                 "正在从当前页面返回寻找 [消息] 入口...",
                 stage="navigating",
                 scene_id=scene,
             )
-            await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+            if xml_back:
+                await driver.tap_norm(xml_back[0], xml_back[1])
+            elif back_btn:
+                await driver.tap_norm(back_btn.cx, back_btn.cy)
+            else:
+                await driver.tap_norm(0.065, 0.080)
             return True
 
         await self._set_device_status(
@@ -1238,7 +1391,9 @@ class DeviceWorker:
                     raise ValueError(perc.risk_reason)
                 if perc.scene in ("XHS_COMMENT_NOTIFICATIONS", "XHS_NOTE_DETAIL") or not auto_navigate:
                     break
-                moved = await self._navigate_toward_inbox(rt.driver, perc.scene, perc.blocks, for_sync=True)
+                moved = await self._navigate_toward_inbox(
+                    rt.driver, perc.scene, perc.blocks, for_sync=True, source_xml=xml
+                )
                 if not moved:
                     break
                 steps_navigated += 1
@@ -1370,52 +1525,73 @@ class DeviceWorker:
                 await rt.driver.input_text(reply_text, submit=True)
                 return True, "演示机已确认发送手动回复"
 
-            # Auto-navigate to 收到的评论和@ if currently elsewhere
-            perc = None
-            for _ in range(4):
-                shot = await rt.driver.screenshot_bytes()
-                perc = await analyze_screen(shot)
+            # Auto-navigate to 收到的评论和@ (never settle for an arbitrary XHS_NOTE_DETAIL without matching the comment)
+            perc: ScreenPerception | None = None
+            xml = ""
+            for _ in range(7):
+                _, xml, perc = await self._capture_screen_and_xml(rt.driver)
                 if perc.is_risk_blocked:
                     return False, perc.risk_reason
-                if perc.scene in ("XHS_COMMENT_NOTIFICATIONS", "XHS_NOTE_DETAIL"):
+                if perc.scene == "XHS_COMMENT_NOTIFICATIONS":
                     break
-                moved = await self._navigate_toward_inbox(rt.driver, perc.scene, perc.blocks, for_sync=True)
+                moved = await self._navigate_toward_inbox(
+                    rt.driver, perc.scene, perc.blocks, for_sync=True, source_xml=xml
+                )
                 if not moved:
                     break
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(1.1)
 
             assert perc is not None
             if perc.scene == "XHS_COMMENT_NOTIFICATIONS":
-                cards = parse_comment_notifications(perc.blocks)
-                target = next(
-                    (
-                        c
-                        for c in cards
-                        if c.user_name == record.user_name
-                        and (record.comment_text[:8] in c.comment_text or c.comment_text[:8] in record.comment_text)
-                        and c.reply_btn is not None
-                    ),
-                    None,
-                )
-                if not target:
-                    return False, "已在「收到的评论和@」查找，但当前屏未见到该条评论的回复按钮，请滑到该评论后再发送"
+                target: ParsedCommentCard | None = None
+                prev_sig: tuple[int, str, str] | None = None
+                for scroll_idx in range(4):
+                    if scroll_idx > 0:
+                        await rt.driver.swipe_norm(0.50, 0.72, 0.50, 0.36, duration_ms=340)
+                        await asyncio.sleep(0.9)
+                        _, xml, perc = await self._capture_screen_and_xml(rt.driver)
+                        if perc.is_risk_blocked:
+                            return False, perc.risk_reason
+                        if perc.scene != "XHS_COMMENT_NOTIFICATIONS":
+                            break
+                    cards = parse_comment_notifications(perc.blocks)
+                    target = _match_notification_card(cards, record)
+                    if target is not None:
+                        break
+                    sig = (len(cards), cards[0].user_name if cards else "", cards[-1].comment_text if cards else "")
+                    if prev_sig is not None and sig == prev_sig:
+                        break
+                    prev_sig = sig
+
+                if target is None or target.reply_btn is None:
+                    return False, f"已在「收到的评论和@」查找，但当前列表未见到 [{record.user_name}] 该条评论的回复按钮，请滑到该评论后再发送"
+
                 await rt.driver.tap_norm(target.reply_btn.cx, target.reply_btn.cy)
-                await asyncio.sleep(0.8)
-                ok, fail_msg, _ = await self._submit_reply_text(rt.driver, reply_text, input_cy_hint=0.62)
+                await asyncio.sleep(0.9)
+                ok, fail_msg, _ = await self._submit_reply_text(rt.driver, reply_text, input_cy_hint=0.55)
                 if not ok:
                     return False, fail_msg
+
+                # Tapping '回复' pushes into the note's comment drawer; step back to '收到的评论和@' cleanly when safe
+                try:
+                    _, post_xml, post_perc = await self._capture_screen_and_xml(rt.driver)
+                    if post_perc.scene == "XHS_NOTE_DETAIL":
+                        post_back = parse_xml_reply_ui(post_xml).get("back_btn")
+                        if post_back:
+                            await rt.driver.tap_norm(post_back[0], post_back[1])
+                        else:
+                            ocr_back = find_block(
+                                [b for b in post_perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈")
+                            )
+                            if ocr_back:
+                                await rt.driver.tap_norm(ocr_back.cx, ocr_back.cy)
+                except Exception:
+                    pass
                 return True, "已在手机「收到的评论和@」确认发出回复"
 
-            if perc.scene == "XHS_NOTE_DETAIL":
-                input_bar = find_block(perc.blocks, ("说点什么", "爱评论的人", "回复"))
-                await rt.driver.tap_norm(input_bar.cx if input_bar else 0.35, input_bar.cy if input_bar else 0.94)
-                await asyncio.sleep(0.7)
-                ok, fail_msg, _ = await self._submit_reply_text(rt.driver, reply_text, input_cy_hint=0.60)
-                if not ok:
-                    return False, fail_msg
-                return True, "已在手机笔记详情页确认发出回复"
-
-            return False, f"当前手机在 [{SCENE_LABELS.get(perc.scene, perc.scene)}]，未能定位到评论回复框"
+            return False, f"当前手机在 [{SCENE_LABELS.get(perc.scene, perc.scene)}]，未能定位到「收到的评论和@」页面"
+        except Exception as exc:
+            return False, f"手机操作异常：{format_exc_reason(exc)}"
         finally:
             if was_running:
                 await self.start()

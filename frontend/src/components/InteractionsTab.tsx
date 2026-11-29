@@ -135,6 +135,8 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
       onChanged?.();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : '发送回复失败');
+      await loadInteractions();
+      onChanged?.();
     } finally {
       setBusyId(null);
     }
@@ -362,7 +364,7 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                           {item.comment_text}
                         </div>
 
-                        {item.fail_reason && item.status === 'failed' && (
+                        {item.fail_reason && item.status !== 'sent' && (
                           <div className="alert-box" style={{ fontSize: '0.8rem', padding: '0.45rem 0.65rem', color: 'var(--danger)' }}>
                             失败原因：{item.fail_reason}
                           </div>

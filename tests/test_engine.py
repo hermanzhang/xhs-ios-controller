@@ -2216,4 +2216,233 @@ async def test_golden_window_weighted_random_morning_curfew_wake_and_benchmark(i
             await device_manager.remove_virtual_device(v2)
 
 
+@pytest.mark.asyncio
+async def test_manual_reply_fail_loud_and_timestamp_utc(isolated_db, monkeypatch) -> None:
+    from datetime import datetime
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, parse_xml_reply_ui
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import worker_registry
+    from backend.models.orm import Device, RepliedRecord
+
+    real_open_xml = (
+        '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="" enabled="true" visible="true" x="24" y="411" width="366" height="40">'
+        '<XCUIElementTypeStaticText value="回复 @Mashimaro🐰" enabled="true" visible="true" x="29" y="411" width="356" height="17"/>'
+        '</XCUIElementTypeTextView>'
+        '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="344" y="470" width="58" height="32"/>'
+        '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243">'
+        '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="310" y="770" width="102" height="49"/>'
+        '</XCUIElementTypeKeyboard>'
+        '</XCUIElementTypeApplication>'
+    )
+    parsed_ui = parse_xml_reply_ui(real_open_xml)
+    assert parsed_ui["keyboard_top"] == pytest.approx(595 / 896, abs=0.002)
+    assert parsed_ui["send_btn"][0] == pytest.approx(373 / 414, abs=0.002)
+    assert parsed_ui["send_btn"][1] == pytest.approx(486 / 896, abs=0.002)
+
+    udid = "FAKE-REAL-REPLY-01"
+    rec_time = datetime(2026, 11, 29, 13, 37, 38)  # naive UTC stored by SQLite
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="Test iPhone", alias="测试真机", group_name="all", connection_type="usb"))
+        rec = RepliedRecord(
+            device_udid=udid,
+            channel="comment",
+            note_fingerprint="note-fp-sweater",
+            note_title="一件烟蓝针织马甲，8套通勤穿法",
+            user_name="Mashimaro &",
+            comment_hash="hash-sweater-01",
+            comment_text="酒红开衫",
+            intent_type="PENDING",
+            reply_text="",
+            match_source="sync",
+            status="pending",
+            created_at=rec_time,
+        )
+        db.add(rec)
+        await db.commit()
+        await db.refresh(rec)
+        rec_id = rec.id
+
+    class _ManualReplySimDriver:
+        def __init__(self) -> None:
+            self.mode = "no_open"  # no_open | drop_input | ok_after_scroll
+            self.scrolled = False
+            self.reply_drawer = False
+            self.in_detail = False
+            self.typed_value = ""
+            self.taps: list[tuple[float, float]] = []
+
+        async def screenshot_bytes(self) -> bytes:
+            return b"fake-jpeg"
+
+        async def source_xml(self) -> str:
+            if self.reply_drawer:
+                escaped = self.typed_value.replace('"', "")
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    f'<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="{escaped}" enabled="true" visible="true" x="24" y="411" width="366" height="40"/>'
+                    '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="344" y="470" width="58" height="32"/>'
+                    '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243">'
+                    '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="310" y="770" width="102" height="49"/>'
+                    '</XCUIElementTypeKeyboard>'
+                    '</XCUIElementTypeApplication>'
+                )
+            if self.in_detail:
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeButton name="返回" label="返回" enabled="true" visible="true" x="16" y="59" width="26" height="26"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            return '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896"/>'
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            self.taps.append((x, y))
+            if self.mode == "no_open":
+                return
+            if self.reply_drawer and 0.85 <= x <= 0.96 and 0.50 <= y <= 0.58:
+                # Non-keyboard send pill tapped -> submit and close drawer into note detail
+                self.reply_drawer = False
+                self.in_detail = True
+                return
+            if self.in_detail and x < 0.15 and y < 0.14:
+                self.in_detail = False
+                return
+            if not self.reply_drawer and self.scrolled and 0.15 <= x <= 0.35 and 0.45 <= y <= 0.56:
+                self.reply_drawer = True
+            elif self.mode == "drop_input" and not self.reply_drawer and 0.15 <= x <= 0.35 and 0.22 <= y <= 0.30:
+                self.reply_drawer = True
+
+        async def swipe_norm(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 340) -> None:
+            if y1 > y2:
+                self.scrolled = True
+
+        async def input_text(self, text: str, submit: bool = False) -> None:
+            if self.mode != "drop_input":
+                self.typed_value = text
+
+        async def launch_app(self, bundle_id: str) -> None:
+            return
+
+    sim = _ManualReplySimDriver()
+    orig_sleep = asyncio.sleep
+
+    async def fake_analyze(image_bytes: bytes, source_xml: str = "") -> ScreenPerception:
+        if sim.reply_drawer:
+            blocks = [
+                OCRBlock(text="评论 3", x=0.04, y=0.12, w=0.10, h=0.02),
+                OCRBlock(text="让大家听到你的声音", x=0.19, y=0.17, w=0.30, h=0.02),
+                OCRBlock(text="发送", x=0.86, y=0.53, w=0.08, h=0.02),
+                OCRBlock(text="发送", x=0.83, y=0.87, w=0.08, h=0.02),
+            ]
+            if sim.typed_value:
+                blocks.append(OCRBlock(text=sim.typed_value[:10], x=0.06, y=0.45, w=0.60, h=0.02))
+            else:
+                blocks.append(OCRBlock(text="回复 @Mashimaro", x=0.06, y=0.45, w=0.30, h=0.02))
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+        if sim.in_detail:
+            blocks = [
+                OCRBlock(text="<", x=0.05, y=0.07, w=0.05, h=0.03),
+                OCRBlock(text="评论 3", x=0.04, y=0.12, w=0.10, h=0.02),
+                OCRBlock(text="让大家听到你的声音", x=0.19, y=0.17, w=0.30, h=0.02),
+            ]
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+        # Received Comments notifications screen
+        if sim.mode == "ok_after_scroll" and not sim.scrolled:
+            # First screen ONLY has quoted follow-up "买 您是想看酒红开衫..." — must NOT collide with "酒红开衫"
+            blocks = [
+                OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02),
+                OCRBlock(text="Mashimaro&", x=0.15, y=0.12, w=0.22, h=0.02),
+                OCRBlock(text="回复了你的评论 5分钟前", x=0.15, y=0.15, w=0.32, h=0.02),
+                OCRBlock(text="买 您是想看酒红开衫怎么搭，还是想找同款…", x=0.15, y=0.18, w=0.60, h=0.02),
+                OCRBlock(text="① 回复", x=0.19, y=0.24, w=0.09, h=0.02),
+            ]
+        else:
+            y_off = 0.24 if sim.mode == "ok_after_scroll" else 0.0
+            blocks = [
+                OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02),
+                OCRBlock(text="Mashimaro&", x=0.15, y=0.12 + y_off, w=0.22, h=0.02),
+                OCRBlock(text="评论了你的笔记 1小时前", x=0.15, y=0.15 + y_off, w=0.32, h=0.02),
+                OCRBlock(text="酒红开衫", x=0.15, y=0.18 + y_off, w=0.18, h=0.02),
+                OCRBlock(text="① 回复", x=0.19, y=0.24 + y_off, w=0.09, h=0.02),
+            ]
+        return ScreenPerception(
+            scene="XHS_COMMENT_NOTIFICATIONS", blocks=blocks, full_text=" | ".join(b.text for b in blocks)
+        )
+
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8199,
+        mjpeg_port=9199,
+        wda_ready=True,
+        developer_mode=True,
+        driver=sim,  # type: ignore[arg-type]
+    )
+    app = create_app()
+    transport = ASGITransport(app=app)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        try:
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. Verify naive SQLite UTC timestamps are serialized with explicit +00:00 timezone offset
+                res_list = await client.get("/api/interactions/notes")
+                assert res_list.status_code == 200
+                item0 = res_list.json()[0]["items"][0]
+                assert item0["created_at"].endswith("+00:00")
+
+                # 2. Fail-loud when keyboard / input bar fails to open (must NOT return 200 or mark sent)
+                reply_body = "你是想看酒红开衫怎么搭，还是想找同款呀？🍷"
+                res_fail1 = await client.post(
+                    f"/api/interactions/{rec_id}/reply",
+                    json={"reply_text": reply_body, "execute_on_phone": True},
+                )
+                assert res_fail1.status_code == 400
+                res_notes1 = await client.get("/api/interactions/notes")
+                it1 = res_notes1.json()[0]["items"][0]
+                assert it1["status"] == "failed"
+                assert "未能打开评论输入框" in it1["fail_reason"]
+                assert it1["reply_text"] == reply_body
+
+                # 3. Fail-loud when input box stays empty after input_text (never blind-tap and claim sent)
+                sim.mode = "drop_input"
+                res_fail2 = await client.post(
+                    f"/api/interactions/{rec_id}/reply",
+                    json={"reply_text": reply_body, "execute_on_phone": True},
+                )
+                assert res_fail2.status_code == 400
+                res_notes2 = await client.get("/api/interactions/notes")
+                it2 = res_notes2.json()[0]["items"][0]
+                assert it2["status"] == "failed"
+                assert "未接收到回复文本" in it2["fail_reason"]
+
+                # 4. Scroll past quoted "买 ..." card, match OCR-drifted "Mashimaro&" / "酒红开衫", verify & send!
+                sim.mode = "ok_after_scroll"
+                sim.reply_drawer = False
+                sim.taps.clear()
+                res_ok = await client.post(
+                    f"/api/interactions/{rec_id}/reply",
+                    json={"reply_text": reply_body, "execute_on_phone": True},
+                )
+                assert res_ok.status_code == 200
+                assert sim.scrolled is True
+                # Confirmed it tapped XHS's non-keyboard send pill (y ~ 0.542), NEVER keyboard return (y ~ 0.887)
+                assert any(0.88 <= tx <= 0.93 and 0.52 <= ty <= 0.56 for tx, ty in sim.taps)
+                assert not any(ty > 0.80 for _, ty in sim.taps)
+                assert sim.in_detail is False  # stepped back cleanly to notifications screen
+
+                res_notes3 = await client.get("/api/interactions/notes")
+                it3 = res_notes3.json()[0]["items"][0]
+                assert it3["status"] == "sent"
+                assert it3["fail_reason"] == ""
+                assert it3["replied_at"].endswith("+00:00")
+        finally:
+            device_manager.runtimes.pop(udid, None)
+            worker_registry.workers.pop(udid, None)
+
+
+
 
