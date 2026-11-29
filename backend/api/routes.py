@@ -1479,19 +1479,55 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         return ApiStatusResponse(ok=True, message="任务已取消")
 
     @router.post("/publish/tasks/{task_id}/retry")
-    async def retry_publish_task(task_id: int, db: AsyncSession = Depends(get_db)) -> ApiStatusResponse:
+    async def retry_publish_task(
+        task_id: int,
+        immediate: bool = Query(default=False),
+        db: AsyncSession = Depends(get_db),
+    ) -> ApiStatusResponse:
         row = await db.get(PublishTask, task_id)
         if not row:
             raise HTTPException(status_code=404, detail="发布任务不存在")
         if row.status == "running":
-            raise HTTPException(status_code=400, detail="任务正在执行中")
+            raise HTTPException(status_code=400, detail="任务正在执行中，若已卡死请先点「中止重置」")
+        if immediate:
+            row.scheduled_at = None
         row.status = "queued"
-        row.progress_message = "已重新入队等待执行"
+        row.progress_message = "已转为立即执行，等待调度..." if immediate else "已重新入队等待执行"
         row.error_message = ""
         row.completed_at = None
         await db.commit()
         await manager.broadcast("publish_updated", {"task_id": row.id, "status": "queued"})
-        return ApiStatusResponse(ok=True, message="已重新加入执行队列")
+        return ApiStatusResponse(ok=True, message=row.progress_message)
+
+    @router.post("/publish/tasks/{task_id}/run-now")
+    async def run_publish_task_now(task_id: int, db: AsyncSession = Depends(get_db)) -> ApiStatusResponse:
+        row = await db.get(PublishTask, task_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        if row.status == "running":
+            raise HTTPException(status_code=400, detail="任务正在执行中，若已卡死请先点「中止重置」")
+        row.scheduled_at = None
+        row.status = "queued"
+        row.progress_message = "已插队转为立即执行，等待真机调度..."
+        row.error_message = ""
+        row.completed_at = None
+        await db.commit()
+        await manager.broadcast("publish_updated", {"task_id": row.id, "status": "queued"})
+        return ApiStatusResponse(ok=True, message="已插队转为立即执行（跳过黄金时段等待）")
+
+    @router.post("/publish/tasks/{task_id}/force-fail")
+    async def force_fail_publish_task(task_id: int, db: AsyncSession = Depends(get_db)) -> ApiStatusResponse:
+        row = await db.get(PublishTask, task_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="发布任务不存在")
+        publisher._inflight_task_ids.discard(task_id)
+        row.status = "failed"
+        row.progress_message = "已手动中止重置"
+        row.error_message = row.error_message or "用户手动终止卡死任务"
+        row.completed_at = datetime.now(timezone.utc)
+        await db.commit()
+        await manager.broadcast("publish_updated", {"task_id": row.id, "status": "failed"})
+        return ApiStatusResponse(ok=True, message="已中止卡死任务，现在可重新编辑或立即重跑")
 
     @router.delete("/publish/tasks/{task_id}")
     async def delete_publish_task(task_id: int, db: AsyncSession = Depends(get_db)) -> ApiStatusResponse:

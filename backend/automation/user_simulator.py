@@ -23,6 +23,7 @@ from backend.automation.recent_browser import (
 from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
+from backend.core.wda_client import format_exc_reason
 from backend.database import get_session
 from backend.models.orm import AppSetting, BrowseExecutionAudit, BrowseRule
 
@@ -1092,7 +1093,7 @@ class FreeBrowseSimulator:
 
             except Exception as exc:
                 state.status = "failed"
-                state.message = f"模拟浏览异常：{str(exc)[:120]}"
+                state.message = f"模拟浏览异常：{format_exc_reason(exc)[:120]}"
 
             finally:
                 try:

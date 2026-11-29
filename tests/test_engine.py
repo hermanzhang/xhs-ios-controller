@@ -1248,3 +1248,171 @@ async def test_browse_rule_antidrift_verification_and_audit(isolated_db) -> None
             for u in created_shots:
                 fname = u.rsplit("/", 1)[-1]
                 (SCREENSHOT_DIR / fname).unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_wda_resilience_chunking_and_exc_formatting() -> None:
+    import httpx
+    from backend.core.wda_client import WDAClient, _chunk_input_text, format_exc_reason
+
+    # 1. Empty ReadTimeout must never format to empty string
+    msg = format_exc_reason(httpx.ReadTimeout(""))
+    assert "ReadTimeout" in msg and len(msg) > 15
+
+    # 2. Long body uses paragraph chunking instead of 50+ micro-bursts
+    long_body = (
+        "一件烟蓝马甲，按明天要穿的外套和下装翻。🧶\n\n"
+        "① 配直筒裤：白衬衫翻出小领子，奶油圆领只留一圈浅色。\n"
+        "② 配半裙：细条纹衬衫和窄半高领，看看哪一种更衬深蓝裙。\n"
+        "③ 加短外套：固定同一件灰夹克，比较衬衫袖口和贴腕针织袖口露出来的样子。\n"
+    )
+    chunks = _chunk_input_text(long_body, humanize=True)
+    assert 3 <= len(chunks) <= 10
+    assert "".join(chunks) == long_body
+
+    # 3. WDAClient retries cleanly after RemoteProtocolError keep-alive drop + strips failing emoji cleanly
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if len(calls) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if request.url.path.endswith("/wda/keys"):
+            body = json.loads(request.content.decode("utf-8"))
+            val = "".join(body.get("value", []))
+            if "🧶" in val:
+                return httpx.Response(500, json={"error": "typing failed"})
+            return httpx.Response(200, json={"value": None})
+        return httpx.Response(200, json={"value": {"ready": True, "width": 390, "height": 844}})
+
+    import json
+    client = WDAClient(wda_port=18100, mjpeg_port=19100, transport=httpx.MockTransport(handler))
+    client._session_id = "sid-1"
+    try:
+        st = await client.status()
+        assert st["value"]["ready"] is True
+        assert len(calls) == 2
+
+        await client.input_text("早春马甲🧶叠穿", humanize=False)
+        assert any(p.endswith("/wda/keys") for _, p in calls)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolated_db, monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.models.orm import PublishTask
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            # 1. Stale 'running' orphan task gets cleanly recovered on startup
+            async with isolated_db() as session:
+                stale_task = PublishTask(
+                    device_udid=v_udid,
+                    title="卡死残留草稿",
+                    content="测试断线恢复",
+                    tags_json="[]",
+                    media_paths_json="[]",
+                    mode="draft",
+                    status="running",
+                    progress_message="正在填写笔记标题与正文标签...",
+                )
+                session.add(stale_task)
+                await session.commit()
+                await session.refresh(stale_task)
+                stale_id = stale_task.id
+
+            recovered = await publish_manager.recover_stale_running_tasks()
+            assert recovered >= 1
+            t_rec = (await client.get(f"/api/publish/tasks/{stale_id}")).json()
+            assert t_rec["status"] == "failed"
+            assert t_rec["error_message"]
+
+            # 2. run-now clears future scheduled_at, force-fail resets running state
+            buf = io.BytesIO()
+            Image.new("RGB", (140, 140), (190, 160, 140)).save(buf, format="JPEG")
+            b64_img = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            future_iso = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()
+            res_sched = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": v_udid,
+                    "title": "定时插队测试笔记",
+                    "content": "正文测试",
+                    "tags": ["AI穿搭"],
+                    "images": [b64_img],
+                    "mode": "publish",
+                    "scheduled_at": future_iso,
+                },
+            )
+            assert res_sched.status_code == 200
+            tid = res_sched.json()["task_ids"][0]
+            assert (await client.get(f"/api/publish/tasks/{tid}")).json()["scheduled_at"] is not None
+
+            res_now = await client.post(f"/api/publish/tasks/{tid}/run-now")
+            assert res_now.status_code == 200
+            t_now = (await client.get(f"/api/publish/tasks/{tid}")).json()
+            assert t_now["scheduled_at"] is None
+            assert t_now["status"] == "queued"
+
+            async with isolated_db() as session:
+                row = await session.get(PublishTask, tid)
+                row.status = "running"
+                await session.commit()
+            res_ff = await client.post(f"/api/publish/tasks/{tid}/force-fail")
+            assert res_ff.status_code == 200
+            assert (await client.get(f"/api/publish/tasks/{tid}")).json()["status"] == "failed"
+
+            # 3. Real publish flow fails fast if screen stays in iOS Photos ('图库') instead of blind-typing
+            typed_calls: list[str] = []
+
+            class _FakePhotosTrappedDriver:
+                async def launch_app(self, bundle_id: str = "") -> None:
+                    return None
+
+                async def active_app_bundle_id(self) -> str:
+                    return "com.apple.mobileslideshow"
+
+                async def screenshot_bytes(self) -> bytes:
+                    return b"fakeimg"
+
+                async def tap_norm(self, nx: float, ny: float, jitter: bool = True) -> None:
+                    return None
+
+                async def swipe_norm(self, *args, **kwargs) -> None:
+                    return None
+
+                async def input_text(self, text: str, **kwargs) -> None:
+                    typed_calls.append(text)
+
+            async def fake_analyze(_: bytes) -> ScreenPerception:
+                return ScreenPerception(
+                    scene="OTHER",
+                    blocks=[OCRBlock(text="图库", x=0.1, y=0.07, w=0.1, h=0.04)],
+                    full_text="17:54 | 图库 | 2022年9月 | 选择 | 全部",
+                )
+
+            import backend.automation.publisher as pub_mod
+            monkeypatch.setattr(pub_mod, "analyze_screen", fake_analyze)
+            ok, err = await publish_manager._execute_real_xhs_publish(
+                tid,
+                _FakePhotosTrappedDriver(),
+                "测试标题",
+                "测试正文",
+                ["穿搭"],
+                1,
+                "draft",
+                pre_warmup=False,
+            )
+            assert ok is False
+            assert ("选图页面" in err or "编辑页" in err)
+            assert typed_calls == []
+        finally:
+            await device_manager.remove_virtual_device(v_udid)

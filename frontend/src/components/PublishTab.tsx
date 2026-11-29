@@ -412,6 +412,11 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                       <div className="muted" style={{ marginBlockStart: '0.25rem' }}>
                         {t.error_message || t.progress_message}
                       </div>
+                      {t.status === 'queued' && t.scheduled_at && (
+                        <div className="muted" style={{ fontSize: '0.75rem', marginBlockStart: '0.15rem', color: 'var(--accent)' }}>
+                          计划时段：{new Date(t.scheduled_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}（未到点暂不发）
+                        </div>
+                      )}
                       {t.mode === 'publish' && (
                         <div className="toolbar" style={{ marginBlockStart: '0.25rem', gap: '0.35rem' }}>
                           {t.within_recent_window && (
@@ -446,6 +451,35 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                             }}
                           >
                             <Play size={13} /> 模拟浏览
+                          </button>
+                        )}
+                        {t.status === 'running' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ borderColor: 'var(--danger, #e11d48)', color: 'var(--danger, #e11d48)' }}
+                            title="若任务长时间卡在执行中，可强制中止重置"
+                            onClick={async () => {
+                              const res = await apiFetch<{ message: string }>(`/api/publish/tasks/${t.id}/force-fail`, { method: 'POST' });
+                              notify(res.message);
+                              await loadTasks();
+                            }}
+                          >
+                            <XCircle size={13} /> 中止重置
+                          </button>
+                        )}
+                        {t.status !== 'running' && (t.scheduled_at || t.status === 'failed' || t.status === 'cancelled' || t.status === 'paused_captcha') && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            title="忽略黄金时段等待，非宵禁期 2 秒内立即在真机执行"
+                            onClick={async () => {
+                              const res = await apiFetch<{ message: string }>(`/api/publish/tasks/${t.id}/run-now`, { method: 'POST' });
+                              notify(res.message);
+                              await loadTasks();
+                            }}
+                          >
+                            <Play size={13} /> 立即执行
                           </button>
                         )}
                         {t.status === 'queued' ? (
@@ -824,17 +858,44 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
             )}
 
             <div className="toolbar" style={{ justifyContent: 'flex-end' }}>
-              {currentInspect.status !== 'running' && currentInspect.status !== 'queued' && (
+              {currentInspect.status === 'running' && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ borderColor: 'var(--danger, #e11d48)', color: 'var(--danger, #e11d48)' }}
+                  onClick={async () => {
+                    const res = await apiFetch<{ message: string }>(`/api/publish/tasks/${currentInspect.id}/force-fail`, { method: 'POST' });
+                    notify(res.message);
+                    await loadTasks();
+                  }}
+                >
+                  <XCircle size={14} /> 中止重置卡死任务
+                </button>
+              )}
+              {currentInspect.status !== 'running' && (
                 <button
                   type="button"
                   className="btn btn-primary"
+                  onClick={async () => {
+                    const res = await apiFetch<{ message: string }>(`/api/publish/tasks/${currentInspect.id}/run-now`, { method: 'POST' });
+                    notify(res.message);
+                    await loadTasks();
+                  }}
+                >
+                  <Play size={14} /> 立即执行发布
+                </button>
+              )}
+              {currentInspect.status !== 'running' && currentInspect.status !== 'queued' && (
+                <button
+                  type="button"
+                  className="btn"
                   onClick={async () => {
                     await apiFetch(`/api/publish/tasks/${currentInspect.id}/retry`, { method: 'POST' });
                     notify('已重新加入执行队列');
                     await loadTasks();
                   }}
                 >
-                  <RotateCcw size={14} /> 重新执行发布
+                  <RotateCcw size={14} /> 按原排期重跑
                 </button>
               )}
               <button type="button" className="btn" onClick={() => setInspectTask(null)}>

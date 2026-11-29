@@ -18,6 +18,7 @@ from sqlalchemy import select
 from backend.automation.daily_rhythm import (
     DailyRhythmCoordinator,
     assign_golden_publish_time,
+    effective_curfew_bounds,
     is_in_time_window,
     to_local,
 )
@@ -28,6 +29,7 @@ from backend.automation.worker import WorkerRegistry
 from backend.config import PUBLISH_MEDIA_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
+from backend.core.wda_client import format_exc_reason
 from backend.database import get_session
 from backend.models.orm import AppSetting, Device, NoteLinkMapping, PublishTask, SafeWordReplacement
 from backend.models.schemas import PublishRequest
@@ -224,6 +226,11 @@ def _format_full_content(content: str, tags: list[str]) -> str:
     return f"{prose}\n{tag_line}".strip() if prose else tag_line
 
 
+XHS_CAMERA_CUES = ("拍照", "拍同款", "模板", "语音")
+XHS_EDITOR_CUES = ("填写标题", "添加标题", "添加正文", "发布笔记", "存草稿", "保存草稿", "参与话题")
+XHS_POPUP_DISMISS_CUES = ("允许完全访问", "允许访问所有照片", "允许所有照片", "允许", "以后再说", "我知道了", "跳过", "暂不更新")
+
+
 class PublishManager:
     """Queues and executes automated Xiaohongshu publishing tasks on connected iPhones."""
 
@@ -238,7 +245,29 @@ class PublishManager:
         self.user_sim = FreeBrowseSimulator(manager, workers, self._lock_for)
         self.rhythm = DailyRhythmCoordinator(manager, workers, self.user_sim, self._lock_for)
 
+    async def recover_stale_running_tasks(self) -> int:
+        """Reset orphan 'running' tasks left behind by prior server restarts/crashes."""
+        now = datetime.now(timezone.utc)
+        recovered = 0
+        async with get_session() as db:
+            stale = (
+                await db.execute(select(PublishTask).where(PublishTask.status == "running"))
+            ).scalars().all()
+            for row in stale:
+                if row.id in self._inflight_task_ids:
+                    continue
+                row.status = "failed"
+                row.progress_message = "上次执行因服务重启或超时中断，可点重跑或立即执行"
+                if not (row.error_message or "").strip():
+                    row.error_message = "任务未完成（服务重启/意外中断导致停留在运行态）"
+                row.completed_at = now
+                recovered += 1
+            if recovered:
+                await db.commit()
+        return recovered
+
     async def start(self) -> None:
+        await self.recover_stale_running_tasks()
         self._running = True
         self._task = asyncio.create_task(self._queue_loop())
         await self.browser.start()
@@ -398,14 +427,15 @@ class PublishManager:
         while self._running:
             try:
                 now = datetime.now(timezone.utc)
-                now_hm = datetime.now().strftime("%H:%M")
+                now_local = datetime.now().astimezone()
+                now_hm = now_local.strftime("%H:%M")
                 async with get_session() as db:
                     setting = await db.get(AppSetting, 1)
-                    if setting and setting.daily_rhythm_enabled and is_in_time_window(
-                        now_hm, setting.curfew_start or "00:00", setting.curfew_end or "10:00"
-                    ):
-                        await asyncio.sleep(15.0)
-                        continue
+                    if setting and setting.daily_rhythm_enabled:
+                        curfew_s, curfew_e = effective_curfew_bounds(now_local, setting)
+                        if is_in_time_window(now_hm, curfew_s, curfew_e):
+                            await asyncio.sleep(15.0)
+                            continue
                     due_tasks = (
                         await db.execute(
                             select(PublishTask)
@@ -433,13 +463,13 @@ class PublishManager:
     async def _run_with_lock(self, task_id: int, udid: str) -> None:
         try:
             async with self._lock_for(udid):
-                await self._execute_task(task_id)
+                await asyncio.wait_for(self._execute_task(task_id), timeout=480.0)
         except Exception as exc:
             await self._update_task(
                 task_id,
                 status="failed",
-                progress="发布调度异常",
-                error=str(exc),
+                progress="发布调度超时或异常",
+                error=format_exc_reason(exc),
                 completed=True,
             )
         finally:
@@ -547,6 +577,11 @@ class PublishManager:
                             )
                         return
                     await self._update_task(task_id, status="failed", progress="自动发布失败", error=err, completed=True)
+                    if task.auto_resume_worker and was_worker_running:
+                        try:
+                            await self.workers.start_device(task.device_udid)
+                        except Exception:
+                            pass
                     return
 
             # Auto-register outfit link mapping if caller provided link_mapping parameters
@@ -574,7 +609,18 @@ class PublishManager:
                 await self.workers.start_device(task.device_udid)
 
         except Exception as exc:
-            await self._update_task(task_id, status="failed", progress="发布异常", error=str(exc), completed=True)
+            await self._update_task(
+                task_id,
+                status="failed",
+                progress="发布异常",
+                error=format_exc_reason(exc),
+                completed=True,
+            )
+            if task.auto_resume_worker and was_worker_running:
+                try:
+                    await self.workers.start_device(task.device_udid)
+                except Exception:
+                    pass
 
     async def _mark_ai_content_declaration(self, task_id: int, driver: Any) -> bool:
         """Locate and toggle Xiaohongshu's AI-generated content declaration on the publish editor."""
@@ -673,36 +719,53 @@ class PublishManager:
                 await driver.input_text(" ", submit=False, humanize=False, allow_pasteboard=False)
                 await asyncio.sleep(random.uniform(0.18, 0.35))
 
-    async def _execute_real_xhs_publish(
-        self,
-        task_id: int,
-        driver: Any,
-        title: str,
-        content: str,
-        tags: list[str],
-        image_count: int,
-        mode: str,
-        mark_ai_content: bool = True,
-        *,
-        humanize_typing: bool = True,
-        pre_warmup: bool = True,
-    ) -> tuple[bool, str]:
-        await self._update_task(task_id, progress="正在打开小红书并进入发布页...")
-        await driver.launch_app(XHS_BUNDLE_ID)
-        await asyncio.sleep(random.uniform(1.6, 2.7))
-
+    async def _snap_and_check_risk(self, driver: Any) -> Any:
         shot = await driver.screenshot_bytes()
         perc = await analyze_screen(shot)
         if perc.is_risk_blocked:
-            return False, "CAPTCHA_BLOCK"
+            raise RuntimeError("CAPTCHA_BLOCK")
+        return perc
 
-        # Handle possible first-time Photos permission alert
-        allow_btn = find_block(perc.blocks, ("允许完全访问", "允许", "好"))
-        if allow_btn:
-            await driver.tap_norm(allow_btn.cx, allow_btn.cy)
-            await asyncio.sleep(random.uniform(0.6, 1.1))
+    async def _dismiss_common_alerts(self, driver: Any, perc: Any) -> Any:
+        for _ in range(2):
+            btn = find_block(perc.blocks, XHS_POPUP_DISMISS_CUES)
+            if not btn:
+                break
+            await driver.tap_norm(btn.cx, btn.cy)
+            await asyncio.sleep(random.uniform(0.7, 1.2))
+            perc = await self._snap_and_check_risk(driver)
+        return perc
 
-        # Pre-publish human warmup: glance Home feed briefly before opening '+' creator flow
+    async def _ensure_xhs_open_picker(
+        self, task_id: int, driver: Any, *, pre_warmup: bool
+    ) -> Any:
+        await self._update_task(task_id, progress="正在打开小红书并进入发布选图页...")
+        await driver.launch_app(XHS_BUNDLE_ID)
+        await asyncio.sleep(random.uniform(1.6, 2.5))
+
+        if hasattr(driver, "active_app_bundle_id"):
+            fg = await driver.active_app_bundle_id()
+            if fg and fg != XHS_BUNDLE_ID:
+                await driver.launch_app(XHS_BUNDLE_ID)
+                await asyncio.sleep(random.uniform(1.4, 2.2))
+
+        perc = await self._snap_and_check_risk(driver)
+        perc = await self._dismiss_common_alerts(driver, perc)
+
+        # If stuck in a subpage without bottom tab bar, back out to XHS main tab screen
+        for _ in range(2):
+            bottom_hits = {b.text.strip() for b in perc.blocks if b.cy > 0.86}
+            if {"首页", "消息", "我", "购物"} & bottom_hits or perc.scene in ("XHS_HOME_FEED", "XHS_MESSAGES_LIST", "XHS_PROFILE"):
+                break
+            back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("<", "返回", "关闭"))
+            if back_btn:
+                await driver.tap_norm(back_btn.cx, back_btn.cy)
+                await asyncio.sleep(random.uniform(0.8, 1.3))
+            else:
+                await driver.launch_app(XHS_BUNDLE_ID)
+                await asyncio.sleep(random.uniform(1.2, 1.8))
+            perc = await self._snap_and_check_risk(driver)
+
         if pre_warmup:
             await self._update_task(task_id, progress="发布前拟人热身浏览 1~2 屏...")
             home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
@@ -719,18 +782,42 @@ class PublishManager:
                     duration_ms=random.randint(300, 460),
                     bezier=True,
                 )
-                await asyncio.sleep(random.uniform(2.2, 4.5))
+                await asyncio.sleep(random.uniform(1.8, 3.4))
 
-        # Tap bottom center '+' publish trigger
-        await driver.tap_norm(0.50, 0.94)
-        await asyncio.sleep(random.uniform(1.5, 2.4))
+        for attempt in range(2):
+            await driver.tap_norm(0.50, 0.94)
+            await asyncio.sleep(random.uniform(1.4, 2.2))
+            perc = await self._snap_and_check_risk(driver)
+            perc = await self._dismiss_common_alerts(driver, perc)
 
-        shot = await driver.screenshot_bytes()
-        perc = await analyze_screen(shot)
-        if perc.is_risk_blocked:
-            return False, "CAPTCHA_BLOCK"
+            if not find_block(perc.blocks, ("下一步",)) and any(k in perc.full_text for k in XHS_CAMERA_CUES):
+                album_btn = find_block(perc.blocks, ("相册", "从相册选择"))
+                if album_btn:
+                    await driver.tap_norm(album_btn.cx, album_btn.cy)
+                    await asyncio.sleep(random.uniform(1.0, 1.6))
+                    perc = await self._snap_and_check_risk(driver)
 
-        # Select top N newly pushed photos from the album grid (4 columns) with natural thumb jitter
+            fg_now = await driver.active_app_bundle_id() if hasattr(driver, "active_app_bundle_id") else ""
+            is_ios_photos = "图库" in perc.full_text and "下一步" not in perc.full_text
+            in_xhs_picker = (
+                "下一步" in perc.full_text
+                or "最近项目" in perc.full_text
+                or ("相册" in perc.full_text and not is_ios_photos)
+                or ("全部" in perc.full_text and ("视频" in perc.full_text or "照片" in perc.full_text or "实况" in perc.full_text))
+            )
+            if (not fg_now or fg_now == XHS_BUNDLE_ID) and not is_ios_photos and (
+                in_xhs_picker or any(k in perc.full_text for k in XHS_EDITOR_CUES)
+            ):
+                return perc
+            if fg_now and fg_now != XHS_BUNDLE_ID:
+                await driver.launch_app(XHS_BUNDLE_ID)
+                await asyncio.sleep(1.2)
+            elif attempt == 0:
+                await asyncio.sleep(0.8)
+
+        raise RuntimeError(f"未能进入小红书选图页面（当前场景：{perc.scene} / 识别：{perc.full_text[:45] or '空屏或未解锁'}）")
+
+    async def _advance_to_editor(self, task_id: int, driver: Any, image_count: int) -> Any:
         await self._update_task(task_id, progress=f"正在选取刚推送的 {image_count} 张穿搭图...")
         pick_total = min(9, max(1, image_count))
         for i in range(pick_total):
@@ -739,45 +826,79 @@ class PublishManager:
             cx = 0.21 + col * 0.25
             cy = 0.21 + row * 0.145
             await driver.tap_norm(cx, cy, jitter=True)
-            await asyncio.sleep(random.uniform(0.32, 0.72))
+            await asyncio.sleep(random.uniform(0.32, 0.68))
 
-        shot = await driver.screenshot_bytes()
-        perc = await analyze_screen(shot)
-        next_btn = find_block(perc.blocks, ("下一步",))
-        await driver.tap_norm(next_btn.cx if next_btn else 0.86, next_btn.cy if next_btn else 0.94)
-        await asyncio.sleep(random.uniform(1.4, 2.4))
+        perc = await self._snap_and_check_risk(driver)
+        if not any(k in perc.full_text for k in XHS_EDITOR_CUES):
+            next_btn = find_block(perc.blocks, ("下一步",))
+            await driver.tap_norm(next_btn.cx if next_btn else 0.86, next_btn.cy if next_btn else 0.94)
+            await asyncio.sleep(random.uniform(1.4, 2.3))
+            perc = await self._snap_and_check_risk(driver)
 
         # Filter/edit stage often requires a second '下一步'
-        shot = await driver.screenshot_bytes()
-        perc = await analyze_screen(shot)
-        if perc.is_risk_blocked:
-            return False, "CAPTCHA_BLOCK"
-        next_btn2 = find_block(perc.blocks, ("下一步",))
-        if next_btn2:
-            await driver.tap_norm(next_btn2.cx, next_btn2.cy)
-            await asyncio.sleep(random.uniform(1.2, 2.1))
+        for _ in range(2):
+            if any(k in perc.full_text for k in XHS_EDITOR_CUES):
+                return perc
+            next_btn2 = find_block(perc.blocks, ("下一步",))
+            if next_btn2:
+                await driver.tap_norm(next_btn2.cx, next_btn2.cy)
+                await asyncio.sleep(random.uniform(1.2, 2.0))
+                perc = await self._snap_and_check_risk(driver)
+            else:
+                await asyncio.sleep(1.1)
+                perc = await self._snap_and_check_risk(driver)
+                if any(k in perc.full_text for k in XHS_EDITOR_CUES):
+                    return perc
+                break
 
-        # Editor page: fill title and content
-        await self._update_task(task_id, progress="正在填写笔记标题与正文标签...")
-        shot = await driver.screenshot_bytes()
-        perc = await analyze_screen(shot)
-        if perc.is_risk_blocked:
-            return False, "CAPTCHA_BLOCK"
+        raise RuntimeError(
+            f"未识别到小红书笔记编辑页（当前场景：{perc.scene} / 识别：{perc.full_text[:45] or '空屏'}），已中止以防误触"
+        )
 
+    async def _execute_real_xhs_publish(
+        self,
+        task_id: int,
+        driver: Any,
+        title: str,
+        content: str,
+        tags: list[str],
+        image_count: int,
+        mode: str,
+        mark_ai_content: bool = True,
+        *,
+        humanize_typing: bool = True,
+        pre_warmup: bool = True,
+    ) -> tuple[bool, str]:
+        try:
+            perc = await self._ensure_xhs_open_picker(task_id, driver, pre_warmup=pre_warmup)
+            if not any(k in perc.full_text for k in XHS_EDITOR_CUES):
+                perc = await self._advance_to_editor(task_id, driver, image_count)
+        except RuntimeError as exc:
+            return False, str(exc)
+
+        # Editor page confirmed: fill title and content
+        await self._update_task(task_id, progress="已确认进入编辑页，正在填写标题与正文标签...")
         title_field = find_block(perc.blocks, ("填写标题", "添加标题"))
         await driver.tap_norm(title_field.cx if title_field else 0.35, title_field.cy if title_field else 0.30)
-        await asyncio.sleep(random.uniform(0.40, 0.85))
-        await driver.input_text(title[:20], submit=False, humanize=humanize_typing, allow_pasteboard=False)
-        await asyncio.sleep(random.uniform(0.45, 0.95))
-
-        content_field = find_block(perc.blocks, ("添加正文", "正文"))
-        await driver.tap_norm(content_field.cx if content_field else 0.35, content_field.cy if content_field else 0.42)
         await asyncio.sleep(random.uniform(0.40, 0.80))
-        await self._input_body_with_tags(driver, content, tags, humanize_typing=humanize_typing)
-        await asyncio.sleep(random.uniform(0.50, 1.05))
+        await driver.input_text(title[:20], submit=False, humanize=humanize_typing, allow_pasteboard=False)
+        await asyncio.sleep(random.uniform(0.40, 0.85))
 
-        # Tap neutral upper area to dismiss keyboard cleanly
-        await driver.tap_norm(0.50, 0.16)
+        content_field = find_block(perc.blocks, ("添加正文", "正文", "分享此刻"))
+        fallback_cy = min(0.50, title_field.cy + 0.09) if title_field else 0.42
+        await driver.tap_norm(content_field.cx if content_field else 0.35, content_field.cy if content_field else fallback_cy)
+        await asyncio.sleep(random.uniform(0.40, 0.75))
+        await self._input_body_with_tags(driver, content, tags, humanize_typing=humanize_typing)
+        await asyncio.sleep(random.uniform(0.45, 0.90))
+
+        # Dismiss keyboard via Done key if visible, otherwise tap safe upper whitespace
+        kb_shot = await driver.screenshot_bytes()
+        kb_perc = await analyze_screen(kb_shot)
+        done_btn = find_block([b for b in kb_perc.blocks if 0.44 <= b.cy <= 0.70 and b.cx >= 0.74], ("完成", "收起"))
+        if done_btn:
+            await driver.tap_norm(done_btn.cx, done_btn.cy)
+        else:
+            await driver.tap_norm(0.50, 0.16)
         await asyncio.sleep(random.uniform(0.50, 0.95))
 
         if mark_ai_content:
@@ -790,8 +911,11 @@ class PublishManager:
             if not ai_marked and mode == "publish":
                 return False, "未在发布页识别到「AI 生成内容 / 内容声明」开关，为避免未标注AI声明违规已暂停发布，请先用 draft 模式测试"
 
+        await self._update_task(task_id, progress="正在提交存草稿..." if mode == "draft" else "正在点击发布笔记...")
         shot = await driver.screenshot_bytes()
         perc = await analyze_screen(shot)
+        if perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
         if mode == "draft":
             draft_btn = find_block(perc.blocks, ("存草稿", "保存草稿"))
             if not draft_btn:
