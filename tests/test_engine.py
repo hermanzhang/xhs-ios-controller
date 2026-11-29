@@ -1414,5 +1414,151 @@ async def test_publish_closed_loop_fail_fast_orphan_recovery_and_run_now(isolate
             assert ok is False
             assert ("选图页面" in err or "编辑页" in err)
             assert typed_calls == []
+
+            # 4. Full real-iOS state-machine simulation (NoteDetail recovery -> '+' Action Sheet -> Picker -> Editor -> AI modal dismiss -> 发笔记)
+            monkeypatch.undo()
+            # Verify OCR scene classifier distinguishes Note Detail with 相关搜索+关注+发现 from Home Feed
+            import backend.automation.ocr_perception as ocr_mod
+            async def _fake_rec(_: bytes):
+                return [
+                    OCRBlock(text="小猫妹", x=0.2, y=0.07, w=0.2, h=0.04),
+                    OCRBlock(text="关注", x=0.75, y=0.07, w=0.1, h=0.04),
+                    OCRBlock(text="发现穿搭好物", x=0.2, y=0.35, w=0.4, h=0.05),
+                    OCRBlock(text="相关搜索：卫仕爆爆袋", x=0.2, y=0.80, w=0.5, h=0.04),
+                ]
+            monkeypatch.setattr(ocr_mod, "recognize_image_bytes", _fake_rec)
+            parsed_det = await ocr_mod.analyze_screen(b"fake")
+            assert parsed_det.scene == "XHS_NOTE_DETAIL"
+            monkeypatch.undo()
+
+            stage_calls: list[tuple[str, float, float]] = []
+
+            class _FakeRealXHSFlowDriver:
+                def __init__(self) -> None:
+                    self.stage = "note_detail"  # -> home -> action_sheet -> picker -> filter -> editor -> ai_decl -> editor_clean -> published
+                    self.typed: list[str] = []
+
+                async def launch_app(self, bundle_id: str = "") -> None:
+                    if self.stage == "note_detail":
+                        self.stage = "home"
+
+                async def terminate_app(self, bundle_id: str = "") -> None:
+                    self.stage = "home"
+
+                async def active_app_bundle_id(self) -> str:
+                    return "com.xingin.discover"
+
+                async def screenshot_bytes(self) -> bytes:
+                    return b"fakeimg"
+
+                async def tap_norm(self, nx: float, ny: float, jitter: bool = True) -> None:
+                    stage_calls.append((self.stage, round(nx, 2), round(ny, 2)))
+                    if self.stage == "note_detail" and ny < 0.15:
+                        self.stage = "home"
+                    elif self.stage == "home" and 0.40 <= nx <= 0.60 and ny >= 0.88:
+                        self.stage = "action_sheet"
+                    elif self.stage == "action_sheet" and 0.65 <= ny <= 0.77:
+                        self.stage = "picker"
+                    elif self.stage == "picker" and nx >= 0.80 and ny >= 0.88:
+                        self.stage = "filter"
+                    elif self.stage == "filter" and nx >= 0.80 and ny >= 0.88:
+                        self.stage = "editor"
+                    elif self.stage == "editor" and 0.78 <= ny <= 0.88 and nx <= 0.35:
+                        self.stage = "ai_decl"
+                    elif self.stage == "ai_decl" and 0.74 <= ny <= 0.82:
+                        self.stage = "ai_decl_selected"
+                    elif self.stage == "ai_decl_selected" and ny <= 0.42:
+                        self.stage = "editor_ready"
+                    elif self.stage == "editor_ready" and nx >= 0.55 and ny >= 0.88:
+                        self.stage = "published"
+
+                async def swipe_norm(self, *args, **kwargs) -> None:
+                    return None
+
+                async def input_text(self, text: str, **kwargs) -> None:
+                    self.typed.append(text)
+
+            flow_drv = _FakeRealXHSFlowDriver()
+
+            async def fake_flow_analyze(_: bytes) -> ScreenPerception:
+                st = flow_drv.stage
+                if st == "note_detail":
+                    return ScreenPerception(
+                        scene="XHS_NOTE_DETAIL",
+                        blocks=[OCRBlock(text="<", x=0.05, y=0.05, w=0.05, h=0.04), OCRBlock(text="相关搜索：测试", x=0.2, y=0.80, w=0.4, h=0.04)],
+                        full_text="< | 小猫妹 | 关注 | 相关搜索：测试",
+                    )
+                if st == "home":
+                    return ScreenPerception(
+                        scene="XHS_HOME_FEED",
+                        blocks=[
+                            OCRBlock(text="首页", x=0.08, y=0.92, w=0.08, h=0.04),
+                            OCRBlock(text="消息", x=0.68, y=0.92, w=0.08, h=0.04),
+                            OCRBlock(text="我", x=0.86, y=0.92, w=0.06, h=0.04),
+                        ],
+                        full_text="发现 | 关注 | 首页 | 消息 | 我",
+                    )
+                if st == "action_sheet":
+                    return ScreenPerception(
+                        scene="OTHER",
+                        blocks=[
+                            OCRBlock(text="从相册选择", x=0.38, y=0.70, w=0.24, h=0.04),
+                            OCRBlock(text="相机", x=0.45, y=0.76, w=0.10, h=0.04),
+                            OCRBlock(text="写文字", x=0.42, y=0.84, w=0.16, h=0.04),
+                            OCRBlock(text="取消", x=0.45, y=0.91, w=0.10, h=0.04),
+                        ],
+                        full_text="从相册选择 | 相机 | 拍摄与直播 | 写文字 | 取消",
+                    )
+                if st == "picker":
+                    return ScreenPerception(
+                        scene="OTHER",
+                        blocks=[OCRBlock(text="下一步", x=0.82, y=0.90, w=0.12, h=0.05)],
+                        full_text="全部 | 视频 | 照片 | 下一步",
+                    )
+                if st == "filter":
+                    return ScreenPerception(
+                        scene="OTHER",
+                        blocks=[OCRBlock(text="下一步", x=0.82, y=0.90, w=0.12, h=0.05)],
+                        full_text="选择音乐 | 滤镜 | 文字 | 下一步",
+                    )
+                if st in ("editor", "editor_ready"):
+                    return ScreenPerception(
+                        scene="OTHER",
+                        blocks=[
+                            OCRBlock(text="存草稿", x=0.82, y=0.05, w=0.10, h=0.04),
+                            OCRBlock(text="添加标题", x=0.08, y=0.22, w=0.16, h=0.04),
+                            OCRBlock(text="添加正文", x=0.08, y=0.26, w=0.16, h=0.04),
+                            OCRBlock(text="笔记内容声明＞", x=0.08, y=0.81, w=0.22, h=0.04),
+                            OCRBlock(text="发笔记", x=0.62, y=0.91, w=0.14, h=0.05),
+                        ],
+                        full_text="存草稿 | 添加标题 | 添加正文 | 笔记内容声明＞ | 发日常 | 发笔记",
+                    )
+                if st in ("ai_decl", "ai_decl_selected"):
+                    return ScreenPerception(
+                        scene="OTHER",
+                        blocks=[
+                            OCRBlock(text="存草稿", x=0.82, y=0.05, w=0.10, h=0.04),
+                            OCRBlock(text="含AI合成内容", x=0.12, y=0.76, w=0.20, h=0.04),
+                            OCRBlock(text="无需声明", x=0.10, y=0.93, w=0.14, h=0.04),
+                        ],
+                        full_text="存草稿 | 原创声明 | 含AI合成内容 | 无需声明",
+                    )
+                return ScreenPerception(scene="XHS_HOME_FEED", blocks=[], full_text="发布成功")
+
+            monkeypatch.setattr(pub_mod, "analyze_screen", fake_flow_analyze)
+            ok2, err2 = await publish_manager._execute_real_xhs_publish(
+                tid,
+                flow_drv,
+                "真实UI适配测试",
+                "正文一段两段",
+                ["穿搭"],
+                2,
+                "publish",
+                mark_ai_content=True,
+                pre_warmup=False,
+            )
+            assert ok2 is True, f"unexpected error: {err2}"
+            assert flow_drv.stage == "published"
+            assert "真实UI适配测试" in flow_drv.typed
         finally:
             await device_manager.remove_virtual_device(v_udid)

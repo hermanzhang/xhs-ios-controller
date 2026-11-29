@@ -226,8 +226,10 @@ def _format_full_content(content: str, tags: list[str]) -> str:
     return f"{prose}\n{tag_line}".strip() if prose else tag_line
 
 
-XHS_CAMERA_CUES = ("拍照", "拍同款", "模板", "语音")
-XHS_EDITOR_CUES = ("填写标题", "添加标题", "添加正文", "发布笔记", "存草稿", "保存草稿", "参与话题")
+XHS_CAMERA_CUES = ("拍照", "拍同款", "模板", "语音", "拍摄与直播", "相机", "写文字")
+XHS_EDITOR_CUES = ("填写标题", "添加标题", "添加正文", "发笔记", "发布笔记", "存草稿", "保存草稿", "参与话题")
+XHS_ACTION_SHEET_CUES = ("从相册选择",)
+XHS_BOTTOM_TAB_LABELS = frozenset({"首页", "市集", "购物", "消息", "我"})
 XHS_POPUP_DISMISS_CUES = ("允许完全访问", "允许访问所有照片", "允许所有照片", "允许", "以后再说", "我知道了", "跳过", "暂不更新")
 
 
@@ -665,13 +667,28 @@ class PublishManager:
                     shot2 = await driver.screenshot_bytes()
                     perc2 = await analyze_screen(shot2)
                 else:
-                    close_btn = find_block(perc2.blocks, ("关闭", "返回"))
-                    if close_btn and not find_block(perc2.blocks, ("发布笔记", "存草稿")):
-                        await driver.tap_norm(close_btn.cx, close_btn.cy)
+                    # Handle Xiaohongshu bottom-sheet declaration modal ('无需声明' / '原创声明', no Confirm button)
+                    decl_sheet_open = any(k in perc2.full_text for k in ("无需声明", "原创声明", "内容为自行拍摄"))
+                    if decl_sheet_open:
+                        await driver.tap_norm(0.50, 0.30)
                         await asyncio.sleep(random.uniform(0.55, 0.90))
                         shot2 = await driver.screenshot_bytes()
                         perc2 = await analyze_screen(shot2)
-                if find_block(perc2.blocks, ("发布笔记", "存草稿")) or any(k in perc2.full_text for k in ("AI", "已声明", "声明")):
+                        if any(k in perc2.full_text for k in ("无需声明", "原创声明", "内容为自行拍摄")):
+                            await driver.swipe_norm(0.50, 0.52, 0.50, 0.88, duration_ms=300)
+                            await asyncio.sleep(random.uniform(0.55, 0.85))
+                            shot2 = await driver.screenshot_bytes()
+                            perc2 = await analyze_screen(shot2)
+                    else:
+                        close_btn = find_block(perc2.blocks, ("关闭", "返回"))
+                        if close_btn and not find_block(perc2.blocks, ("发笔记", "发布笔记", "存草稿")):
+                            await driver.tap_norm(close_btn.cx, close_btn.cy)
+                            await asyncio.sleep(random.uniform(0.55, 0.90))
+                            shot2 = await driver.screenshot_bytes()
+                            perc2 = await analyze_screen(shot2)
+                if not any(k in perc2.full_text for k in ("无需声明", "原创声明")) and (
+                    find_block(perc2.blocks, ("发笔记", "发布笔记", "存草稿")) or any(k in perc2.full_text for k in ("AI", "已声明", "声明"))
+                ):
                     return True
                 return True
 
@@ -752,26 +769,46 @@ class PublishManager:
         perc = await self._snap_and_check_risk(driver)
         perc = await self._dismiss_common_alerts(driver, perc)
 
-        # If stuck in a subpage without bottom tab bar, back out to XHS main tab screen
-        for _ in range(2):
-            bottom_hits = {b.text.strip() for b in perc.blocks if b.cy > 0.86}
-            if {"首页", "消息", "我", "购物"} & bottom_hits or perc.scene in ("XHS_HOME_FEED", "XHS_MESSAGES_LIST", "XHS_PROFILE"):
-                break
-            back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("<", "返回", "关闭"))
-            if back_btn:
-                await driver.tap_norm(back_btn.cx, back_btn.cy)
-                await asyncio.sleep(random.uniform(0.8, 1.3))
-            else:
-                await driver.launch_app(XHS_BUNDLE_ID)
-                await asyncio.sleep(random.uniform(1.2, 1.8))
-            perc = await self._snap_and_check_risk(driver)
+        def _has_main_tab_bar(p: Any) -> bool:
+            bottom_hits = {b.text.strip() for b in p.blocks if b.cy > 0.86}
+            if len(XHS_BOTTOM_TAB_LABELS & bottom_hits) >= 2:
+                return True
+            if any(t in bottom_hits for t in ("首页", "消息")) and ("我" in bottom_hits or "市集" in bottom_hits or "购物" in bottom_hits):
+                return True
+            return False
 
-        if pre_warmup:
+        def _is_plus_action_sheet(p: Any) -> bool:
+            return "从相册选择" in p.full_text and any(k in p.full_text for k in ("写文字", "拍摄与直播", "取消"))
+
+        # Ensure we start on a Xiaohongshu main tab screen with bottom '+' visible (or '+' sheet already open)
+        if not _has_main_tab_bar(perc) and not _is_plus_action_sheet(perc):
+            for _ in range(2):
+                back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("<", "返回", "关闭"))
+                if back_btn:
+                    await driver.tap_norm(back_btn.cx, back_btn.cy)
+                    await asyncio.sleep(random.uniform(0.8, 1.3))
+                else:
+                    await driver.tap_norm(0.07, 0.07)
+                    await asyncio.sleep(random.uniform(0.8, 1.2))
+                perc = await self._snap_and_check_risk(driver)
+                if _has_main_tab_bar(perc) or _is_plus_action_sheet(perc):
+                    break
+
+        if not _has_main_tab_bar(perc) and not _is_plus_action_sheet(perc):
+            if hasattr(driver, "terminate_app"):
+                await driver.terminate_app(XHS_BUNDLE_ID)
+                await asyncio.sleep(0.8)
+            await driver.launch_app(XHS_BUNDLE_ID)
+            await asyncio.sleep(random.uniform(1.8, 2.6))
+            perc = await self._snap_and_check_risk(driver)
+            perc = await self._dismiss_common_alerts(driver, perc)
+
+        if pre_warmup and _has_main_tab_bar(perc):
             await self._update_task(task_id, progress="发布前拟人热身浏览 1~2 屏...")
             home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
-            if home_tab and perc.scene != "XHS_HOME_FEED":
+            if home_tab:
                 await driver.tap_norm(home_tab.cx, home_tab.cy)
-                await asyncio.sleep(random.uniform(1.0, 1.8))
+                await asyncio.sleep(random.uniform(1.0, 1.7))
             for _ in range(random.randint(1, 2)):
                 rx = random.uniform(0.44, 0.56)
                 await driver.swipe_norm(
@@ -782,16 +819,30 @@ class PublishManager:
                     duration_ms=random.randint(300, 460),
                     bezier=True,
                 )
-                await asyncio.sleep(random.uniform(1.8, 3.4))
+                await asyncio.sleep(random.uniform(1.8, 3.2))
+            perc = await self._snap_and_check_risk(driver)
 
         for attempt in range(2):
-            await driver.tap_norm(0.50, 0.94)
-            await asyncio.sleep(random.uniform(1.4, 2.2))
-            perc = await self._snap_and_check_risk(driver)
-            perc = await self._dismiss_common_alerts(driver, perc)
+            if not _is_plus_action_sheet(perc):
+                # Re-verify we haven't drifted off main tabs before pressing '+'
+                if not _has_main_tab_bar(perc):
+                    home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
+                    if home_tab:
+                        await driver.tap_norm(home_tab.cx, home_tab.cy)
+                        await asyncio.sleep(1.0)
+                await driver.tap_norm(0.50, 0.94)
+                await asyncio.sleep(random.uniform(1.3, 2.1))
+                perc = await self._snap_and_check_risk(driver)
+                perc = await self._dismiss_common_alerts(driver, perc)
 
-            if not find_block(perc.blocks, ("下一步",)) and any(k in perc.full_text for k in XHS_CAMERA_CUES):
-                album_btn = find_block(perc.blocks, ("相册", "从相册选择"))
+            if _is_plus_action_sheet(perc):
+                album_row = find_block(perc.blocks, XHS_ACTION_SHEET_CUES)
+                await driver.tap_norm(album_row.cx if album_row else 0.50, album_row.cy if album_row else 0.72)
+                await asyncio.sleep(random.uniform(1.4, 2.2))
+                perc = await self._snap_and_check_risk(driver)
+                perc = await self._dismiss_common_alerts(driver, perc)
+            elif not find_block(perc.blocks, ("下一步",)) and any(k in perc.full_text for k in XHS_CAMERA_CUES):
+                album_btn = find_block(perc.blocks, ("从相册选择", "相册"))
                 if album_btn:
                     await driver.tap_norm(album_btn.cx, album_btn.cy)
                     await asyncio.sleep(random.uniform(1.0, 1.6))
@@ -800,10 +851,14 @@ class PublishManager:
             fg_now = await driver.active_app_bundle_id() if hasattr(driver, "active_app_bundle_id") else ""
             is_ios_photos = "图库" in perc.full_text and "下一步" not in perc.full_text
             in_xhs_picker = (
-                "下一步" in perc.full_text
-                or "最近项目" in perc.full_text
-                or ("相册" in perc.full_text and not is_ios_photos)
-                or ("全部" in perc.full_text and ("视频" in perc.full_text or "照片" in perc.full_text or "实况" in perc.full_text))
+                not _is_plus_action_sheet(perc)
+                and (
+                    "下一步" in perc.full_text
+                    or "最近项目" in perc.full_text
+                    or "所有照片" in perc.full_text
+                    or ("相册" in perc.full_text and not is_ios_photos)
+                    or ("全部" in perc.full_text and ("视频" in perc.full_text or "照片" in perc.full_text or "实况" in perc.full_text))
+                )
             )
             if (not fg_now or fg_now == XHS_BUNDLE_ID) and not is_ios_photos and (
                 in_xhs_picker or any(k in perc.full_text for k in XHS_EDITOR_CUES)
@@ -812,6 +867,7 @@ class PublishManager:
             if fg_now and fg_now != XHS_BUNDLE_ID:
                 await driver.launch_app(XHS_BUNDLE_ID)
                 await asyncio.sleep(1.2)
+                perc = await self._snap_and_check_risk(driver)
             elif attempt == 0:
                 await asyncio.sleep(0.8)
 
@@ -922,9 +978,12 @@ class PublishManager:
                 return False, "未在发布页识别到「存草稿」按钮"
             await driver.tap_norm(draft_btn.cx, draft_btn.cy)
         else:
-            pub_btn = find_block(perc.blocks, ("发布笔记", "发布"))
+            pub_btn = find_block(perc.blocks, ("发笔记", "发布笔记")) or next(
+                (b for b in perc.blocks if b.text.strip() == "发布"),
+                None,
+            )
             if not pub_btn:
-                return False, "未在发布页识别到「发布笔记」按钮"
+                return False, "未在发布页识别到「发笔记 / 发布笔记」按钮"
             await driver.tap_norm(pub_btn.cx, pub_btn.cy)
 
         # Post-publish OCR outcome verification to catch silent rejections or captchas

@@ -229,6 +229,7 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
     elif (
         'scene="XHS_NOTE_DETAIL"' in source_xml
         or ("说点什么" in joined)
+        or ("相关搜索" in joined)
         or ("评论区" in joined and "赞和收藏" not in joined)
     ):
         scene = "XHS_NOTE_DETAIL"
@@ -246,11 +247,18 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         "获赞与收藏" in joined and ("发私信" in joined or "TA的" in joined or ("粉丝" in joined and "编辑资料" not in joined and "我" not in joined))
     ):
         scene = "XHS_CREATOR_PROFILE"
-    elif 'scene="XHS_PROFILE"' in source_xml or ("获赞与收藏" in joined and ("笔记" in joined or "编辑资料" in joined)):
+    elif 'scene="XHS_PROFILE"' in source_xml or ("获赞与收藏" in joined and ("笔记" in joined or "编辑资料" in joined or "编辑主页" in joined)):
         scene = "XHS_PROFILE"
     elif (
         'scene="XHS_HOME_FEED"' in source_xml
-        or ("关注" in joined and "发现" in joined)
+        or (
+            "关注" in joined
+            and "发现" in joined
+            and "相关搜索" not in joined
+            and "说点什么" not in joined
+            and "获赞与收藏" not in joined
+            and "编辑主页" not in joined
+        )
         or ("首页" in joined and "消息" in joined and "赞和收藏" not in joined and "获赞与收藏" not in joined)
     ):
         scene = "XHS_HOME_FEED"
