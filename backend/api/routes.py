@@ -730,7 +730,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             stmt = stmt.where(RepliedRecord.status == status)
         rows = (await db.execute(stmt)).scalars().all()
 
-        # Map published task titles -> first media preview URL
+        # Map published task titles -> first media preview URL, plus harvested profile note covers
         pub_rows = (
             await db.execute(select(PublishTask).order_by(PublishTask.created_at.desc()).limit(100))
         ).scalars().all()
@@ -741,6 +741,15 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                 ser = _serialize_publish_task(p)
                 if ser["media_urls"]:
                     cover_by_title[tkey] = ser["media_urls"][0]
+        note_cover_dir = SCREENSHOT_DIR.parent / "note_covers"
+        for idx_file in note_cover_dir.glob("index_*.json") if note_cover_dir.exists() else []:
+            try:
+                entries = json.loads(idx_file.read_text(encoding="utf-8"))
+                for tkey, fname in entries.items():
+                    if tkey and tkey not in cover_by_title and (note_cover_dir / fname).exists():
+                        cover_by_title[tkey] = f"/api/note-covers/{fname}"
+            except Exception:
+                pass
 
         kw = q.strip().lower()
         grouped: dict[str, dict[str, Any]] = {}
@@ -932,6 +941,14 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         path = SCREENSHOT_DIR / safe_name
         if not path.exists():
             raise HTTPException(status_code=404, detail="截图不存在")
+        return Response(content=path.read_bytes(), media_type="image/jpeg")
+
+    @router.get("/note-covers/{filename}")
+    async def get_note_cover(filename: str) -> Response:
+        safe_name = filename.replace("/", "").replace("..", "")
+        path = SCREENSHOT_DIR.parent / "note_covers" / safe_name
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="封面图不存在")
         return Response(content=path.read_bytes(), media_type="image/jpeg")
 
     # --- Automated Publishing API ---

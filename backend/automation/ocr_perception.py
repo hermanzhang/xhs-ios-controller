@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import tempfile
@@ -8,6 +9,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from backend.config import OCR_BINARY
 
@@ -63,10 +66,157 @@ class ParsedCommentCard:
     card_cy: float
     reply_btn: OCRBlock | None
     like_btn: OCRBlock | None
+    thumb_box: tuple[float, float, float, float] | None = None
 
 
-def parse_comment_notifications(blocks: list[OCRBlock]) -> list[ParsedCommentCard]:
+def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentCard]:
+    """Parse exact Unicode comment cards, buttons, and right-side thumbnail bounds from WDA XML."""
+    raw = (source_xml or "").strip()
+    if not raw or not raw.startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+
+    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
+    try:
+        app_w = max(float(app.attrib.get("width", 414)) if app is not None else 414.0, 1.0)
+        app_h = max(float(app.attrib.get("height", 896)) if app is not None else 896.0, 1.0)
+    except (TypeError, ValueError):
+        app_w, app_h = 414.0, 896.0
+
+    badge_noise = {"你的粉丝", "（你的粉丝", "(你的粉丝", "作者", "关注", "互相关注", "去发布"}
+    cards: list[ParsedCommentCard] = []
+
+    for cell in root.iter("XCUIElementTypeCell"):
+        if cell.attrib.get("visible", "true") != "true":
+            continue
+        try:
+            cy_top = float(cell.attrib.get("y", 0))
+            ch = float(cell.attrib.get("height", 0))
+        except (TypeError, ValueError):
+            continue
+        if ch < 70 or cy_top < 40 or cy_top >= app_h - 45:
+            continue
+
+        statics: list[tuple[float, float, float, float, str, bool]] = []
+        textviews: list[tuple[float, float, float, float, str]] = []
+        thumbs: list[tuple[float, float, float, float]] = []
+
+        for el in cell.iter():
+            t = el.tag
+            try:
+                ex = float(el.attrib.get("x", 0))
+                ey = float(el.attrib.get("y", 0))
+                ew = float(el.attrib.get("width", 0))
+                eh = float(el.attrib.get("height", 0))
+            except (TypeError, ValueError):
+                continue
+            vis = el.attrib.get("visible", "true") == "true"
+            if ew <= 0 or eh <= 0:
+                continue
+
+            if t == "XCUIElementTypeStaticText":
+                txt = (el.attrib.get("value") or el.attrib.get("label") or el.attrib.get("name") or "").strip()
+                if txt:
+                    statics.append((ex, ey, ew, eh, txt, vis))
+            elif t == "XCUIElementTypeTextView":
+                txt = (el.attrib.get("value") or el.attrib.get("label") or "").replace("\ufffc", " ").strip()
+                txt = re.sub(r"\s+", " ", txt)
+                if txt:
+                    textviews.append((ex, ey, ew, eh, txt))
+            elif t in ("XCUIElementTypeImage", "XCUIElementTypeOther") and vis:
+                if ex >= 0.78 * app_w and 25 <= ew <= 80 and 25 <= eh <= 80:
+                    thumbs.append((ex / app_w, ey / app_h, ew / app_w, eh / app_h))
+
+        anchor = next(
+            (s for s in statics if s[5] and ("评论了你的" in s[4] or "回复了" in s[4])),
+            None,
+        )
+        if anchor is None:
+            continue
+        anchor_y = anchor[1]
+        anchor_cy = (anchor[1] + anchor[3] / 2.0) / app_h
+        if not (0.08 <= anchor_cy <= 0.90):
+            continue
+
+        reply_el = next((s for s in statics if s[5] and s[4] == "回复" and s[0] < 0.45 * app_w), None)
+        like_el = next(
+            (s for s in statics if s[5] and (s[4] == "赞" or "♡" in s[4]) and 0.25 * app_w <= s[0] <= 0.65 * app_w),
+            None,
+        )
+        user_candidates = sorted(
+            (
+                s
+                for s in statics
+                if s[0] < 0.72 * app_w
+                and cy_top <= s[1] < anchor_y - 2
+                and s[4].strip() not in badge_noise
+                and "收到的评论" not in s[4]
+            ),
+            key=lambda s: s[0],
+        )
+        user_name = (user_candidates[0][4].strip() if user_candidates else "小红书粉丝")[:32] or "小红书粉丝"
+
+        if textviews:
+            comment_text = textviews[0][4]
+        else:
+            body_lines = [
+                s[4]
+                for s in statics
+                if s[1] > anchor_y + 8
+                and (reply_el is None or s[1] < reply_el[1] - 8)
+                and s[0] < 0.75 * app_w
+                and s[4] not in ("回复", "赞")
+            ]
+            comment_text = " ".join(body_lines).strip()
+        if not comment_text:
+            continue
+
+        reply_btn = (
+            OCRBlock(
+                text="回复",
+                x=reply_el[0] / app_w,
+                y=reply_el[1] / app_h,
+                w=reply_el[2] / app_w,
+                h=reply_el[3] / app_h,
+            )
+            if reply_el is not None
+            else None
+        )
+        like_btn = (
+            OCRBlock(
+                text="赞",
+                x=like_el[0] / app_w,
+                y=like_el[1] / app_h,
+                w=like_el[2] / app_w,
+                h=like_el[3] / app_h,
+            )
+            if like_el is not None
+            else None
+        )
+        cards.append(
+            ParsedCommentCard(
+                user_name=user_name,
+                comment_text=comment_text,
+                anchor_cy=anchor_cy,
+                card_cx=0.45,
+                card_cy=min(0.86, anchor_cy + 0.03),
+                reply_btn=reply_btn,
+                like_btn=like_btn,
+                thumb_box=thumbs[0] if thumbs else None,
+            )
+        )
+    return cards
+
+
+def parse_comment_notifications(blocks: list[OCRBlock], source_xml: str = "") -> list[ParsedCommentCard]:
     """Extract structured comment items and action buttons from Xiaohongshu '收到的评论和@' screen."""
+    xml_cards = parse_comment_notifications_from_xml(source_xml)
+    if xml_cards:
+        return xml_cards
+
     anchors = sorted(
         (b for b in blocks if 0.10 <= b.cy <= 0.90 and ("评论了你的" in b.text or "回复了" in b.text)),
         key=lambda b: b.cy,
@@ -133,6 +283,80 @@ def parse_comment_notifications(blocks: list[OCRBlock]) -> list[ParsedCommentCar
             )
         )
     return cards
+
+
+def extract_profile_note_covers(image_bytes: bytes, source_xml: str) -> list[tuple[str, bytes]]:
+    """Extract (note_title, jpeg_cover_bytes) pairs from visible published note cards on XHS_PROFILE."""
+    raw = (source_xml or "").strip()
+    if not image_bytes or not raw or not raw.startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(raw)
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    except Exception:
+        return []
+
+    pw, ph = img.size
+    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
+    try:
+        aw = max(float(app.attrib.get("width", 414)) if app is not None else 414.0, 1.0)
+        ah = max(float(app.attrib.get("height", 896)) if app is not None else 896.0, 1.0)
+    except (TypeError, ValueError):
+        aw, ah = 414.0, 896.0
+
+    results: list[tuple[str, bytes]] = []
+    skip_texts = {"笔记", "视频", "日常", "收藏", "赞过", "草稿箱"}
+    for cell in root.iter("XCUIElementTypeCell"):
+        if cell.attrib.get("visible", "true") != "true":
+            continue
+        lbl = (cell.attrib.get("label") or cell.attrib.get("name") or "").strip()
+        if lbl not in ("笔记", "视频") and "来自" not in lbl:
+            continue
+        imgs = [
+            ch
+            for ch in cell.iter("XCUIElementTypeImage")
+            if float(ch.attrib.get("width", 0) or 0) >= 120 and float(ch.attrib.get("height", 0) or 0) >= 120
+        ]
+        if not imgs:
+            continue
+        img_el = imgs[0]
+        try:
+            ix = float(img_el.attrib.get("x", 0))
+            iy = float(img_el.attrib.get("y", 0))
+            iw = float(img_el.attrib.get("width", 0))
+            ih = float(img_el.attrib.get("height", 0))
+        except (TypeError, ValueError):
+            continue
+        img_bottom = iy + ih
+        # Title sits just below the cover image inside the cell (above author/time row)
+        title_candidates: list[tuple[float, str]] = []
+        for st in cell.iter("XCUIElementTypeStaticText"):
+            txt = (st.attrib.get("value") or st.attrib.get("label") or "").strip()
+            if not txt or txt in skip_texts or "草稿箱" in txt or txt.isdigit():
+                continue
+            try:
+                sy = float(st.attrib.get("y", 0))
+            except (TypeError, ValueError):
+                continue
+            if sy >= img_bottom - 6:
+                title_candidates.append((sy, txt))
+        title_candidates.sort(key=lambda item: item[0])
+        if not title_candidates:
+            continue
+        note_title = title_candidates[0][1][:80]
+        if "小时前" in note_title or "天前" in note_title or note_title.startswith("昨天"):
+            continue
+
+        x1 = max(0, int(ix / aw * pw))
+        y1 = max(0, int(iy / ah * ph))
+        x2 = min(pw, int((ix + iw) / aw * pw))
+        y2 = min(ph, int((iy + ih) / ah * ph))
+        if x2 - x1 < 40 or y2 - y1 < 40:
+            continue
+        buf = io.BytesIO()
+        img.crop((x1, y1, x2, y2)).save(buf, format="JPEG", quality=88)
+        results.append((note_title, buf.getvalue()))
+    return results
 
 
 CAPTCHA_CUES = (
@@ -244,6 +468,8 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         'scene="XHS_NOTE_DETAIL"' in source_xml
         or ("说点什么" in joined)
         or ("让大家听到你的声音" in joined)
+        or ("有话要说" in joined)
+        or ("快来评论" in joined)
         or ("爱评论的人" in joined)
         or ("相关搜索" in joined)
         or (
@@ -268,7 +494,11 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         "获赞与收藏" in joined and ("发私信" in joined or "TA的" in joined or ("粉丝" in joined and "编辑资料" not in joined and "我" not in joined))
     ):
         scene = "XHS_CREATOR_PROFILE"
-    elif 'scene="XHS_PROFILE"' in source_xml or ("获赞与收藏" in joined and ("笔记" in joined or "编辑资料" in joined or "编辑主页" in joined)):
+    elif (
+        'scene="XHS_PROFILE"' in source_xml
+        or ("获赞与收藏" in joined and ("笔记" in joined or "编辑资料" in joined or "编辑主页" in joined))
+        or ("笔记" in joined and "日常" in joined and ("收藏" in joined or "赞过" in joined or "草稿箱" in joined) and "发私信" not in joined)
+    ):
         scene = "XHS_PROFILE"
     elif (
         'scene="XHS_HOME_FEED"' in source_xml

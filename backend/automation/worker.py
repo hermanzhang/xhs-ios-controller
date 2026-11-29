@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
+import math
 import random
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from PIL import Image
@@ -19,13 +22,20 @@ from backend.automation.ocr_perception import (
     ScreenPerception,
     analyze_screen,
     compact_match_text,
+    extract_profile_note_covers,
     find_block,
     find_note_comment_reply_xy,
     parse_comment_notifications,
     parse_xml_reply_ui,
     users_match,
 )
-from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint, decide_reply
+from backend.automation.reply_engine import (
+    canonical_comment_key,
+    compute_comment_hash,
+    compute_note_fingerprint,
+    decide_reply,
+    records_refer_same_comment,
+)
 from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
@@ -73,9 +83,9 @@ def _extract_open_reply_target(blocks: list[OCRBlock], source_xml: str = "") -> 
 
 
 def _match_notification_card(cards: list[ParsedCommentCard], record: RepliedRecord) -> ParsedCommentCard | None:
-    """Find the notification card matching a saved DB record, resilient to OCR emoji drift and short quotes."""
+    """Find the notification card matching a saved DB record, resilient to OCR emoji/AI-badge drift."""
     rec_user = _compact_match(record.user_name)
-    rec_comment = _compact_match(record.comment_text)
+    rec_comment = canonical_comment_key(record.comment_text)
     if not rec_comment:
         return None
 
@@ -85,23 +95,25 @@ def _match_notification_card(cards: list[ParsedCommentCard], record: RepliedReco
         if card.reply_btn is None:
             continue
         card_user = _compact_match(card.user_name)
-        card_comment = _compact_match(card.comment_text)
+        card_comment = canonical_comment_key(card.comment_text)
         if not card_comment:
             continue
-        user_ok = (card_user == rec_user) or (bool(rec_user) and (rec_user in card_user or card_user in rec_user))
+        user_ok = users_match(card.user_name, record.user_name) or (
+            card_user == rec_user or (bool(rec_user) and (rec_user in card_user or card_user in rec_user))
+        )
         comment_ok = card_comment.startswith(prefix) or rec_comment.startswith(card_comment[:8])
         if user_ok and comment_ok:
             return card
 
-    # Pass 2: substring fallback only when comment snippet is long enough to avoid false positives
-    if len(rec_comment) >= 8:
-        for card in cards:
-            if card.reply_btn is None:
-                continue
-            card_user = _compact_match(card.user_name)
-            card_comment = _compact_match(card.comment_text)
-            user_ok = (card_user == rec_user) or (bool(rec_user) and (rec_user in card_user or card_user in rec_user))
-            if user_ok and (prefix in card_comment or card_comment[:8] in rec_comment):
+    # Pass 2: canonical / substring fallback (handles XML vs legacy quoted OCR records)
+    for card in cards:
+        if card.reply_btn is None:
+            continue
+        if records_refer_same_comment(record.user_name, record.comment_text, card.user_name, card.comment_text, record.reply_text):
+            return card
+        if len(rec_comment) >= 8:
+            card_comment = canonical_comment_key(card.comment_text)
+            if users_match(card.user_name, record.user_name) and (prefix in card_comment or card_comment[:8] in rec_comment):
                 return card
     return None
 
@@ -149,26 +161,84 @@ def _reply_text_entered(reply_text: str, blocks: list[OCRBlock], source_xml: str
     return probe[:3] in strip_text or (len(probe) >= 6 and probe[2:6] in strip_text)
 
 
-def _thumb_sig(image_bytes: bytes, anchor_cy: float) -> str:
-    """Compute compact perceptual fingerprint of the note thumbnail on the right of a notification card."""
+NOTE_COVER_DIR = SCREENSHOT_DIR.parent / "note_covers"
+
+
+def _cover_norm_vec(im: Image.Image) -> list[float]:
+    resized = im.convert("RGB").resize((24, 24), Image.Resampling.BILINEAR)
+    pixels = resized.get_flattened_data() if hasattr(resized, "get_flattened_data") else resized.getdata()
+    arr = [float(v) for p in pixels for v in p]
+    mean = sum(arr) / max(len(arr), 1)
+    centered = [x - mean for x in arr]
+    norm = math.sqrt(sum(x * x for x in centered))
+    return [x / norm for x in centered] if norm > 1e-6 else centered
+
+
+def _crop_card_thumbnail(image_bytes: bytes, card: ParsedCommentCard) -> Image.Image | None:
     if not image_bytes:
-        return ""
+        return None
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             w, h = img.size
-            box = (
-                max(0, int(w * 0.84)),
-                max(0, int(h * (anchor_cy - 0.045))),
-                min(w, int(w * 0.96)),
-                min(h, int(h * (anchor_cy + 0.045))),
-            )
+            if w < 10 or h < 10:
+                return None
+            if card.thumb_box is not None:
+                nx, ny, nw, nh = card.thumb_box
+                box = (
+                    max(0, int(w * nx)),
+                    max(0, int(h * ny)),
+                    min(w, int(w * (nx + nw))),
+                    min(h, int(h * (ny + nh))),
+                )
+            else:
+                box = (
+                    max(0, int(w * 0.855)),
+                    max(0, int(h * (card.anchor_cy - 0.042))),
+                    min(w, int(w * 0.968)),
+                    min(h, int(h * (card.anchor_cy + 0.015))),
+                )
             if box[2] <= box[0] or box[3] <= box[1]:
-                return ""
-            tiny = img.crop(box).convert("L").resize((8, 8))
-            quantized = bytes(b // 32 for b in tiny.tobytes())
-            return hashlib.md5(quantized).hexdigest()[:12]
+                return None
+            return img.crop(box).convert("RGB")
+    except Exception:
+        return None
+
+
+def _thumb_sig(image_bytes: bytes, anchor_cy: float, thumb_box: tuple[float, float, float, float] | None = None) -> str:
+    """Compute compact perceptual fingerprint of the note thumbnail on the right of a notification card."""
+    dummy = ParsedCommentCard(
+        user_name="",
+        comment_text="",
+        anchor_cy=anchor_cy,
+        card_cx=0.5,
+        card_cy=anchor_cy,
+        reply_btn=None,
+        like_btn=None,
+        thumb_box=thumb_box,
+    )
+    crop = _crop_card_thumbnail(image_bytes, dummy)
+    if crop is None:
+        return ""
+    try:
+        tiny = crop.convert("L").resize((8, 8))
+        quantized = bytes(b // 32 for b in tiny.tobytes())
+        return hashlib.md5(quantized).hexdigest()[:12]
     except Exception:
         return ""
+
+
+def _image_vec_variants(path_or_bytes: Path | bytes) -> list[list[float]]:
+    try:
+        src = Image.open(path_or_bytes) if isinstance(path_or_bytes, Path) else Image.open(io.BytesIO(path_or_bytes))
+        with src as raw_im:
+            im = raw_im.convert("RGB")
+            w, h = im.size
+            m = min(w, h)
+            sq_center = im.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))
+            sq_top = im.crop((0, 0, m, m))
+            return [_cover_norm_vec(im), _cover_norm_vec(sq_center), _cover_norm_vec(sq_top)]
+    except Exception:
+        return []
 
 
 class DeviceWorker:
@@ -325,16 +395,24 @@ class DeviceWorker:
 
         now_ts = datetime.now(timezone.utc)
         async with get_session() as db:
-            existing = (
+            note_rows = (
                 await db.execute(
                     select(RepliedRecord).where(
                         RepliedRecord.device_udid == self.udid,
                         RepliedRecord.channel == channel,
                         RepliedRecord.note_fingerprint == note_fp,
-                        RepliedRecord.comment_hash == c_hash,
                     )
                 )
-            ).scalars().first()
+            ).scalars().all()
+            existing = next(
+                (
+                    r
+                    for r in note_rows
+                    if r.comment_hash == c_hash
+                    or records_refer_same_comment(r.user_name, r.comment_text, user_name, comment_text, r.reply_text)
+                ),
+                None,
+            )
             if existing:
                 existing.status = status
                 existing.reply_text = reply_text
@@ -486,7 +564,9 @@ class DeviceWorker:
                 if isinstance(rt.driver, VirtualDeviceSession):
                     acted = await self._step_virtual_device(rt.driver, device, setting, perception.scene, shot)
                 else:
-                    acted = await self._step_real_device(rt.driver, device, setting, perception.scene, perception.blocks, shot)
+                    acted = await self._step_real_device(
+                        rt.driver, device, setting, perception.scene, perception.blocks, shot, source_xml=xml
+                    )
 
                 if acted:
                     delay = random.randint(min(setting.min_delay_sec, setting.max_delay_sec), max(setting.min_delay_sec, setting.max_delay_sec))
@@ -657,7 +737,11 @@ class DeviceWorker:
             latest_pub = (
                 await db.execute(
                     select(PublishTask)
-                    .where(PublishTask.device_udid == self.udid, PublishTask.status == "completed")
+                    .where(
+                        PublishTask.device_udid == self.udid,
+                        PublishTask.status == "completed",
+                        PublishTask.mode != "draft",
+                    )
                     .order_by(PublishTask.completed_at.desc(), PublishTask.id.desc())
                     .limit(1)
                 )
@@ -666,43 +750,179 @@ class DeviceWorker:
                 return latest_pub.title.strip()
         return "小红书笔记互动"
 
+    def _safe_udid_key(self) -> str:
+        return re.sub(r"[^0-9a-zA-Z_-]+", "", self.udid) or "default"
+
+    def _profile_index_path(self) -> Path:
+        return NOTE_COVER_DIR / f"index_{self._safe_udid_key()}.json"
+
+    def harvest_profile_covers(self, shot: bytes, source_xml: str) -> int:
+        """Persist visible published note titles & cover thumbnails from XHS_PROFILE for zero-tap matching."""
+        items = extract_profile_note_covers(shot, source_xml)
+        if not items:
+            return 0
+        NOTE_COVER_DIR.mkdir(parents=True, exist_ok=True)
+        idx_path = self._profile_index_path()
+        try:
+            mapping: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.exists() else {}
+        except Exception:
+            mapping = {}
+        saved = 0
+        udid_key = self._safe_udid_key()
+        for title, jpg_bytes in items:
+            fp = compute_note_fingerprint(title)
+            fname = f"{udid_key}_{fp}.jpg"
+            (NOTE_COVER_DIR / fname).write_bytes(jpg_bytes)
+            mapping[title] = fname
+            saved += 1
+        idx_path.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+        return saved
+
+    async def _match_card_cover_title(self, card: ParsedCommentCard, shot: bytes) -> str:
+        """Match notification thumbnail crop against harvested profile covers & completed PublishTask media."""
+        crop = _crop_card_thumbnail(shot, card)
+        if crop is None:
+            return ""
+        cv = _cover_norm_vec(crop)
+
+        # Build candidates: (title, min_score_threshold, vector_list)
+        candidates: list[tuple[str, float, list[list[float]]]] = []
+        seen_titles: set[str] = set()
+
+        idx_path = self._profile_index_path()
+        if idx_path.exists():
+            try:
+                mapping: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))
+                for title, fname in mapping.items():
+                    fpath = NOTE_COVER_DIR / fname
+                    if title and fpath.exists():
+                        vecs = _image_vec_variants(fpath)
+                        if vecs:
+                            candidates.append((title, 0.78, vecs))
+                            seen_titles.add(title)
+            except Exception:
+                pass
+
+        async with get_session() as db:
+            tasks = (
+                await db.execute(
+                    select(PublishTask)
+                    .where(PublishTask.status == "completed")
+                    .order_by(PublishTask.completed_at.desc(), PublishTask.id.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+        for task in tasks:
+            title = (task.title or "").strip()
+            if not title or title in seen_titles:
+                continue
+            try:
+                paths = [Path(p) for p in json.loads(task.media_paths_json or "[]") if p]
+            except Exception:
+                paths = []
+            vecs: list[list[float]] = []
+            for p in paths[:4]:
+                if p.exists():
+                    vecs.extend(_image_vec_variants(p))
+            if vecs:
+                # Draft tasks may later be manually published (e.g. 粉色大衣 0.93), but reject weak 0.66 false hits (烟蓝马甲 draft)
+                min_score = 0.84 if task.mode == "draft" else 0.78
+                candidates.append((title, min_score, vecs))
+                seen_titles.add(title)
+
+        if not candidates:
+            return ""
+
+        scored: list[tuple[float, float, str]] = []
+        for title, min_score, vecs in candidates:
+            best = max((sum(a * b for a, b in zip(cv, v)) for v in vecs), default=0.0)
+            scored.append((best, min_score, title))
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        top_score, top_req, top_title = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+        if top_score >= top_req and (len(scored) == 1 or (top_score - second_score) >= 0.12 or top_score >= 0.88):
+            return top_title
+        return ""
+
+    async def _lookup_existing_note_title(self, card: ParsedCommentCard) -> str:
+        """If this fan comment was already synced under a real note title earlier, reuse it."""
+        async with get_session() as db:
+            rows = (
+                await db.execute(
+                    select(RepliedRecord)
+                    .where(RepliedRecord.device_udid == self.udid, RepliedRecord.channel == "comment")
+                    .order_by(RepliedRecord.id.desc())
+                    .limit(200)
+                )
+            ).scalars().all()
+            draft_titles = {
+                (t or "").strip()
+                for t in (
+                    await db.execute(select(PublishTask.title).where(PublishTask.device_udid == self.udid, PublishTask.mode == "draft"))
+                ).scalars().all()
+            }
+            pub_titles = {
+                (t or "").strip()
+                for t in (
+                    await db.execute(select(PublishTask.title).where(PublishTask.device_udid == self.udid, PublishTask.mode != "draft"))
+                ).scalars().all()
+            }
+        # Only trust history if not a draft-only title (unless also explicitly published)
+        untrusted_drafts = draft_titles - pub_titles
+        for r in rows:
+            nt = (r.note_title or "").strip()
+            if not nt or nt == "小红书笔记互动" or nt.startswith("未归类笔记") or nt in untrusted_drafts:
+                continue
+            if records_refer_same_comment(r.user_name, r.comment_text, card.user_name, card.comment_text, r.reply_text):
+                return nt
+        return ""
+
     async def sync_cards_pending(
         self, device: Device, note_title: str, cards: list[ParsedCommentCard]
     ) -> int:
-        """Persist any newly seen fan comments as pending so they immediately show in Note Interactions."""
+        """Persist any newly seen fan comments as pending while deduplicating OCR drift safely."""
         note_fp = compute_note_fingerprint(note_title)
         inserted = 0
         async with get_session() as db:
+            note_rows = (
+                await db.execute(
+                    select(RepliedRecord).where(
+                        RepliedRecord.device_udid == self.udid,
+                        RepliedRecord.channel == "comment",
+                        RepliedRecord.note_fingerprint == note_fp,
+                    )
+                )
+            ).scalars().all()
             for card in cards:
                 if _is_bot_or_self(card.user_name, device):
                     continue
                 c_hash = compute_comment_hash(card.user_name, card.comment_text)
-                existing = (
-                    await db.execute(
-                        select(RepliedRecord).where(
-                            RepliedRecord.device_udid == self.udid,
-                            RepliedRecord.channel == "comment",
-                            RepliedRecord.note_fingerprint == note_fp,
-                            RepliedRecord.comment_hash == c_hash,
-                        )
-                    )
-                ).scalars().first()
+                existing = next(
+                    (
+                        r
+                        for r in note_rows
+                        if r.comment_hash == c_hash
+                        or records_refer_same_comment(r.user_name, r.comment_text, card.user_name, card.comment_text, r.reply_text)
+                    ),
+                    None,
+                )
                 if existing is None:
-                    db.add(
-                        RepliedRecord(
-                            device_udid=self.udid,
-                            channel="comment",
-                            note_fingerprint=note_fp,
-                            note_title=note_title,
-                            user_name=card.user_name,
-                            comment_hash=c_hash,
-                            comment_text=card.comment_text,
-                            intent_type="PENDING",
-                            reply_text="",
-                            match_source="sync",
-                            status="pending",
-                        )
+                    row = RepliedRecord(
+                        device_udid=self.udid,
+                        channel="comment",
+                        note_fingerprint=note_fp,
+                        note_title=note_title,
+                        user_name=card.user_name,
+                        comment_hash=c_hash,
+                        comment_text=card.comment_text,
+                        intent_type="PENDING",
+                        reply_text="",
+                        match_source="sync",
+                        status="pending",
                     )
+                    db.add(row)
+                    note_rows.append(row)
                     inserted += 1
             if inserted:
                 await db.commit()
@@ -897,17 +1117,37 @@ class DeviceWorker:
         return True
 
     async def _resolve_title_for_card(
-        self, driver: Any, card: ParsedCommentCard, shot: bytes, *, allow_peek: bool = False
+        self,
+        driver: Any,
+        card: ParsedCommentCard,
+        shot: bytes,
+        *,
+        allow_peek: bool = False,
+        allow_fallback: bool = True,
     ) -> str:
-        sig = _thumb_sig(shot, card.anchor_cy)
+        sig = _thumb_sig(shot, card.anchor_cy, card.thumb_box)
         if sig and sig in self._thumb_title_cache:
             return self._thumb_title_cache[sig]
 
-        fallback = await self._resolve_default_note_title()
-        if not allow_peek or isinstance(driver, VirtualDeviceSession):
+        # 1. Zero-tap visual cover match against profile covers & published tasks
+        visual_title = await self._match_card_cover_title(card, shot)
+        if visual_title:
             if sig:
-                self._thumb_title_cache[sig] = fallback
-            return fallback
+                self._thumb_title_cache[sig] = visual_title
+            return visual_title
+
+        # 2. Reuse verified existing DB attribution for this exact comment when available
+        hist_title = await self._lookup_existing_note_title(card)
+        if hist_title:
+            return hist_title
+
+        if not allow_peek or isinstance(driver, VirtualDeviceSession):
+            if not allow_fallback:
+                return ""
+            if sig:
+                # Never poison cache or merge an unrecognized note into a draft task
+                return f"未归类笔记 ({sig[:6]})"
+            return await self._resolve_default_note_title()
 
         try:
             await self._set_device_status(
@@ -916,29 +1156,109 @@ class DeviceWorker:
                 stage="navigating",
                 scene_id="XHS_COMMENT_NOTIFICATIONS",
             )
-            await driver.tap_norm(0.90, card.anchor_cy)
+            if card.thumb_box is not None:
+                tx = card.thumb_box[0] + card.thumb_box[2] / 2.0
+                ty = card.thumb_box[1] + card.thumb_box[3] / 2.0
+            else:
+                tx = 0.915
+                ty = max(0.10, card.anchor_cy - 0.015)
+            await driver.tap_norm(tx, ty)
             await asyncio.sleep(1.3)
-            det_shot = await driver.screenshot_bytes()
-            det_perc = await analyze_screen(det_shot)
-            title = fallback
+            det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
+            title = ""
             if not det_perc.is_risk_blocked:
+                # Collapse comment half-sheet if '关闭评论区' exists so note body/title becomes visible
+                close_sheet = find_block(det_perc.blocks, ("关闭评论区",))
+                if close_sheet:
+                    await driver.tap_norm(close_sheet.cx, close_sheet.cy)
+                    await asyncio.sleep(0.6)
+                    det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
+                noise_cues = (
+                    "说点什么",
+                    "让大家听到",
+                    "有话要说",
+                    "快来评论",
+                    "爱评论",
+                    "关注",
+                    "评论区",
+                    "关闭评论区",
+                    "赞和收藏",
+                    "赞",
+                    "收藏",
+                    "作者",
+                    "首评",
+                    "展开",
+                    "到底了",
+                    "明天继续",
+                    "公开可见",
+                    "编辑和权限设置",
+                    "你的粉丝",
+                    "回复",
+                )
                 candidates = [
                     b.text.strip()
                     for b in det_perc.blocks
                     if 0.12 <= b.cy <= 0.80
                     and len(b.text.strip()) >= 4
-                    and not any(bad in b.text for bad in ("说点什么", "爱评论", "关注", "评论区", "赞", "收藏", "作者"))
+                    and not any(bad in b.text for bad in noise_cues)
                 ]
                 if candidates:
                     title = candidates[0][:60]
-            back_btn = find_block([b for b in det_perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<"))
-            await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+            back_xml = parse_xml_reply_ui(det_xml).get("back_btn")
+            back_btn = find_block([b for b in det_perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
+            if back_xml:
+                await driver.tap_norm(back_xml[0], back_xml[1])
+            else:
+                await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.080)
             await asyncio.sleep(0.9)
-            if sig:
-                self._thumb_title_cache[sig] = title
-            return title
+            if title:
+                if sig:
+                    self._thumb_title_cache[sig] = title
+                return title
+            if not allow_fallback:
+                return ""
+            return f"未归类笔记 ({sig[:6]})" if sig else await self._resolve_default_note_title()
         except Exception:
-            return fallback
+            if not allow_fallback:
+                return ""
+            return f"未归类笔记 ({sig[:6]})" if sig else await self._resolve_default_note_title()
+
+    async def _harvest_profile_and_return(self, driver: Any) -> int:
+        """Briefly visit XHS_PROFILE ('我') to index manual/live note covers, then return to 收到的评论和@."""
+        harvested = 0
+        try:
+            for _ in range(4):
+                shot, xml, perc = await self._capture_screen_and_xml(driver)
+                if perc.is_risk_blocked:
+                    return harvested
+                if perc.scene == "XHS_PROFILE":
+                    harvested += self.harvest_profile_covers(shot, xml)
+                    break
+                me_btn = find_block([b for b in perc.blocks if b.cy > 0.85], ("我",))
+                if me_btn:
+                    await driver.tap_norm(me_btn.cx, me_btn.cy)
+                else:
+                    back_xml = parse_xml_reply_ui(xml).get("back_btn")
+                    back_ocr = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
+                    if back_xml:
+                        await driver.tap_norm(back_xml[0], back_xml[1])
+                    elif back_ocr:
+                        await driver.tap_norm(back_ocr.cx, back_ocr.cy)
+                    else:
+                        break
+                await asyncio.sleep(0.9)
+
+            for _ in range(4):
+                _, xml, perc = await self._capture_screen_and_xml(driver)
+                if perc.is_risk_blocked or perc.scene == "XHS_COMMENT_NOTIFICATIONS":
+                    break
+                moved = await self._navigate_toward_inbox(driver, perc.scene, perc.blocks, for_sync=True, source_xml=xml)
+                if not moved:
+                    break
+                await asyncio.sleep(0.9)
+        except Exception:
+            pass
+        return harvested
 
     async def _step_real_device(
         self,
@@ -948,7 +1268,12 @@ class DeviceWorker:
         scene: str,
         blocks: list[OCRBlock],
         shot: bytes,
+        *,
+        source_xml: str = "",
     ) -> bool:
+        if scene == "XHS_PROFILE":
+            self.harvest_profile_covers(shot, source_xml)
+
         if scene == "XHS_MESSAGES_LIST":
             if device.worker_mode in ("comments", "both"):
                 btn = find_block(blocks, ("评论和@", "评论和©", "评论和", "评论与@"))
@@ -966,12 +1291,12 @@ class DeviceWorker:
 
         if scene == "XHS_COMMENT_NOTIFICATIONS":
             if device.worker_mode == "dm":
-                back_btn = find_block(blocks, ("返回", "<"))
+                back_btn = find_block(blocks, ("返回", "<", "〈"))
                 await self._set_device_status("running", "仅私信值守模式，返回消息页", stage="navigating", scene_id=scene)
                 await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
                 return False
 
-            cards = parse_comment_notifications(blocks)
+            cards = parse_comment_notifications(blocks, source_xml=source_xml)
             valid_cards = [c for c in cards if not _is_bot_or_self(c.user_name, device)]
             bot_skipped = len(cards) - len(valid_cards)
 
@@ -1486,14 +1811,38 @@ class DeviceWorker:
                         for c in vdev.comments
                         if not c.replied_by_me
                     ]
+                    added = await self.sync_cards_pending(dev, note_title, cards)
                 else:
-                    cards = parse_comment_notifications(perc.blocks)
-                    note_title = (
-                        await self._resolve_title_for_card(rt.driver, cards[0], shot, allow_peek=False)
-                        if cards
-                        else await self._resolve_default_note_title()
-                    )
-                added = await self.sync_cards_pending(dev, note_title, cards)
+                    cards = parse_comment_notifications(perc.blocks, source_xml=xml)
+                    valid_sync_cards = [c for c in cards if not _is_bot_or_self(c.user_name, dev)]
+                    pre_titles: list[str] = []
+                    needs_profile_harvest = False
+                    for c in valid_sync_cards:
+                        t_pre = await self._resolve_title_for_card(
+                            rt.driver, c, shot, allow_peek=False, allow_fallback=False
+                        )
+                        pre_titles.append(t_pre)
+                        if not t_pre and _thumb_sig(shot, c.anchor_cy, c.thumb_box):
+                            needs_profile_harvest = True
+
+                    # One-shot visit to '我' to index manual/live note covers so each card maps to its true note
+                    if needs_profile_harvest and not self._profile_index_path().exists():
+                        harvested = await self._harvest_profile_and_return(rt.driver)
+                        if harvested > 0:
+                            shot, xml, perc = await self._capture_screen_and_xml(rt.driver)
+                            if perc.scene == "XHS_COMMENT_NOTIFICATIONS":
+                                cards = parse_comment_notifications(perc.blocks, source_xml=xml)
+                                valid_sync_cards = [c for c in cards if not _is_bot_or_self(c.user_name, dev)]
+
+                    added = 0
+                    first_title = ""
+                    for c in valid_sync_cards:
+                        card_title = await self._resolve_title_for_card(rt.driver, c, shot, allow_peek=True)
+                        if not first_title:
+                            first_title = card_title
+                        added += await self.sync_cards_pending(dev, card_title, [c])
+                    note_title = first_title or await self._resolve_default_note_title()
+
                 valid_cnt = sum(1 for c in cards if not _is_bot_or_self(c.user_name, dev))
                 summary = f"自动定位 [{scene_label}] · 扫到 {len(cards)} 条（有效粉丝 {valid_cnt} 条），新增 {added} 条待回"
                 await self._set_device_status(
@@ -1679,7 +2028,7 @@ class DeviceWorker:
                             return False, perc.risk_reason
                         if perc.scene != "XHS_COMMENT_NOTIFICATIONS":
                             break
-                    cards = parse_comment_notifications(perc.blocks)
+                    cards = parse_comment_notifications(perc.blocks, source_xml=xml)
                     target = _match_notification_card(cards, record)
                     if target is not None:
                         break
@@ -1766,14 +2115,16 @@ class DeviceWorker:
 
             checked += 1
             if perc.scene not in ("XHS_MESSAGES_LIST", "XHS_COMMENT_NOTIFICATIONS", "XHS_NOTE_DETAIL", "XHS_DM_CHAT"):
-                await self._navigate_toward_inbox(rt.driver, perc.scene, perc.blocks, for_sync=False)
+                await self._navigate_toward_inbox(rt.driver, perc.scene, perc.blocks, for_sync=False, source_xml=xml)
                 await asyncio.sleep(0.15 if is_virtual else random.uniform(1.0, 1.8))
                 continue
 
             if is_virtual:
                 acted = await self._step_virtual_device(rt.driver, device, setting, perc.scene, shot)
             else:
-                acted = await self._step_real_device(rt.driver, device, setting, perc.scene, perc.blocks, shot)
+                acted = await self._step_real_device(
+                    rt.driver, device, setting, perc.scene, perc.blocks, shot, source_xml=xml
+                )
 
             if acted:
                 replied += 1

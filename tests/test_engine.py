@@ -242,7 +242,7 @@ async def _assert_virtual_api_flow(client: AsyncClient, isolated_db, v_udid: str
             "/api/browse/start",
             json={
                 "udids": [v_udid],
-                "duration_seconds": 8,
+                "duration_seconds": 11,
                 "keyword": "",
                 "min_stay_sec": 1,
                 "max_stay_sec": 1,
@@ -251,7 +251,7 @@ async def _assert_virtual_api_flow(client: AsyncClient, isolated_db, v_udid: str
             },
         )
         assert res_free.status_code == 200
-        assert res_free.json()["sessions"][0]["duration_seconds"] == 8
+        assert res_free.json()["sessions"][0]["duration_seconds"] == 11
         sess = None
         for _ in range(56):
             await asyncio.sleep(0.25)
@@ -2445,6 +2445,288 @@ async def test_manual_reply_fail_loud_and_timestamp_utc(isolated_db, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_per_card_cover_attribution_xml_parsing_and_canonical_dedup(
+    isolated_db, monkeypatch, tmp_path
+) -> None:
+    import io
+    import json
+    from PIL import Image, ImageDraw
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, parse_comment_notifications
+    from backend.automation.reply_engine import (
+        compute_comment_hash,
+        compute_note_fingerprint,
+        decide_reply,
+        records_refer_same_comment,
+    )
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import worker_registry
+    from backend.models.orm import Device, PublishTask, RepliedRecord
+
+    # 1. Pure canonical dedup & false-positive safety invariants
+    assert records_refer_same_comment("Mashimaro &", "酒红开衫", "Mashimaro🐰", "酒红开衫") is True
+    assert records_refer_same_comment("Mashimaro d", "酒红开衫", "Mashimaro🐰", "酒红开衫") is True
+    assert (
+        records_refer_same_comment(
+            "Mashimaro&", "买 您是想看酒红开衫怎么搭，还是想找同款…", "Mashimaro🐰", "买"
+        )
+        is True
+    )
+    assert (
+        records_refer_same_comment(
+            "IviaSIlllalo",
+            "买 您是想看酒红开衫怎么搭，还是想找同款⋯",
+            "Mashimaro&",
+            "买 您是想看酒红开衫怎么搭，还是想找同款…",
+        )
+        is True
+    )
+    assert (
+        records_refer_same_comment(
+            "脑力训练营", "@点点 ai这套衣服有购买链接吗", "脑力训练营", "@点点 这套衣服有购买链接吗"
+        )
+        is True
+    )
+    # Two different fans writing a short identical comment must NOT be collapsed into one
+    assert records_refer_same_comment("Alice", "酒红开衫", "Bob", "酒红开衫") is False
+
+    # 2. Build visually distinct cover images (blue draft, pink coat, manual burgundy, unknown green/yellow)
+    def make_patterned_cover(bg: tuple[int, int, int], accent: tuple[int, int, int], flip: bool = False) -> Image.Image:
+        im = Image.new("RGB", (200, 268), bg)
+        draw = ImageDraw.Draw(im)
+        if not flip:
+            draw.rectangle((15, 20, 95, 230), fill=accent)
+            draw.ellipse((115, 45, 185, 145), fill=(255, 255, 255))
+        else:
+            draw.ellipse((20, 30, 100, 130), fill=accent)
+            draw.rectangle((110, 40, 190, 240), fill=(30, 30, 45))
+        return im
+
+    draft_cover_path = tmp_path / "draft_vest.jpg"
+    pink_cover_path = tmp_path / "pink_coat.jpg"
+    make_patterned_cover((40, 75, 130), (220, 225, 240), flip=False).save(draft_cover_path)
+    pink_img = make_patterned_cover((235, 185, 195), (160, 70, 95), flip=True)
+    pink_img.save(pink_cover_path)
+    burgundy_img = make_patterned_cover((230, 215, 200), (130, 25, 45), flip=False)
+    unknown_img = make_patterned_cover((35, 140, 75), (245, 215, 40), flip=True)
+
+    # Profile screenshot containing only the manual published burgundy note (NOT in PublishTask)
+    prof_shot_img = Image.new("RGB", (414, 896), (18, 18, 22))
+    prof_shot_img.paste(burgundy_img.resize((201, 267)), (209, 233))
+    prof_buf = io.BytesIO()
+    prof_shot_img.save(prof_buf, format="JPEG")
+    prof_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeCell label="笔记" visible="true" x="209" y="233" width="201" height="367">'
+        '<XCUIElementTypeImage visible="true" x="209" y="233" width="201" height="267"/>'
+        '<XCUIElementTypeStaticText value="冬日约会穿什么？从咖啡馆到散步的4套" visible="true" x="219" y="509" width="181" height="41"/>'
+        '<XCUIElementTypeStaticText value="4小时前" visible="true" x="248" y="573" width="109" height="15"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+
+    # Notification screenshot containing 3 distinct cards:
+    # Card 1 -> burgundy thumb (manual note); Card 2 -> pink coat thumb; Card 3 -> unknown thumb
+    noti_img = Image.new("RGB", (414, 896), (20, 20, 24))
+    sq_burg = burgundy_img.crop((0, 34, 200, 234)).resize((40, 41))
+    sq_pink = pink_img.crop((0, 34, 200, 234)).resize((40, 41))
+    sq_unk = unknown_img.crop((0, 34, 200, 234)).resize((40, 41))
+    noti_img.paste(sq_burg, (359, 108))
+    noti_img.paste(sq_pink, (359, 283))
+    noti_img.paste(sq_unk, (359, 433))
+    noti_buf = io.BytesIO()
+    noti_img.save(noti_buf, format="JPEG")
+    noti_bytes = noti_buf.getvalue()
+
+    noti_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="收到的评论和@" visible="true" x="151" y="56" width="112" height="20"/>'
+        '<XCUIElementTypeCell visible="true" x="0" y="88" width="414" height="176">'
+        '<XCUIElementTypeStaticText value="Mashimaro🐰" visible="true" x="65" y="109" width="93" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="132" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="酒红开衫" visible="true" x="65" y="157" width="279" height="17"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="220" width="25" height="16"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="108" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="263" width="414" height="151">'
+        '<XCUIElementTypeStaticText value="脑力训练营" visible="true" x="65" y="285" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="307" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="@点点\ufffc\ufffc 这套衣服有购买链接吗" visible="true" x="65" y="332" width="279" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="370" width="25" height="15"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="283" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="413" width="414" height="151">'
+        '<XCUIElementTypeStaticText value="路人小美" visible="true" x="65" y="435" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="457" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="颜色真好看" visible="true" x="65" y="482" width="200" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="520" width="25" height="15"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="433" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+
+    xml_cards = parse_comment_notifications([], source_xml=noti_xml)
+    assert [c.user_name for c in xml_cards] == ["Mashimaro🐰", "脑力训练营", "路人小美"]
+    assert xml_cards[1].comment_text == "@点点 这套衣服有购买链接吗"
+    assert xml_cards[0].thumb_box is not None
+
+    udid = "FAKE-PER-CARD-01"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="Test", alias="封面归因机", group_name="all", connection_type="usb"))
+        # Latest task is a DRAFT (must NOT steal comments from live published notes!)
+        db.add(
+            PublishTask(
+                device_udid=udid,
+                title="粉色大衣怎么搭",
+                mode="draft",
+                status="completed",
+                media_paths_json=json.dumps([str(pink_cover_path)]),
+            )
+        )
+        db.add(
+            PublishTask(
+                device_udid=udid,
+                title="一件烟蓝针织马甲",
+                mode="draft",
+                status="completed",
+                media_paths_json=json.dumps([str(draft_cover_path)]),
+            )
+        )
+        # Pre-existing already-replied records with legacy OCR drift
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("冬日约会穿什么？从咖啡馆到散步的4套"),
+                note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                user_name="Mashimaro &",
+                comment_hash=compute_comment_hash("Mashimaro &", "酒红开衫"),
+                comment_text="酒红开衫",
+                reply_text="已回复过",
+                status="sent",
+            )
+        )
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("粉色大衣怎么搭"),
+                note_title="粉色大衣怎么搭",
+                user_name="脑力训练营",
+                comment_hash=compute_comment_hash("脑力训练营", "@点点 ai这套衣服有购买链接吗"),
+                comment_text="@点点 ai这套衣服有购买链接吗",
+                reply_text="已回复过",
+                status="sent",
+            )
+        )
+        await db.commit()
+
+    class _CoverSyncDriver:
+        def __init__(self) -> None:
+            self.on_profile = False
+
+        async def screenshot_bytes(self) -> bytes:
+            return prof_buf.getvalue() if self.on_profile else noti_bytes
+
+        async def source_xml(self) -> str:
+            return prof_xml if self.on_profile else noti_xml
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            if not self.on_profile and x > 0.85 and y > 0.85:
+                self.on_profile = True
+            elif self.on_profile and 0.60 <= x <= 0.80 and y > 0.85:
+                self.on_profile = False
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return
+
+        async def launch_app(self, bundle_id: str) -> None:
+            return
+
+    drv = _CoverSyncDriver()
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8197,
+        mjpeg_port=9197,
+        wda_ready=True,
+        developer_mode=True,
+        driver=drv,  # type: ignore[arg-type]
+    )
+    orig_cover_dir = worker_mod.NOTE_COVER_DIR
+    worker_mod.NOTE_COVER_DIR = tmp_path / "note_covers"
+    orig_sleep = asyncio.sleep
+
+    async def fake_analyze(image_bytes: bytes, source_xml: str = "") -> ScreenPerception:
+        if "冬日约会穿什么" in source_xml:
+            return ScreenPerception(
+                scene="XHS_PROFILE",
+                blocks=[
+                    OCRBlock(text="消息", x=0.65, y=0.92, w=0.08, h=0.04),
+                    OCRBlock(text="我", x=0.86, y=0.92, w=0.08, h=0.04),
+                ],
+                full_text="笔记 | 日常 | 收藏",
+            )
+        return ScreenPerception(
+            scene="XHS_COMMENT_NOTIFICATIONS",
+            blocks=[
+                OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02),
+                OCRBlock(text="消息", x=0.65, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="我", x=0.86, y=0.92, w=0.08, h=0.04),
+            ],
+            full_text="收到的评论和@",
+        )
+
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        try:
+            w.harvest_profile_covers(prof_buf.getvalue(), prof_xml)
+            res = await w.sync_visible_comments(auto_navigate=False)
+            # Only the truly new card (路人小美) is inserted; Mashimaro & 脑力训练营 dedup without error
+            assert res["new_count"] == 1
+
+            async with isolated_db() as db:
+                all_rows = (
+                    await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == udid))
+                ).scalars().all()
+                titles = {r.user_name: r.note_title for r in all_rows}
+                assert len(all_rows) == 3
+                # Draft task '一件烟蓝针织马甲' received ZERO comments!
+                assert all("烟蓝" not in r.note_title for r in all_rows)
+                assert titles["路人小美"].startswith("未归类笔记 (")
+
+                # decide_reply dedups across OCR drift for both existing records
+                dev = await db.get(Device, udid)
+                d1 = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                    user_name="Mashimaro🐰",
+                    comment_text="酒红开衫",
+                    check_dedup=True,
+                )
+                d2 = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="粉色大衣怎么搭",
+                    user_name="脑力训练营",
+                    comment_text="@点点 这套衣服有购买链接吗",
+                    check_dedup=True,
+                )
+                assert d1.action == "skip" and d1.match_source == "dedup"
+                assert d2.action == "skip" and d2.match_source == "dedup"
+        finally:
+            worker_mod.NOTE_COVER_DIR = orig_cover_dir
+            device_manager.runtimes.pop(udid, None)
+            worker_registry.workers.pop(udid, None)
+
+
+
+@pytest.mark.asyncio
 async def test_reply_checks_current_screen_and_target_recipient(isolated_db, monkeypatch) -> None:
     import backend.automation.worker as worker_mod
     from backend.automation.ocr_perception import OCRBlock, ScreenPerception, find_note_comment_reply_xy
@@ -2602,6 +2884,570 @@ async def test_reply_checks_current_screen_and_target_recipient(isolated_db, mon
         finally:
             device_manager.runtimes.pop(udid, None)
             worker_registry.workers.pop(udid, None)
+
+
+@pytest.mark.asyncio
+async def test_per_card_cover_attribution_xml_parsing_and_canonical_dedup(
+    isolated_db, monkeypatch, tmp_path
+) -> None:
+    import io
+    import json
+    from PIL import Image, ImageDraw
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, parse_comment_notifications
+    from backend.automation.reply_engine import (
+        compute_comment_hash,
+        compute_note_fingerprint,
+        decide_reply,
+        records_refer_same_comment,
+    )
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import worker_registry
+    from backend.models.orm import Device, PublishTask, RepliedRecord
+
+    # 1. Pure canonical dedup & false-positive safety invariants
+    assert records_refer_same_comment("Mashimaro &", "酒红开衫", "Mashimaro🐰", "酒红开衫") is True
+    assert records_refer_same_comment("Mashimaro d", "酒红开衫", "Mashimaro🐰", "酒红开衫") is True
+    assert (
+        records_refer_same_comment(
+            "Mashimaro&", "买 您是想看酒红开衫怎么搭，还是想找同款…", "Mashimaro🐰", "买"
+        )
+        is True
+    )
+    assert (
+        records_refer_same_comment(
+            "IviaSIlllalo",
+            "买 您是想看酒红开衫怎么搭，还是想找同款⋯",
+            "Mashimaro&",
+            "买 您是想看酒红开衫怎么搭，还是想找同款…",
+        )
+        is True
+    )
+    assert (
+        records_refer_same_comment(
+            "脑力训练营", "@点点 ai这套衣服有购买链接吗", "脑力训练营", "@点点 这套衣服有购买链接吗"
+        )
+        is True
+    )
+    # Two different fans writing a short identical comment must NOT be collapsed into one
+    assert records_refer_same_comment("Alice", "酒红开衫", "Bob", "酒红开衫") is False
+
+    # 2. Build visually distinct cover images (blue draft, pink coat, manual burgundy, unknown green/yellow)
+    def make_patterned_cover(bg: tuple[int, int, int], accent: tuple[int, int, int], flip: bool = False) -> Image.Image:
+        im = Image.new("RGB", (200, 268), bg)
+        draw = ImageDraw.Draw(im)
+        if not flip:
+            draw.rectangle((15, 20, 95, 230), fill=accent)
+            draw.ellipse((115, 45, 185, 145), fill=(255, 255, 255))
+        else:
+            draw.ellipse((20, 30, 100, 130), fill=accent)
+            draw.rectangle((110, 40, 190, 240), fill=(30, 30, 45))
+        return im
+
+    draft_cover_path = tmp_path / "draft_vest.jpg"
+    pink_cover_path = tmp_path / "pink_coat.jpg"
+    make_patterned_cover((40, 75, 130), (220, 225, 240), flip=False).save(draft_cover_path)
+    pink_img = make_patterned_cover((235, 185, 195), (160, 70, 95), flip=True)
+    pink_img.save(pink_cover_path)
+    burgundy_img = make_patterned_cover((230, 215, 200), (130, 25, 45), flip=False)
+    unknown_img = make_patterned_cover((35, 140, 75), (245, 215, 40), flip=True)
+
+    # Profile screenshot containing only the manual published burgundy note (NOT in PublishTask)
+    prof_shot_img = Image.new("RGB", (414, 896), (18, 18, 22))
+    prof_shot_img.paste(burgundy_img.resize((201, 267)), (209, 233))
+    prof_buf = io.BytesIO()
+    prof_shot_img.save(prof_buf, format="JPEG")
+    prof_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeCell label="笔记" visible="true" x="209" y="233" width="201" height="367">'
+        '<XCUIElementTypeImage visible="true" x="209" y="233" width="201" height="267"/>'
+        '<XCUIElementTypeStaticText value="冬日约会穿什么？从咖啡馆到散步的4套" visible="true" x="219" y="509" width="181" height="41"/>'
+        '<XCUIElementTypeStaticText value="4小时前" visible="true" x="248" y="573" width="109" height="15"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+
+    # Notification screenshot containing 3 distinct cards:
+    # Card 1 -> burgundy thumb (manual note); Card 2 -> pink coat thumb; Card 3 -> unknown thumb
+    noti_img = Image.new("RGB", (414, 896), (20, 20, 24))
+    sq_burg = burgundy_img.crop((0, 34, 200, 234)).resize((40, 41))
+    sq_pink = pink_img.crop((0, 34, 200, 234)).resize((40, 41))
+    sq_unk = unknown_img.crop((0, 34, 200, 234)).resize((40, 41))
+    noti_img.paste(sq_burg, (359, 108))
+    noti_img.paste(sq_pink, (359, 283))
+    noti_img.paste(sq_unk, (359, 433))
+    noti_buf = io.BytesIO()
+    noti_img.save(noti_buf, format="JPEG")
+    noti_bytes = noti_buf.getvalue()
+
+    noti_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="收到的评论和@" visible="true" x="151" y="56" width="112" height="20"/>'
+        '<XCUIElementTypeCell visible="true" x="0" y="88" width="414" height="176">'
+        '<XCUIElementTypeStaticText value="Mashimaro🐰" visible="true" x="65" y="109" width="93" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="132" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="酒红开衫" visible="true" x="65" y="157" width="279" height="17"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="220" width="25" height="16"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="108" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="263" width="414" height="151">'
+        '<XCUIElementTypeStaticText value="脑力训练营" visible="true" x="65" y="285" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="307" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="@点点\ufffc\ufffc 这套衣服有购买链接吗" visible="true" x="65" y="332" width="279" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="370" width="25" height="15"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="283" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="413" width="414" height="151">'
+        '<XCUIElementTypeStaticText value="路人小美" visible="true" x="65" y="435" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="457" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="颜色真好看" visible="true" x="65" y="482" width="200" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="520" width="25" height="15"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="433" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+
+    xml_cards = parse_comment_notifications([], source_xml=noti_xml)
+    assert [c.user_name for c in xml_cards] == ["Mashimaro🐰", "脑力训练营", "路人小美"]
+    assert xml_cards[1].comment_text == "@点点 这套衣服有购买链接吗"
+    assert xml_cards[0].thumb_box is not None
+
+    udid = "FAKE-PER-CARD-01"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="Test", alias="封面归因机", group_name="all", connection_type="usb"))
+        # Latest task is a DRAFT (must NOT steal comments from live published notes!)
+        db.add(
+            PublishTask(
+                device_udid=udid,
+                title="粉色大衣怎么搭",
+                mode="draft",
+                status="completed",
+                media_paths_json=json.dumps([str(pink_cover_path)]),
+            )
+        )
+        db.add(
+            PublishTask(
+                device_udid=udid,
+                title="一件烟蓝针织马甲",
+                mode="draft",
+                status="completed",
+                media_paths_json=json.dumps([str(draft_cover_path)]),
+            )
+        )
+        # Pre-existing already-replied records with legacy OCR drift
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("冬日约会穿什么？从咖啡馆到散步的4套"),
+                note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                user_name="Mashimaro &",
+                comment_hash=compute_comment_hash("Mashimaro &", "酒红开衫"),
+                comment_text="酒红开衫",
+                reply_text="已回复过",
+                status="sent",
+            )
+        )
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("粉色大衣怎么搭"),
+                note_title="粉色大衣怎么搭",
+                user_name="脑力训练营",
+                comment_hash=compute_comment_hash("脑力训练营", "@点点 ai这套衣服有购买链接吗"),
+                comment_text="@点点 ai这套衣服有购买链接吗",
+                reply_text="已回复过",
+                status="sent",
+            )
+        )
+        await db.commit()
+
+    class _CoverSyncDriver:
+        def __init__(self) -> None:
+            self.on_profile = False
+
+        async def screenshot_bytes(self) -> bytes:
+            return prof_buf.getvalue() if self.on_profile else noti_bytes
+
+        async def source_xml(self) -> str:
+            return prof_xml if self.on_profile else noti_xml
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            if not self.on_profile and x > 0.85 and y > 0.85:
+                self.on_profile = True
+            elif self.on_profile and 0.60 <= x <= 0.80 and y > 0.85:
+                self.on_profile = False
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return
+
+        async def launch_app(self, bundle_id: str) -> None:
+            return
+
+    drv = _CoverSyncDriver()
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8197,
+        mjpeg_port=9197,
+        wda_ready=True,
+        developer_mode=True,
+        driver=drv,  # type: ignore[arg-type]
+    )
+    orig_cover_dir = worker_mod.NOTE_COVER_DIR
+    worker_mod.NOTE_COVER_DIR = tmp_path / "note_covers"
+    orig_sleep = asyncio.sleep
+
+    async def fake_analyze(image_bytes: bytes, source_xml: str = "") -> ScreenPerception:
+        if "冬日约会穿什么" in source_xml:
+            return ScreenPerception(
+                scene="XHS_PROFILE",
+                blocks=[
+                    OCRBlock(text="消息", x=0.65, y=0.92, w=0.08, h=0.04),
+                    OCRBlock(text="我", x=0.86, y=0.92, w=0.08, h=0.04),
+                ],
+                full_text="笔记 | 日常 | 收藏",
+            )
+        return ScreenPerception(
+            scene="XHS_COMMENT_NOTIFICATIONS",
+            blocks=[
+                OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02),
+                OCRBlock(text="消息", x=0.65, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="我", x=0.86, y=0.92, w=0.08, h=0.04),
+            ],
+            full_text="收到的评论和@",
+        )
+
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        try:
+            w.harvest_profile_covers(prof_buf.getvalue(), prof_xml)
+            res = await w.sync_visible_comments(auto_navigate=False)
+            # Only the truly new card (路人小美) is inserted; Mashimaro & 脑力训练营 dedup without error
+            assert res["new_count"] == 1
+
+            async with isolated_db() as db:
+                all_rows = (
+                    await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == udid))
+                ).scalars().all()
+                titles = {r.user_name: r.note_title for r in all_rows}
+                assert len(all_rows) == 3
+                # Draft task '一件烟蓝针织马甲' received ZERO comments!
+                assert all("烟蓝" not in r.note_title for r in all_rows)
+                assert titles["路人小美"].startswith("未归类笔记 (")
+
+                # decide_reply dedups across OCR drift for both existing records
+                dev = await db.get(Device, udid)
+                d1 = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                    user_name="Mashimaro🐰",
+                    comment_text="酒红开衫",
+                    check_dedup=True,
+                )
+                d2 = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="粉色大衣怎么搭",
+                    user_name="脑力训练营",
+                    comment_text="@点点 这套衣服有购买链接吗",
+                    check_dedup=True,
+                )
+                assert d1.action == "skip" and d1.match_source == "dedup"
+                assert d2.action == "skip" and d2.match_source == "dedup"
+        finally:
+            worker_mod.NOTE_COVER_DIR = orig_cover_dir
+            device_manager.runtimes.pop(udid, None)
+            worker_registry.workers.pop(udid, None)
+
+
+@pytest.mark.asyncio
+async def test_per_card_cover_attribution_xml_parsing_and_canonical_dedup(
+    isolated_db, monkeypatch, tmp_path
+) -> None:
+    import io
+    import json
+    from PIL import Image, ImageDraw
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, parse_comment_notifications
+    from backend.automation.reply_engine import (
+        compute_comment_hash,
+        compute_note_fingerprint,
+        decide_reply,
+        records_refer_same_comment,
+    )
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import worker_registry
+    from backend.models.orm import Device, PublishTask, RepliedRecord
+
+    # 1. Pure canonical dedup & false-positive safety invariants
+    assert records_refer_same_comment("Mashimaro &", "酒红开衫", "Mashimaro🐰", "酒红开衫") is True
+    assert records_refer_same_comment("Mashimaro d", "酒红开衫", "Mashimaro🐰", "酒红开衫") is True
+    assert (
+        records_refer_same_comment(
+            "Mashimaro&", "买 您是想看酒红开衫怎么搭，还是想找同款…", "Mashimaro🐰", "买"
+        )
+        is True
+    )
+    assert (
+        records_refer_same_comment(
+            "IviaSIlllalo",
+            "买 您是想看酒红开衫怎么搭，还是想找同款⋯",
+            "Mashimaro&",
+            "买 您是想看酒红开衫怎么搭，还是想找同款…",
+        )
+        is True
+    )
+    assert (
+        records_refer_same_comment(
+            "脑力训练营", "@点点 ai这套衣服有购买链接吗", "脑力训练营", "@点点 这套衣服有购买链接吗"
+        )
+        is True
+    )
+    # Two different fans writing a short identical comment must NOT be collapsed into one
+    assert records_refer_same_comment("Alice", "酒红开衫", "Bob", "酒红开衫") is False
+
+    # 2. Build visually distinct cover images (blue draft, pink coat, manual burgundy, unknown green/yellow)
+    def make_patterned_cover(bg: tuple[int, int, int], accent: tuple[int, int, int], flip: bool = False) -> Image.Image:
+        im = Image.new("RGB", (200, 268), bg)
+        draw = ImageDraw.Draw(im)
+        if not flip:
+            draw.rectangle((15, 20, 95, 230), fill=accent)
+            draw.ellipse((115, 45, 185, 145), fill=(255, 255, 255))
+        else:
+            draw.ellipse((20, 30, 100, 130), fill=accent)
+            draw.rectangle((110, 40, 190, 240), fill=(30, 30, 45))
+        return im
+
+    draft_cover_path = tmp_path / "draft_vest.jpg"
+    pink_cover_path = tmp_path / "pink_coat.jpg"
+    make_patterned_cover((40, 75, 130), (220, 225, 240), flip=False).save(draft_cover_path)
+    pink_img = make_patterned_cover((235, 185, 195), (160, 70, 95), flip=True)
+    pink_img.save(pink_cover_path)
+    burgundy_img = make_patterned_cover((230, 215, 200), (130, 25, 45), flip=False)
+    unknown_img = make_patterned_cover((35, 140, 75), (245, 215, 40), flip=True)
+
+    # Profile screenshot containing only the manual published burgundy note (NOT in PublishTask)
+    prof_shot_img = Image.new("RGB", (414, 896), (18, 18, 22))
+    prof_shot_img.paste(burgundy_img.resize((201, 267)), (209, 233))
+    prof_buf = io.BytesIO()
+    prof_shot_img.save(prof_buf, format="JPEG")
+    prof_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeCell label="笔记" visible="true" x="209" y="233" width="201" height="367">'
+        '<XCUIElementTypeImage visible="true" x="209" y="233" width="201" height="267"/>'
+        '<XCUIElementTypeStaticText value="冬日约会穿什么？从咖啡馆到散步的4套" visible="true" x="219" y="509" width="181" height="41"/>'
+        '<XCUIElementTypeStaticText value="4小时前" visible="true" x="248" y="573" width="109" height="15"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+
+    # Notification screenshot containing 3 distinct cards:
+    # Card 1 -> burgundy thumb (manual note); Card 2 -> pink coat thumb; Card 3 -> unknown thumb
+    noti_img = Image.new("RGB", (414, 896), (20, 20, 24))
+    sq_burg = burgundy_img.crop((0, 34, 200, 234)).resize((40, 41))
+    sq_pink = pink_img.crop((0, 34, 200, 234)).resize((40, 41))
+    sq_unk = unknown_img.crop((0, 34, 200, 234)).resize((40, 41))
+    noti_img.paste(sq_burg, (359, 108))
+    noti_img.paste(sq_pink, (359, 283))
+    noti_img.paste(sq_unk, (359, 433))
+    noti_buf = io.BytesIO()
+    noti_img.save(noti_buf, format="JPEG")
+    noti_bytes = noti_buf.getvalue()
+
+    noti_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="收到的评论和@" visible="true" x="151" y="56" width="112" height="20"/>'
+        '<XCUIElementTypeCell visible="true" x="0" y="88" width="414" height="176">'
+        '<XCUIElementTypeStaticText value="Mashimaro🐰" visible="true" x="65" y="109" width="93" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="132" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="酒红开衫" visible="true" x="65" y="157" width="279" height="17"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="220" width="25" height="16"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="108" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="263" width="414" height="151">'
+        '<XCUIElementTypeStaticText value="脑力训练营" visible="true" x="65" y="285" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="307" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="@点点\ufffc\ufffc 这套衣服有购买链接吗" visible="true" x="65" y="332" width="279" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="370" width="25" height="15"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="283" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="413" width="414" height="151">'
+        '<XCUIElementTypeStaticText value="路人小美" visible="true" x="65" y="435" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="457" width="84" height="18"/>'
+        '<XCUIElementTypeTextView value="颜色真好看" visible="true" x="65" y="482" width="200" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="520" width="25" height="15"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="433" width="40" height="41"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+
+    xml_cards = parse_comment_notifications([], source_xml=noti_xml)
+    assert [c.user_name for c in xml_cards] == ["Mashimaro🐰", "脑力训练营", "路人小美"]
+    assert xml_cards[1].comment_text == "@点点 这套衣服有购买链接吗"
+    assert xml_cards[0].thumb_box is not None
+
+    udid = "FAKE-PER-CARD-01"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="Test", alias="封面归因机", group_name="all", connection_type="usb"))
+        # Latest task is a DRAFT (must NOT steal comments from live published notes!)
+        db.add(
+            PublishTask(
+                device_udid=udid,
+                title="粉色大衣怎么搭",
+                mode="draft",
+                status="completed",
+                media_paths_json=json.dumps([str(pink_cover_path)]),
+            )
+        )
+        db.add(
+            PublishTask(
+                device_udid=udid,
+                title="一件烟蓝针织马甲",
+                mode="draft",
+                status="completed",
+                media_paths_json=json.dumps([str(draft_cover_path)]),
+            )
+        )
+        # Pre-existing already-replied records with legacy OCR drift
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("冬日约会穿什么？从咖啡馆到散步的4套"),
+                note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                user_name="Mashimaro &",
+                comment_hash=compute_comment_hash("Mashimaro &", "酒红开衫"),
+                comment_text="酒红开衫",
+                reply_text="已回复过",
+                status="sent",
+            )
+        )
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("粉色大衣怎么搭"),
+                note_title="粉色大衣怎么搭",
+                user_name="脑力训练营",
+                comment_hash=compute_comment_hash("脑力训练营", "@点点 ai这套衣服有购买链接吗"),
+                comment_text="@点点 ai这套衣服有购买链接吗",
+                reply_text="已回复过",
+                status="sent",
+            )
+        )
+        await db.commit()
+
+    class _CoverSyncDriver:
+        def __init__(self) -> None:
+            self.on_profile = False
+
+        async def screenshot_bytes(self) -> bytes:
+            return prof_buf.getvalue() if self.on_profile else noti_bytes
+
+        async def source_xml(self) -> str:
+            return prof_xml if self.on_profile else noti_xml
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            if not self.on_profile and x > 0.85 and y > 0.85:
+                self.on_profile = True
+            elif self.on_profile and 0.60 <= x <= 0.80 and y > 0.85:
+                self.on_profile = False
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return
+
+        async def launch_app(self, bundle_id: str) -> None:
+            return
+
+    drv = _CoverSyncDriver()
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8197,
+        mjpeg_port=9197,
+        wda_ready=True,
+        developer_mode=True,
+        driver=drv,  # type: ignore[arg-type]
+    )
+    orig_cover_dir = worker_mod.NOTE_COVER_DIR
+    worker_mod.NOTE_COVER_DIR = tmp_path / "note_covers"
+    orig_sleep = asyncio.sleep
+
+    async def fake_analyze(image_bytes: bytes, source_xml: str = "") -> ScreenPerception:
+        if "冬日约会穿什么" in source_xml:
+            return ScreenPerception(
+                scene="XHS_PROFILE",
+                blocks=[
+                    OCRBlock(text="消息", x=0.65, y=0.92, w=0.08, h=0.04),
+                    OCRBlock(text="我", x=0.86, y=0.92, w=0.08, h=0.04),
+                ],
+                full_text="笔记 | 日常 | 收藏",
+            )
+        return ScreenPerception(
+            scene="XHS_COMMENT_NOTIFICATIONS",
+            blocks=[
+                OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02),
+                OCRBlock(text="消息", x=0.65, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="我", x=0.86, y=0.92, w=0.08, h=0.04),
+            ],
+            full_text="收到的评论和@",
+        )
+
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        try:
+            w.harvest_profile_covers(prof_buf.getvalue(), prof_xml)
+            res = await w.sync_visible_comments(auto_navigate=False)
+            # Only the truly new card (路人小美) is inserted; Mashimaro & 脑力训练营 dedup without error
+            assert res["new_count"] == 1
+
+            async with isolated_db() as db:
+                all_rows = (
+                    await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == udid))
+                ).scalars().all()
+                titles = {r.user_name: r.note_title for r in all_rows}
+                assert len(all_rows) == 3
+                # Draft task '一件烟蓝针织马甲' received ZERO comments!
+                assert all("烟蓝" not in r.note_title for r in all_rows)
+                assert titles["路人小美"].startswith("未归类笔记 (")
+
+                # decide_reply dedups across OCR drift for both existing records
+                dev = await db.get(Device, udid)
+                d1 = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                    user_name="Mashimaro🐰",
+                    comment_text="酒红开衫",
+                    check_dedup=True,
+                )
+                d2 = await decide_reply(
+                    db,
+                    device=dev,
+                    channel="comment",
+                    note_title="粉色大衣怎么搭",
+                    user_name="脑力训练营",
+                    comment_text="@点点 这套衣服有购买链接吗",
+                    check_dedup=True,
+                )
+                assert d1.action == "skip" and d1.match_source == "dedup"
+                assert d2.action == "skip" and d2.match_source == "dedup"
+        finally:
+            worker_mod.NOTE_COVER_DIR = orig_cover_dir
+            device_manager.runtimes.pop(udid, None)
+            worker_registry.workers.pop(udid, None)
+
+
 
 
 

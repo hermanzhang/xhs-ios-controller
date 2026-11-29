@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.automation.ocr_perception import compact_match_text, users_match
 from backend.config import DEFAULT_SPINTAX_VARS, SCREENSHOT_DIR
 from backend.models.orm import (
     AppSetting,
@@ -96,6 +97,43 @@ def compute_comment_hash(user_name: str, comment_text: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+def canonical_comment_key(comment_text: str) -> str:
+    """Normalize OCR/XML comment text across ellipsis, '@点点 ai' spacing, and emoji/symbol drift."""
+    s = (comment_text or "").replace("\ufffc", " ").replace("…", " ").replace("⋯", " ").strip()
+    s = re.sub(r"@点点\s*(?:ai)?", "@点点", s, flags=re.IGNORECASE)
+    return compact_match_text(s)
+
+
+def records_refer_same_comment(
+    u1: str, c1: str, u2: str, c2: str, existing_reply: str = ""
+) -> bool:
+    """Check whether two scanned records describe the same notification comment despite OCR drift."""
+    nc1 = canonical_comment_key(c1)
+    nc2 = canonical_comment_key(c2)
+    if not nc1 or not nc2:
+        return False
+
+    u_match = users_match(u1, u2)
+    # Exact canonical comment match
+    if nc1 == nc2:
+        # Short comments (e.g. '酒红开衫') still require compatible user; long unique strings tolerate severe OCR user corruption
+        return u_match or len(nc1) >= 12
+
+    # Quoted reply vs parent+quote concatenation (e.g. XML '买' vs OCR '买 您是想看酒红开衫...')
+    longer, shorter = (nc1, nc2) if len(nc1) >= len(nc2) else (nc2, nc1)
+    if shorter and longer.startswith(shorter):
+        rem = longer[len(shorter) :]
+        norm_reply = canonical_comment_key(existing_reply)
+        if u_match and rem:
+            if norm_reply and (rem[:6] in norm_reply or norm_reply[:6] in rem):
+                return True
+            if len(rem) >= 6:
+                return True
+        if len(shorter) >= 12:
+            return True
+    return False
+
+
 def compute_note_fingerprint(note_title: str) -> str:
     normalized = (note_title or "default_note").strip()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]
@@ -179,17 +217,27 @@ async def decide_reply(
     comment_hash = compute_comment_hash(user_name, comment_text)
 
     if check_dedup:
-        dup = (
+        note_rows = (
             await db.execute(
                 select(RepliedRecord).where(
                     RepliedRecord.device_udid == device.udid,
                     RepliedRecord.channel == channel,
                     RepliedRecord.note_fingerprint == note_fp,
-                    RepliedRecord.comment_hash == comment_hash,
-                    RepliedRecord.status != "pending",
                 )
             )
-        ).scalars().first()
+        ).scalars().all()
+        dup = next(
+            (
+                r
+                for r in note_rows
+                if r.status != "pending"
+                and (
+                    r.comment_hash == comment_hash
+                    or records_refer_same_comment(r.user_name, r.comment_text, user_name, comment_text, r.reply_text)
+                )
+            ),
+            None,
+        )
         if dup is not None:
             return ReplyDecision(
                 action="skip",
@@ -200,17 +248,9 @@ async def decide_reply(
             )
 
         if channel == "comment" and user_name:
-            user_replies_count = (
-                await db.execute(
-                    select(func.count(RepliedRecord.id)).where(
-                        RepliedRecord.device_udid == device.udid,
-                        RepliedRecord.channel == "comment",
-                        RepliedRecord.note_fingerprint == note_fp,
-                        RepliedRecord.user_name == user_name,
-                        RepliedRecord.status == "sent",
-                    )
-                )
-            ).scalar_one()
+            user_replies_count = sum(
+                1 for r in note_rows if r.status == "sent" and users_match(r.user_name, user_name)
+            )
             if user_replies_count >= setting.single_user_per_note_limit:
                 return ReplyDecision(
                     action="needs_human",
