@@ -3453,3 +3453,333 @@ async def test_per_card_cover_attribution_xml_parsing_and_canonical_dedup(
 
 
 
+
+
+def test_reply_ui_ignores_cell_textview_and_parses_colon_target() -> None:
+    from backend.automation.ocr_perception import (
+        OCRBlock,
+        find_xml_menu_button,
+        parse_xml_reply_ui,
+        parse_xml_search_ui,
+    )
+    from backend.automation.worker import _reply_text_entered
+
+    open_xml = (
+        '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="90" width="414" height="806">'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="740" width="414" height="120" enabled="true" visible="true">'
+        '<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="这篇笔记没有直接附带购买链接，喜欢的话可以在评论区留言" enabled="true" visible="true" x="74" y="781" width="320" height="44"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeTable>'
+        '<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="" enabled="true" visible="true" x="24" y="411" width="366" height="40">'
+        '<XCUIElementTypeStaticText value="回复 雅:" enabled="true" visible="true" x="29" y="411" width="120" height="17"/>'
+        '</XCUIElementTypeTextView>'
+        '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="344" y="470" width="58" height="32"/>'
+        '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243"/>'
+        '</XCUIElementTypeApplication>'
+    )
+    ui_open = parse_xml_reply_ui(open_xml)
+    assert ui_open["reply_target"] == "雅"
+    assert ui_open["input_box"] is not None
+    assert ui_open["input_box"][2] == ""
+    assert ui_open["send_btn"] is not None
+    assert ui_open["keyboard_top"] is not None
+
+    collapsed_xml = (
+        '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="90" width="414" height="806">'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="740" width="414" height="120" enabled="true" visible="true">'
+        '<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="这篇笔记没有直接附带购买链接，喜欢的话可以在评论区留言" enabled="true" visible="true" x="74" y="781" width="320" height="44"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeTable>'
+        '</XCUIElementTypeApplication>'
+    )
+    ui_collapsed = parse_xml_reply_ui(collapsed_xml)
+    assert ui_collapsed["keyboard_top"] is None
+    assert ui_collapsed["input_box"] is None
+    assert ui_collapsed["send_btn"] is None
+
+    reply_text = "🙏🏻谢谢您喜欢这件燕麦短大衣，我平时在这里分享搭配，这件我这边没有卖～"
+    unrelated_blocks = [
+        OCRBlock(text="燕麦短大衣是哪家的？", x=0.18, y=0.35, w=0.40, h=0.02),
+        OCRBlock(text="这篇笔记没有直接附带购买链接", x=0.18, y=0.87, w=0.60, h=0.03),
+    ]
+    assert _reply_text_entered(reply_text, unrelated_blocks, collapsed_xml) is False
+
+    entered_xml = open_xml.replace('value=""', f'value="{reply_text}"')
+    assert _reply_text_entered(reply_text, unrelated_blocks, entered_xml) is True
+
+    wrong_draft_xml = open_xml.replace('value=""', 'value="别人草稿内容完全不一样"')
+    assert _reply_text_entered(reply_text, unrelated_blocks, wrong_draft_xml) is False
+
+    search_xml = (
+        '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeSearchField type="XCUIElementTypeSearchField" value="燕麦大衣" placeholderValue="大家都在搜" enabled="true" visible="true" x="42" y="54" width="286" height="34"/>'
+        '<XCUIElementTypeButton name="clear" label="清除" enabled="true" visible="true" x="304" y="60" width="20" height="20"/>'
+        '<XCUIElementTypeButton name="取消" label="取消" enabled="true" visible="true" x="348" y="54" width="52" height="34"/>'
+        '<XCUIElementTypeMenuItem name="全选" label="全选" enabled="true" visible="true" x="40" y="18" width="54" height="32"/>'
+        '<XCUIElementTypeMenuItem name="拷贝" label="拷贝" enabled="true" visible="true" x="98" y="18" width="54" height="32"/>'
+        '</XCUIElementTypeApplication>'
+    )
+    sui = parse_xml_search_ui(search_xml)
+    assert sui["search_input"] is not None and sui["search_input"][2] == "燕麦大衣"
+    assert sui["clear_btn"] is not None
+    assert sui["cancel_btn"] is not None
+    assert find_xml_menu_button(search_xml, ("全选",)) is not None
+    assert find_xml_menu_button(search_xml, ("拷贝",)) is not None
+
+
+@pytest.mark.asyncio
+async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
+    isolated_db, monkeypatch
+) -> None:
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import worker_registry
+    from backend.models.orm import Device, RepliedRecord
+
+    udid = "FAKE-SEARCH-COPY-01"
+    target_reply = "🙏🏻谢谢您喜欢这件燕麦短大衣，我平时在这里分享搭配，这件我这边没有卖～"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="Test iPhone", alias="粘贴恢复测试机", group_name="all", connection_type="usb"))
+        rec = RepliedRecord(
+            device_udid=udid,
+            channel="comment",
+            note_fingerprint="note-fp-ya",
+            note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+            user_name="雅",
+            comment_hash="hash-ya-01",
+            comment_text="燕麦短大衣是哪家的？",
+            intent_type="PENDING",
+            reply_text=target_reply,
+            match_source="sync",
+            status="failed",
+            fail_reason="未识别到输入框旁「发送」按钮，未能发出回复",
+        )
+        db.add(rec)
+        await db.commit()
+        await db.refresh(rec)
+
+    class _CollapseThenPasteDriver:
+        def __init__(self) -> None:
+            self.screen = "notifications"  # notifications | messages | home | search
+            self.reply_modal_open = False
+            self.reply_text = ""
+            self.search_text = "旧搜索词"
+            self.search_menu = ""  # "" | select_all | copy
+            self.reply_menu = ""   # "" | paste
+            self.clipboard = ""
+            self.sent_texts: list[str] = []
+            self.break_paste = False
+            self.paste_invoked = 0
+
+        async def screenshot_bytes(self) -> bytes:
+            return b"fake-jpeg"
+
+        async def source_xml(self) -> str:
+            if self.screen == "notifications":
+                cell_xml = (
+                    '<XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="90" width="414" height="806">'
+                    '<XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="88" width="414" height="176" enabled="true" visible="true">'
+                    '<XCUIElementTypeStaticText value="雅" enabled="true" visible="true" x="65" y="109" width="93" height="18"/>'
+                    '<XCUIElementTypeStaticText value="评论了你的笔记" enabled="true" visible="true" x="65" y="132" width="84" height="18"/>'
+                    '<XCUIElementTypeTextView value="燕麦短大衣是哪家的？" enabled="true" visible="true" x="65" y="157" width="279" height="17"/>'
+                    '<XCUIElementTypeStaticText value="回复" enabled="true" visible="true" x="93" y="220" width="25" height="16"/>'
+                    '<XCUIElementTypeImage enabled="true" visible="true" x="359" y="108" width="40" height="41"/>'
+                    '</XCUIElementTypeCell>'
+                    '<XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="740" width="414" height="120" enabled="true" visible="true">'
+                    '<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="这篇笔记没有直接附带购买链接" enabled="true" visible="true" x="74" y="781" width="320" height="44"/>'
+                    '</XCUIElementTypeCell>'
+                    '</XCUIElementTypeTable>'
+                )
+                modal_xml = ""
+                if self.reply_modal_open:
+                    menu_xml = ""
+                    if self.reply_menu == "paste":
+                        menu_xml = '<XCUIElementTypeMenuItem name="粘贴" label="粘贴" enabled="true" visible="true" x="20" y="362" width="56" height="43"/>'
+                    modal_xml = (
+                        f'<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="{self.reply_text}" enabled="true" visible="true" x="24" y="411" width="366" height="40">'
+                        '<XCUIElementTypeStaticText value="回复 雅:" enabled="true" visible="true" x="29" y="411" width="120" height="17"/>'
+                        '</XCUIElementTypeTextView>'
+                        '<XCUIElementTypeButton name="发送" label="发送" enabled="true" visible="true" x="344" y="470" width="58" height="32"/>'
+                        f'{menu_xml}'
+                        '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243"/>'
+                    )
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeButton name="返回" label="返回" enabled="true" visible="true" x="16" y="59" width="26" height="26"/>'
+                    f'{cell_xml}{modal_xml}'
+                    '</XCUIElementTypeApplication>'
+                )
+            if self.screen == "home":
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeButton name="搜索" label="搜索" enabled="true" visible="true" x="364" y="54" width="36" height="32"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            if self.screen == "search":
+                clr_xml = (
+                    '<XCUIElementTypeButton name="clear" label="清除" enabled="true" visible="true" x="304" y="60" width="20" height="20"/>'
+                    if self.search_text
+                    else ""
+                )
+                menu_xml = ""
+                if self.search_menu == "select_all":
+                    menu_xml = '<XCUIElementTypeMenuItem name="全选" label="全选" enabled="true" visible="true" x="60" y="120" width="54" height="32"/>'
+                elif self.search_menu == "copy":
+                    menu_xml = '<XCUIElementTypeMenuItem name="拷贝" label="拷贝" enabled="true" visible="true" x="120" y="120" width="54" height="32"/>'
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    f'<XCUIElementTypeTextField type="XCUIElementTypeTextField" value="{self.search_text}" enabled="true" visible="true" x="42" y="54" width="286" height="34"/>'
+                    f'{clr_xml}'
+                    '<XCUIElementTypeButton name="取消" label="取消" enabled="true" visible="true" x="348" y="54" width="52" height="34"/>'
+                    f'{menu_xml}'
+                    '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            return '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896"></XCUIElementTypeApplication>'
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            if self.screen == "notifications":
+                if self.reply_modal_open:
+                    if self.reply_menu == "paste" and 0.04 <= x <= 0.22 and 0.39 <= y <= 0.46:
+                        self.reply_text = self.clipboard
+                        self.reply_menu = ""
+                        self.paste_invoked += 1
+                        return
+                    if 0.85 <= x <= 0.96 and 0.50 <= y <= 0.58 and self.reply_text:
+                        self.sent_texts.append(self.reply_text)
+                        self.reply_modal_open = False
+                        self.reply_text = ""
+                        self.reply_menu = ""
+                        return
+                    if 0.15 <= x <= 0.85 and 0.43 <= y <= 0.52:
+                        if not self.break_paste:
+                            self.reply_menu = "paste"
+                        return
+                    self.reply_modal_open = False
+                    return
+                if x < 0.15 and y < 0.14:
+                    self.screen = "messages"
+                    return
+                if 0.15 <= x <= 0.35 and 0.22 <= y <= 0.29:
+                    self.reply_modal_open = True
+                    return
+            elif self.screen == "messages":
+                if y > 0.85 and x < 0.25:
+                    self.screen = "home"
+                    return
+                if 0.65 <= x <= 0.95 and 0.18 <= y <= 0.30:
+                    self.screen = "notifications"
+                    return
+            elif self.screen == "home":
+                if y < 0.16 and x > 0.80:
+                    self.screen = "search"
+                    self.search_menu = ""
+                    return
+                if y > 0.85 and 0.55 <= x <= 0.84:
+                    self.screen = "messages"
+                    return
+            elif self.screen == "search":
+                if self.search_menu == "select_all" and 0.12 <= x <= 0.30 and 0.12 <= y <= 0.19:
+                    self.search_menu = "copy"
+                    return
+                if self.search_menu == "copy" and 0.26 <= x <= 0.45 and 0.12 <= y <= 0.19:
+                    self.clipboard = self.search_text
+                    self.search_menu = ""
+                    return
+                if x >= 0.84 and y <= 0.18:
+                    self.screen = "home"
+                    self.search_menu = ""
+                    return
+                if 0.68 <= x <= 0.83 and 0.04 <= y <= 0.12:
+                    self.search_text = ""
+                    self.search_menu = ""
+                    return
+                if 0.08 <= x <= 0.70 and 0.04 <= y <= 0.12 and self.search_text:
+                    self.search_menu = "select_all"
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return
+
+        async def input_text(self, text: str, submit: bool = False, **kwargs) -> None:
+            # Real XHS quirk: /wda/keys in reply modal collapses it, while /wda/keys in Search Bar works cleanly!
+            if self.screen == "search":
+                self.search_text = text
+            elif self.reply_modal_open:
+                self.reply_modal_open = False
+                self.reply_text = ""
+
+        async def launch_app(self, bundle_id: str) -> None:
+            return
+
+    sim = _CollapseThenPasteDriver()
+    orig_sleep = asyncio.sleep
+
+    async def fake_analyze(image_bytes: bytes, source_xml: str = "") -> ScreenPerception:
+        if sim.screen == "notifications":
+            blocks = [
+                OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02),
+                OCRBlock(text="雅", x=0.18, y=0.15, w=0.10, h=0.02),
+                OCRBlock(text="燕麦短大衣是哪家的？", x=0.18, y=0.20, w=0.45, h=0.02),
+                OCRBlock(text="这篇笔记没有直接附带购买链接", x=0.18, y=0.87, w=0.60, h=0.03),
+            ]
+            if sim.reply_modal_open:
+                blocks.append(OCRBlock(text="发送", x=0.84, y=0.53, w=0.10, h=0.02))
+            return ScreenPerception(scene="XHS_COMMENT_NOTIFICATIONS", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+        if sim.screen == "messages":
+            blocks = [
+                OCRBlock(text="消息", x=0.45, y=0.06, w=0.10, h=0.02),
+                OCRBlock(text="评论和@", x=0.78, y=0.22, w=0.14, h=0.03),
+                OCRBlock(text="首页", x=0.10, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="消息", x=0.68, y=0.92, w=0.08, h=0.04),
+            ]
+            return ScreenPerception(scene="XHS_MESSAGES_LIST", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+        if sim.screen == "home":
+            blocks = [
+                OCRBlock(text="发现", x=0.45, y=0.06, w=0.10, h=0.02),
+                OCRBlock(text="搜索", x=0.88, y=0.06, w=0.08, h=0.02),
+                OCRBlock(text="首页", x=0.10, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="消息", x=0.68, y=0.92, w=0.08, h=0.04),
+            ]
+            return ScreenPerception(scene="XHS_HOME_FEED", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+        blocks = [
+            OCRBlock(text="取消", x=0.86, y=0.06, w=0.08, h=0.02),
+        ]
+        return ScreenPerception(scene="XHS_SEARCH_RESULTS", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8199,
+        mjpeg_port=9199,
+        wda_ready=True,
+        developer_mode=True,
+        driver=sim,  # type: ignore[arg-type]
+    )
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        try:
+            # First ensure fail-loud when paste menu fails to appear after recovery
+            sim.break_paste = True
+            ok_fail, msg_fail = await w.send_manual_reply_on_phone(rec, target_reply)
+            assert ok_fail is False
+            assert "粘贴" in msg_fail
+            assert sim.sent_texts == []
+
+            # Now allow native Paste -> collapses /wda/keys -> copies in Search Bar -> reopens -> pastes -> sends!
+            sim.break_paste = False
+            sim.screen = "notifications"
+            sim.reply_modal_open = False
+            ok_pass, msg_pass = await w.send_manual_reply_on_phone(rec, target_reply)
+            assert ok_pass is True, msg_pass
+            assert sim.clipboard == target_reply
+            assert sim.paste_invoked == 1
+            assert sim.sent_texts == [target_reply]
+            assert sim.screen == "notifications"
+        finally:
+            device_manager.runtimes.pop(udid, None)
+            worker_registry.workers.pop(udid, None)

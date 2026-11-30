@@ -616,6 +616,49 @@ def find_note_comment_reply_xy(
     return None
 
 
+_REPLY_TARGET_PLACEHOLDER_RE = re.compile(
+    r"^\s*回复\s*(?:@([^\s:：][^:：]*)|([^\s:：][^:：]{0,40})\s*[:：])\s*$"
+)
+_STATIC_INPUT_PLACEHOLDERS = ("回复 @", "回复@", "说点什么", "爱评论的人", "让大家听到你的声音", "发消息")
+
+
+def extract_reply_target_placeholder(text: str) -> str:
+    """Return the recipient name when text is an XHS reply placeholder ('回复 @xxx' or '回复 xxx:')."""
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    m = _REPLY_TARGET_PLACEHOLDER_RE.match(clean)
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or "").strip()
+
+
+def _is_input_placeholder(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    if extract_reply_target_placeholder(clean):
+        return True
+    return any(clean.startswith(p) for p in _STATIC_INPUT_PLACEHOLDERS)
+
+
+def _parse_xml_root(source_xml: str) -> tuple[ET.Element, float, float] | None:
+    raw = (source_xml or "").strip()
+    if not raw or not raw.startswith("<"):
+        return None
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return None
+    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
+    try:
+        app_w = float(app.attrib.get("width", 414)) if app is not None else 414.0
+        app_h = float(app.attrib.get("height", 896)) if app is not None else 896.0
+    except (TypeError, ValueError):
+        app_w, app_h = 414.0, 896.0
+    return root, max(app_w, 1.0), max(app_h, 1.0)
+
+
 def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
     """Extract visible keyboard, input field, reply target, non-keyboard send button, and back button from WDA XML."""
     result: dict[str, Any] = {
@@ -625,24 +668,13 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
         "send_btn": None,
         "back_btn": None,
     }
-    raw = (source_xml or "").strip()
-    if not raw or not raw.startswith("<"):
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
         return result
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError:
-        return result
-
-    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
-    try:
-        app_w = float(app.attrib.get("width", 414)) if app is not None else 414.0
-        app_h = float(app.attrib.get("height", 896)) if app is not None else 896.0
-    except (TypeError, ValueError):
-        app_w, app_h = 414.0, 896.0
-    app_w = max(app_w, 1.0)
-    app_h = max(app_h, 1.0)
+    root, app_w, app_h = parsed
 
     keyboard_nodes: set[ET.Element] = set()
+    cell_nodes: set[ET.Element] = set()
     for el in root.iter():
         if el.tag == "XCUIElementTypeKeyboard" and el.attrib.get("visible", "true") == "true":
             box = _el_norm_box(el, app_w, app_h)
@@ -651,9 +683,12 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
                     result["keyboard_top"] = box[2]
             for child in el.iter():
                 keyboard_nodes.add(child)
+        elif el.tag == "XCUIElementTypeCell":
+            for child in el.iter():
+                cell_nodes.add(child)
 
     kbd_top: float | None = result["keyboard_top"]
-    placeholder_prefixes = ("回复 @", "回复@", "说点什么", "爱评论的人", "让大家听到你的声音", "发消息")
+    max_input_cy = kbd_top if kbd_top is not None else 0.96
 
     for el in root.iter():
         if el in keyboard_nodes or el.attrib.get("visible", "true") != "true":
@@ -664,23 +699,32 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
         cx, cy, top_y, _ = box
 
         if el.tag in ("XCUIElementTypeTextView", "XCUIElementTypeTextField", "XCUIElementTypeSearchField"):
-            if 0.12 <= cy <= 0.96 and el.attrib.get("enabled", "true") == "true":
+            if el in cell_nodes:
+                continue
+            if 0.25 <= cy <= 0.96 and top_y < max_input_cy and el.attrib.get("enabled", "true") == "true":
+                placeholder_attr = (el.attrib.get("placeholderValue") or "").strip()
                 raw_val = (el.attrib.get("value") or el.attrib.get("label") or "").strip()
-                val = raw_val
-                child_texts = [
+                all_child_texts = [
                     (c.attrib.get("value") or c.attrib.get("label") or "").strip()
                     for c in el
                     if c.tag == "XCUIElementTypeStaticText"
                 ]
-                for ph in [raw_val, *child_texts]:
-                    m_target = re.match(r"回复\s*@(.+)", ph)
-                    if m_target and cy >= 0.30 and not result["reply_target"]:
-                        result["reply_target"] = m_target.group(1).strip()
-                if not val or any(val.startswith(p) for p in placeholder_prefixes):
-                    non_ph = " ".join(
-                        t for t in child_texts if t and not any(t.startswith(p) for p in placeholder_prefixes)
+                visible_child_texts = [
+                    (c.attrib.get("value") or c.attrib.get("label") or "").strip()
+                    for c in el
+                    if c.tag == "XCUIElementTypeStaticText" and c.attrib.get("visible", "true") == "true"
+                ]
+                for ph in [raw_val, placeholder_attr, *all_child_texts]:
+                    target_name = extract_reply_target_placeholder(ph)
+                    if target_name and cy >= 0.30 and not result["reply_target"]:
+                        result["reply_target"] = target_name
+                        break
+                if not raw_val or raw_val == placeholder_attr or _is_input_placeholder(raw_val):
+                    val = " ".join(
+                        t for t in visible_child_texts if t and not _is_input_placeholder(t)
                     ).strip()
-                    val = non_ph
+                else:
+                    val = raw_val
                 if result["input_box"] is None or cy >= 0.35:
                     result["input_box"] = (cx, cy, val)
 
@@ -696,3 +740,84 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
                     result["back_btn"] = (cx, cy)
 
     return result
+
+
+def parse_xml_search_ui(source_xml: str) -> dict[str, Any]:
+    """Extract top Xiaohongshu search input field, clear button, and cancel button from WDA XML."""
+    result: dict[str, Any] = {"search_input": None, "cancel_btn": None, "clear_btn": None}
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
+        return result
+    root, app_w, app_h = parsed
+
+    excluded = set()
+    for el in root.iter():
+        if el.tag in ("XCUIElementTypeKeyboard", "XCUIElementTypeCell"):
+            for child in el.iter():
+                excluded.add(child)
+
+    search_placeholders = ("搜索", "搜你想看", "大家都在搜")
+    for el in root.iter():
+        if el in excluded or el.attrib.get("visible", "true") != "true":
+            continue
+        box = _el_norm_box(el, app_w, app_h)
+        if not box:
+            continue
+        cx, cy, _, _ = box
+        if el.tag in ("XCUIElementTypeSearchField", "XCUIElementTypeTextField", "XCUIElementTypeTextView"):
+            if 0.02 <= cy <= 0.22 and el.attrib.get("enabled", "true") == "true":
+                ph_attr = (el.attrib.get("placeholderValue") or "").strip()
+                raw_val = (el.attrib.get("value") or el.attrib.get("label") or "").strip()
+                val = "" if (not raw_val or raw_val == ph_attr or raw_val in search_placeholders) else raw_val
+                if result["search_input"] is None:
+                    result["search_input"] = (cx, cy, val)
+        elif el.tag == "XCUIElementTypeButton":
+            btn_text = (el.attrib.get("name") or el.attrib.get("label") or el.attrib.get("value") or "").strip()
+            low = btn_text.lower()
+            if cy <= 0.20 and cx >= 0.72 and ("取消" in btn_text or "cancel" in low):
+                result["cancel_btn"] = (cx, cy)
+            elif 0.02 <= cy <= 0.20 and 0.52 <= cx <= 0.88:
+                if low in ("clear", "clear text", "清除", "清空", "删除", "x") or "清除" in btn_text:
+                    result["clear_btn"] = (cx, cy)
+    return result
+
+
+def find_xml_menu_button(
+    source_xml: str, targets: tuple[str, ...], *, cy_max: float = 0.85
+) -> tuple[float, float] | None:
+    """Locate a floating iOS edit menu item ('全选', '拷贝', '粘贴', etc.) from WDA XML."""
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
+        return None
+    root, app_w, app_h = parsed
+
+    norm_targets = [t.strip().lower() for t in targets if t.strip()]
+    exact_hits: list[tuple[int, float, float]] = []
+    sub_hits: list[tuple[int, float, float]] = []
+
+    for el in root.iter():
+        if el.tag not in ("XCUIElementTypeMenuItem", "XCUIElementTypeButton"):
+            continue
+        if el.attrib.get("visible", "true") != "true" or el.attrib.get("enabled", "true") != "true":
+            continue
+        box = _el_norm_box(el, app_w, app_h)
+        if not box or box[1] >= cy_max:
+            continue
+        pri = 0 if el.tag == "XCUIElementTypeMenuItem" else 1
+        candidates = [
+            (el.attrib.get("name") or "").strip().lower(),
+            (el.attrib.get("label") or "").strip().lower(),
+            (el.attrib.get("value") or "").strip().lower(),
+        ]
+        if any(c in norm_targets for c in candidates if c):
+            exact_hits.append((pri, box[0], box[1]))
+        elif any(tgt in c for c in candidates if c for tgt in norm_targets):
+            sub_hits.append((pri, box[0], box[1]))
+
+    if exact_hits:
+        exact_hits.sort(key=lambda item: item[0])
+        return (exact_hits[0][1], exact_hits[0][2])
+    if sub_hits:
+        sub_hits.sort(key=lambda item: item[0])
+        return (sub_hits[0][1], sub_hits[0][2])
+    return None
