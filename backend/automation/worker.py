@@ -31,6 +31,7 @@ from backend.automation.ocr_perception import (
     parse_comment_notifications,
     parse_xml_reply_ui,
     parse_xml_search_ui,
+    parse_xml_tab_bar,
     users_match,
 )
 from backend.automation.reply_engine import (
@@ -1004,18 +1005,24 @@ class DeviceWorker:
         return None
 
     async def _copy_text_via_xhs_search(self, driver: Any, text: str) -> bool:
-        """Navigate within Xiaohongshu to Search Bar, type text, Select-All + Copy natively, and Cancel out."""
+        """Navigate within Xiaohongshu to Search Bar, type text, Select-All + Copy natively, and exit back."""
         shot, xml, perc = await self._capture_screen_and_xml(driver)
         if perc.is_risk_blocked:
             return False
 
+        def _is_search_input_ready(sui: dict[str, Any], blks: list[OCRBlock]) -> bool:
+            if sui.get("search_input") is None:
+                return False
+            ocr_cancel = find_block([b for b in blks if b.cy <= 0.18 and b.cx >= 0.72], ("取消",))
+            if sui.get("cancel_btn") is not None or ocr_cancel is not None:
+                return True
+            ocr_search = find_block([b for b in blks if b.cy <= 0.18 and b.cx >= 0.72], ("搜索",))
+            return sui.get("back_btn") is not None and (sui.get("search_btn") is not None or ocr_search is not None)
+
         search_ui = parse_xml_search_ui(xml)
         for _ in range(8):
             search_ui = parse_xml_search_ui(xml)
-            ocr_cancel = find_block([b for b in perc.blocks if b.cy <= 0.18 and b.cx >= 0.72], ("取消",))
-            if search_ui.get("search_input") is not None and (
-                search_ui.get("cancel_btn") is not None or ocr_cancel is not None
-            ):
+            if _is_search_input_ready(search_ui, perc.blocks):
                 break
 
             if parse_xml_reply_ui(xml).get("keyboard_top") is not None:
@@ -1029,18 +1036,20 @@ class DeviceWorker:
             xml_search_btn = find_xml_menu_button(xml, ("搜索",), cy_max=0.18)
             ocr_search_btn = find_block([b for b in perc.blocks if b.cy < 0.16], ("搜索", "大家都在搜"))
             nav_ref = find_block([b for b in perc.blocks if b.cy < 0.16], ("发现", "关注", "附近"))
-            home_tab = find_block([b for b in perc.blocks if b.cy > 0.86 and b.cx < 0.25], ("首页",))
+            xml_tabs = parse_xml_tab_bar(xml)
+            home_ocr = find_block([b for b in perc.blocks if b.cy > 0.86 and b.cx < 0.25], ("首页",))
+            home_xy = xml_tabs.get("首页") or ((home_ocr.cx, home_ocr.cy) if home_ocr is not None else None)
 
             if perc.scene == "XHS_HOME_FEED" or nav_ref is not None:
                 tx, ty = xml_search_btn or (
                     (ocr_search_btn.cx, ocr_search_btn.cy)
                     if ocr_search_btn is not None
-                    else (0.91, nav_ref.cy if nav_ref is not None else 0.075)
+                    else (0.925, nav_ref.cy if nav_ref is not None else 0.074)
                 )
                 await driver.tap_norm(tx, ty)
                 await asyncio.sleep(0.75)
-            elif home_tab is not None:
-                await driver.tap_norm(home_tab.cx, home_tab.cy)
+            elif home_xy is not None:
+                await driver.tap_norm(home_xy[0], home_xy[1])
                 await asyncio.sleep(0.75)
             else:
                 xml_back = parse_xml_reply_ui(xml).get("back_btn")
@@ -1050,7 +1059,7 @@ class DeviceWorker:
                 elif ocr_back is not None:
                     await driver.tap_norm(ocr_back.cx, ocr_back.cy)
                 else:
-                    await driver.tap_norm(0.065, 0.080)
+                    await driver.tap_norm(0.065, 0.078)
                 await asyncio.sleep(0.75)
 
             shot, xml, perc = await self._capture_screen_and_xml(driver)
@@ -1058,9 +1067,8 @@ class DeviceWorker:
                 return False
 
         search_ui = parse_xml_search_ui(xml)
-        ocr_cancel = find_block([b for b in perc.blocks if b.cy <= 0.18 and b.cx >= 0.72], ("取消",))
         search_box = search_ui.get("search_input")
-        if search_box is None or (search_ui.get("cancel_btn") is None and ocr_cancel is None):
+        if not _is_search_input_ready(search_ui, perc.blocks) or search_box is None:
             return False
 
         async def _exit_search_cleanly(cur_xml: str, cur_blocks: list[OCRBlock]) -> None:
@@ -1068,11 +1076,14 @@ class DeviceWorker:
                 cur_sui = parse_xml_search_ui(cur_xml)
                 if cur_sui.get("search_input") is None:
                     return
-                cancel_xy = cur_sui.get("cancel_btn")
-                if cancel_xy is None:
+                exit_xy = cur_sui.get("cancel_btn")
+                if exit_xy is None:
                     c_blk = find_block([b for b in cur_blocks if b.cy <= 0.18 and b.cx >= 0.72], ("取消",))
-                    cancel_xy = (c_blk.cx, c_blk.cy) if c_blk is not None else (0.91, search_box[1])
-                await driver.tap_norm(cancel_xy[0], cancel_xy[1])
+                    exit_xy = (c_blk.cx, c_blk.cy) if c_blk is not None else cur_sui.get("back_btn")
+                if exit_xy is None:
+                    b_blk = find_block([b for b in cur_blocks if b.cy <= 0.16 and b.cx <= 0.22], ("返回", "<", "〈"))
+                    exit_xy = (b_blk.cx, b_blk.cy) if b_blk is not None else (0.065, 0.078)
+                await driver.tap_norm(exit_xy[0], exit_xy[1])
                 await asyncio.sleep(0.60)
                 _, cur_xml, cur_perc = await self._capture_screen_and_xml(driver)
                 cur_blocks = cur_perc.blocks
@@ -1088,6 +1099,27 @@ class DeviceWorker:
                 return False
             search_ui = parse_xml_search_ui(xml)
             search_box = search_ui.get("search_input") or search_box
+        elif (search_box[2] or "").strip():
+            for _ in range(3):
+                await driver.tap_norm(search_box[0], search_box[1])
+                await asyncio.sleep(0.40)
+                shot, xml, perc = await self._capture_screen_and_xml(driver)
+                if perc.is_risk_blocked:
+                    await _exit_search_cleanly(xml, perc.blocks)
+                    return False
+                sel_all = self._find_menu_action_xy(xml, perc.blocks, ("全选", "Select All"), cy_max=0.40)
+                if sel_all is not None:
+                    await driver.tap_norm(sel_all[0], sel_all[1])
+                    await asyncio.sleep(0.40)
+                    shot, xml, perc = await self._capture_screen_and_xml(driver)
+                    cut_xy = self._find_menu_action_xy(xml, perc.blocks, ("剪切", "Cut"), cy_max=0.40)
+                    if cut_xy is not None:
+                        await driver.tap_norm(cut_xy[0], cut_xy[1])
+                        await asyncio.sleep(0.35)
+                        shot, xml, perc = await self._capture_screen_and_xml(driver)
+                        search_ui = parse_xml_search_ui(xml)
+                        search_box = search_ui.get("search_input") or search_box
+                    break
 
         if parse_xml_reply_ui(xml).get("keyboard_top") is None:
             await driver.tap_norm(search_box[0], search_box[1])
@@ -1109,17 +1141,16 @@ class DeviceWorker:
             return False
 
         sx, sy, _ = entered_box or search_box
-        tap_x = max(0.22, min(0.45, sx - 0.08))
         copied_ok = False
-        for attempt in range(3):
-            await driver.tap_norm(tap_x if attempt == 0 else sx, sy)
+        for _attempt in range(3):
+            await driver.tap_norm(sx, sy)
             await asyncio.sleep(0.45)
             shot, xml, perc = await self._capture_screen_and_xml(driver)
             if perc.is_risk_blocked:
                 await _exit_search_cleanly(xml, perc.blocks)
                 return False
-            sel_all = self._find_menu_action_xy(xml, perc.blocks, ("全选", "Select All"), cy_max=0.36)
-            copy_xy = self._find_menu_action_xy(xml, perc.blocks, ("拷贝", "复制", "Copy"), cy_max=0.36)
+            sel_all = self._find_menu_action_xy(xml, perc.blocks, ("全选", "Select All"), cy_max=0.40)
+            copy_xy = self._find_menu_action_xy(xml, perc.blocks, ("拷贝", "复制", "Copy"), cy_max=0.40)
             if copy_xy is not None and sel_all is None:
                 await driver.tap_norm(copy_xy[0], copy_xy[1])
                 await asyncio.sleep(0.35)
@@ -1132,7 +1163,7 @@ class DeviceWorker:
                 if perc.is_risk_blocked:
                     await _exit_search_cleanly(xml, perc.blocks)
                     return False
-                copy_xy = self._find_menu_action_xy(xml, perc.blocks, ("拷贝", "复制", "Copy"), cy_max=0.36)
+                copy_xy = self._find_menu_action_xy(xml, perc.blocks, ("拷贝", "复制", "Copy"), cy_max=0.40)
                 if copy_xy is not None:
                     await driver.tap_norm(copy_xy[0], copy_xy[1])
                     await asyncio.sleep(0.35)
@@ -1164,11 +1195,11 @@ class DeviceWorker:
         if not modal_ready or perc is None:
             return False, shot, xml, perc or ScreenPerception(scene="OTHER", blocks=[], full_text="")
 
-        ix = max(0.18, min(0.45, input_box[0] - 0.18)) if input_box is not None else 0.28
+        ix = max(0.18, min(0.32, input_box[0] - 0.22)) if input_box is not None else 0.24
         iy = input_box[1] if input_box is not None else 0.48
-        for attempt in range(3):
-            tap_x = ix if attempt % 2 == 0 else min(0.55, ix + 0.10)
-            await driver.tap_norm(tap_x, iy)
+        for _attempt in range(3):
+            # Tap the same coordinate consistently: UIKit sets cursor on tap 1 and pops UIMenuController on tap 2
+            await driver.tap_norm(ix, iy)
             await asyncio.sleep(0.45)
             shot, xml, perc = await self._capture_screen_and_xml(driver)
             if perc.is_risk_blocked:
@@ -1296,60 +1327,72 @@ class DeviceWorker:
             if open_target and not users_match(open_target, exp_user):
                 return False, f"当前回复框对象为 [@{open_target}]，与目标粉丝 [{exp_user}] 不一致，已中止发送", shot
 
-        # 2. Enter text and verify it actually reached the open input box before tapping 发送
-        await driver.input_text(reply_text, submit=False)
-        await asyncio.sleep(0.55)
-        shot, xml, perc = await self._capture_screen_and_xml(driver)
-        if perc.is_risk_blocked:
-            return False, perc.risk_reason, shot
+        def _has_exact_draft(src_xml: str) -> bool:
+            box = parse_xml_reply_ui(src_xml).get("input_box")
+            val = (box[2] or "").strip() if box is not None else ""
+            if not val:
+                return False
+            if val == (reply_text or "").strip():
+                return True
+            p_exp = _compact_match(reply_text)
+            return bool(p_exp and _compact_match(val) == p_exp)
 
-        if not _reply_text_entered(reply_text, perc.blocks, xml):
-            xml_ui = parse_xml_reply_ui(xml)
-            input_box = xml_ui.get("input_box")
-            if input_box is not None and input_box[1] >= 0.30:
-                await driver.tap_norm(input_box[0], input_box[1])
-                await asyncio.sleep(0.30)
-                await driver.input_text(reply_text, submit=False)
-                await asyncio.sleep(0.55)
-                shot, xml, perc = await self._capture_screen_and_xml(driver)
-                if perc.is_risk_blocked:
-                    return False, perc.risk_reason, shot
+        # 2. Enter text (unless the exact complete draft is already in the box) and verify before tapping 发送
+        if not _has_exact_draft(xml):
+            await driver.input_text(reply_text, submit=False)
+            await asyncio.sleep(0.55)
+            shot, xml, perc = await self._capture_screen_and_xml(driver)
+            if perc.is_risk_blocked:
+                return False, perc.risk_reason, shot
 
             if not _reply_text_entered(reply_text, perc.blocks, xml):
                 xml_ui = parse_xml_reply_ui(xml)
-                modal_open = (
-                    xml_ui.get("keyboard_top") is not None
-                    or xml_ui.get("input_box") is not None
-                    or _find_send_button_xy(perc.blocks, xml) is not None
-                )
-                if (not modal_open) and on_dismiss_recover is not None and not isinstance(driver, VirtualDeviceSession):
-                    await self._set_device_status(
-                        "running" if self.is_running else "online",
-                        "直接输入触发弹窗收起，改用搜索栏复制并粘贴回复...",
-                        stage="replying",
-                        scene_id=perc.scene,
-                    )
-                    copied = await self._copy_text_via_xhs_search(driver, reply_text)
-                    if not copied:
-                        return False, "输入文本时回复框意外收起，且通过搜索栏复制回复文本失败，已中止发送", shot
-                    reopened = await on_dismiss_recover()
-                    if not reopened:
-                        return False, "已复制回复内容但未能重新定位并打开该评论的回复框，已中止发送", shot
+                input_box = xml_ui.get("input_box")
+                if input_box is not None and input_box[1] >= 0.30:
+                    await driver.tap_norm(input_box[0], input_box[1])
+                    await asyncio.sleep(0.30)
+                    await driver.input_text(reply_text, submit=False)
+                    await asyncio.sleep(0.55)
                     shot, xml, perc = await self._capture_screen_and_xml(driver)
                     if perc.is_risk_blocked:
                         return False, perc.risk_reason, shot
-                    if exp_user and exp_user != "小红书粉丝":
-                        open_target = _extract_open_reply_target(perc.blocks, xml)
-                        if open_target and not users_match(open_target, exp_user):
-                            return False, f"重开回复框对象为 [@{open_target}]，与目标粉丝 [{exp_user}] 不一致，已中止发送", shot
-                    paste_ok, shot, xml, perc = await self._paste_into_open_reply_box(driver)
-                    if perc.is_risk_blocked:
-                        return False, perc.risk_reason, shot
-                    if not paste_ok:
-                        return False, "重新打开回复框后未识别到「粘贴」菜单，未能填入回复内容", shot
 
-            if not _reply_text_entered(reply_text, perc.blocks, xml):
-                return False, "评论输入框未接收到回复文本，已中止以免误报已发送", shot
+                if not _reply_text_entered(reply_text, perc.blocks, xml):
+                    xml_ui = parse_xml_reply_ui(xml)
+                    modal_open = (
+                        xml_ui.get("keyboard_top") is not None
+                        or xml_ui.get("input_box") is not None
+                        or _find_send_button_xy(perc.blocks, xml) is not None
+                    )
+                    if (not modal_open) and on_dismiss_recover is not None and not isinstance(driver, VirtualDeviceSession):
+                        await self._set_device_status(
+                            "running" if self.is_running else "online",
+                            "直接输入触发弹窗收起，改用搜索栏复制并粘贴回复...",
+                            stage="replying",
+                            scene_id=perc.scene,
+                        )
+                        copied = await self._copy_text_via_xhs_search(driver, reply_text)
+                        if not copied:
+                            return False, "输入文本时回复框意外收起，且通过搜索栏复制回复文本失败，已中止发送", shot
+                        reopened = await on_dismiss_recover()
+                        if not reopened:
+                            return False, "已复制回复内容但未能重新定位并打开该评论的回复框，已中止发送", shot
+                        shot, xml, perc = await self._capture_screen_and_xml(driver)
+                        if perc.is_risk_blocked:
+                            return False, perc.risk_reason, shot
+                        if exp_user and exp_user != "小红书粉丝":
+                            open_target = _extract_open_reply_target(perc.blocks, xml)
+                            if open_target and not users_match(open_target, exp_user):
+                                return False, f"重开回复框对象为 [@{open_target}]，与目标粉丝 [{exp_user}] 不一致，已中止发送", shot
+                        if not _has_exact_draft(xml):
+                            paste_ok, shot, xml, perc = await self._paste_into_open_reply_box(driver)
+                            if perc.is_risk_blocked:
+                                return False, perc.risk_reason, shot
+                            if not paste_ok:
+                                return False, "重新打开回复框后未识别到「粘贴」菜单，未能填入回复内容", shot
+
+                if not _reply_text_entered(reply_text, perc.blocks, xml):
+                    return False, "评论输入框未接收到回复文本，已中止以免误报已发送", shot
 
         # 3. Require explicit non-keyboard 发送 button (never tap blind background coords and pretend success)
         send_xy = _find_send_button_xy(perc.blocks, xml)
@@ -1428,21 +1471,24 @@ class DeviceWorker:
                     return True
             return False
 
+        xml_tabs = parse_xml_tab_bar(source_xml)
+        xml_msg_xy = xml_tabs.get("消息")
         msg_tab = find_block([b for b in blocks if b.cy > 0.86 and 0.55 <= b.cx <= 0.84], ("消息",))
-        if msg_tab or scene in ("XHS_HOME_FEED", "XHS_PROFILE"):
+        if xml_msg_xy or msg_tab or scene in ("XHS_HOME_FEED", "XHS_PROFILE"):
             await self._set_device_status(
                 "running" if self.is_running else "online",
                 "正在自动从底栏切换至 [消息]...",
                 stage="navigating",
                 scene_id=scene,
             )
-            await driver.tap_norm(msg_tab.cx if msg_tab else 0.70, msg_tab.cy if msg_tab else 0.95)
+            tx, ty = xml_msg_xy or ((msg_tab.cx, msg_tab.cy) if msg_tab is not None else (0.700, 0.938))
+            await driver.tap_norm(tx, ty)
             return True
 
         xml_ui = parse_xml_reply_ui(source_xml)
         xml_back = xml_ui.get("back_btn")
         back_btn = find_block([b for b in blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
-        if xml_back or back_btn or scene in ("XHS_SUBPAGE", "XHS_SEARCH_RESULTS", "XHS_NOTE_DETAIL"):
+        if xml_back or back_btn or scene in ("XHS_SUBPAGE", "XHS_SEARCH_RESULTS", "XHS_NOTE_DETAIL", "XHS_CREATOR_PROFILE"):
             await self._set_device_status(
                 "running" if self.is_running else "online",
                 "正在从当前页面返回寻找 [消息] 入口...",

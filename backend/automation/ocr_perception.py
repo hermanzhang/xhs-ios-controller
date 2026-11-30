@@ -742,9 +742,44 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
     return result
 
 
+def parse_xml_tab_bar(source_xml: str) -> dict[str, tuple[float, float]]:
+    """Extract bottom navigation tab centers ('首页', '市集', '消息', '我') from XCUIElementTypeTabBar."""
+    tabs: dict[str, tuple[float, float]] = {}
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
+        return tabs
+    root, app_w, app_h = parsed
+
+    known = ("首页", "市集", "发布标签", "消息", "我")
+    for tabbar in root.iter("XCUIElementTypeTabBar"):
+        if tabbar.attrib.get("visible", "true") != "true":
+            continue
+        for el in tabbar.iter():
+            if el.attrib.get("visible", "true") != "true":
+                continue
+            box = _el_norm_box(el, app_w, app_h)
+            if not box or box[1] < 0.85:
+                continue
+            name = (el.attrib.get("name") or "").strip()
+            label = (el.attrib.get("label") or "").strip()
+            val = (el.attrib.get("value") or "").strip()
+            for k in known:
+                if name == k or label == k or val == k:
+                    if k not in tabs:
+                        tabs[k] = (box[0], box[1])
+                    break
+    return tabs
+
+
 def parse_xml_search_ui(source_xml: str) -> dict[str, Any]:
-    """Extract top Xiaohongshu search input field, clear button, and cancel button from WDA XML."""
-    result: dict[str, Any] = {"search_input": None, "cancel_btn": None, "clear_btn": None}
+    """Extract top Xiaohongshu search input field, clear/cancel/search/back buttons from WDA XML."""
+    result: dict[str, Any] = {
+        "search_input": None,
+        "cancel_btn": None,
+        "clear_btn": None,
+        "search_btn": None,
+        "back_btn": None,
+    }
     parsed = _parse_xml_root(source_xml)
     if parsed is None:
         return result
@@ -772,10 +807,19 @@ def parse_xml_search_ui(source_xml: str) -> dict[str, Any]:
                 if result["search_input"] is None:
                     result["search_input"] = (cx, cy, val)
         elif el.tag == "XCUIElementTypeButton":
-            btn_text = (el.attrib.get("name") or el.attrib.get("label") or el.attrib.get("value") or "").strip()
+            btn_name = (el.attrib.get("name") or "").strip()
+            btn_label = (el.attrib.get("label") or "").strip()
+            btn_val = (el.attrib.get("value") or "").strip()
+            btn_text = btn_label or btn_name or btn_val
             low = btn_text.lower()
             if cy <= 0.20 and cx >= 0.72 and ("取消" in btn_text or "cancel" in low):
                 result["cancel_btn"] = (cx, cy)
+            elif cy <= 0.20 and cx >= 0.72 and (
+                "搜索" in btn_text or "recommend_search_button" in btn_name.lower()
+            ):
+                result["search_btn"] = (cx, cy)
+            elif cy <= 0.16 and cx <= 0.22 and any(k in low for k in ("navi back", "back", "返回", "<", "〈")):
+                result["back_btn"] = (cx, cy)
             elif 0.02 <= cy <= 0.20 and 0.52 <= cx <= 0.88:
                 if low in ("clear", "clear text", "清除", "清空", "删除", "x") or "清除" in btn_text:
                     result["clear_btn"] = (cx, cy)

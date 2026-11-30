@@ -3461,6 +3461,7 @@ def test_reply_ui_ignores_cell_textview_and_parses_colon_target() -> None:
         find_xml_menu_button,
         parse_xml_reply_ui,
         parse_xml_search_ui,
+        parse_xml_tab_bar,
     )
     from backend.automation.worker import _reply_text_entered
 
@@ -3528,6 +3529,25 @@ def test_reply_ui_ignores_cell_textview_and_parses_colon_target() -> None:
     assert find_xml_menu_button(search_xml, ("全选",)) is not None
     assert find_xml_menu_button(search_xml, ("拷贝",)) is not None
 
+    real_xhs_search_xml = (
+        '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeButton name="返回" label="返回" enabled="true" visible="true" x="16" y="59" width="22" height="22"/>'
+        '<XCUIElementTypeTextView value="燕麦大衣" enabled="true" visible="true" x="59" y="59" width="248" height="22"/>'
+        '<XCUIElementTypeButton name="recommend_search_button" label="搜索" enabled="true" visible="true" x="352" y="59" width="30" height="22"/>'
+        '<XCUIElementTypeTabBar name="标签页栏" visible="true" x="0" y="818" width="414" height="78">'
+        '<XCUIElementTypeStaticText name="首页" label="首页" value="首页" visible="true" x="0" y="818" width="83" height="44"/>'
+        '<XCUIElementTypeStaticText name="消息" label="消息" value="消息" visible="true" x="248" y="818" width="84" height="44"/>'
+        '</XCUIElementTypeTabBar>'
+        '</XCUIElementTypeApplication>'
+    )
+    real_sui = parse_xml_search_ui(real_xhs_search_xml)
+    assert real_sui["search_input"] is not None and real_sui["search_input"][2] == "燕麦大衣"
+    assert real_sui["back_btn"] is not None
+    assert real_sui["search_btn"] is not None
+    tabs = parse_xml_tab_bar(real_xhs_search_xml)
+    assert abs(tabs["首页"][0] - 0.10) < 0.02 and abs(tabs["首页"][1] - 0.938) < 0.01
+    assert abs(tabs["消息"][0] - 0.70) < 0.02 and abs(tabs["消息"][1] - 0.938) < 0.01
+
 
 @pytest.mark.asyncio
 async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
@@ -3567,12 +3587,13 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
             self.reply_modal_open = False
             self.reply_text = ""
             self.search_text = "旧搜索词"
-            self.search_menu = ""  # "" | select_all | copy
+            self.search_menu = ""  # "" | focused | select_all | copy
             self.reply_menu = ""   # "" | paste
             self.clipboard = ""
             self.sent_texts: list[str] = []
             self.break_paste = False
             self.paste_invoked = 0
+            self.search_submitted = False
 
         async def screenshot_bytes(self) -> bytes:
             return b"fake-jpeg"
@@ -3615,7 +3636,11 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
             if self.screen == "home":
                 return (
                     '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
-                    '<XCUIElementTypeButton name="搜索" label="搜索" enabled="true" visible="true" x="364" y="54" width="36" height="32"/>'
+                    '<XCUIElementTypeButton enabled="true" visible="true" x="364" y="44" width="44" height="45"/>'
+                    '<XCUIElementTypeTabBar name="标签页栏" visible="true" x="0" y="818" width="414" height="78">'
+                    '<XCUIElementTypeStaticText name="首页" label="首页" value="首页" visible="true" x="0" y="818" width="83" height="44"/>'
+                    '<XCUIElementTypeStaticText name="消息" label="消息" value="消息" visible="true" x="248" y="818" width="84" height="44"/>'
+                    '</XCUIElementTypeTabBar>'
                     '</XCUIElementTypeApplication>'
                 )
             if self.screen == "search":
@@ -3626,16 +3651,26 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
                 )
                 menu_xml = ""
                 if self.search_menu == "select_all":
-                    menu_xml = '<XCUIElementTypeMenuItem name="全选" label="全选" enabled="true" visible="true" x="60" y="120" width="54" height="32"/>'
+                    menu_xml = '<XCUIElementTypeMenuItem name="全选" label="全选" enabled="true" visible="true" x="137" y="108" width="57" height="43"/>'
                 elif self.search_menu == "copy":
-                    menu_xml = '<XCUIElementTypeMenuItem name="拷贝" label="拷贝" enabled="true" visible="true" x="120" y="120" width="54" height="32"/>'
+                    menu_xml = '<XCUIElementTypeMenuItem name="拷贝" label="拷贝" enabled="true" visible="true" x="79" y="129" width="57" height="43"/>'
                 return (
                     '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
-                    f'<XCUIElementTypeTextField type="XCUIElementTypeTextField" value="{self.search_text}" enabled="true" visible="true" x="42" y="54" width="286" height="34"/>'
+                    '<XCUIElementTypeButton name="返回" label="返回" enabled="true" visible="true" x="16" y="59" width="22" height="22"/>'
+                    f'<XCUIElementTypeTextView type="XCUIElementTypeTextView" value="{self.search_text}" enabled="true" visible="true" x="59" y="59" width="248" height="22"/>'
                     f'{clr_xml}'
-                    '<XCUIElementTypeButton name="取消" label="取消" enabled="true" visible="true" x="348" y="54" width="52" height="34"/>'
+                    '<XCUIElementTypeButton name="recommend_search_button" label="搜索" enabled="true" visible="true" x="352" y="59" width="30" height="22"/>'
                     f'{menu_xml}'
                     '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            if self.screen == "messages":
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeTabBar name="标签页栏" visible="true" x="0" y="818" width="414" height="78">'
+                    '<XCUIElementTypeStaticText name="首页" label="首页" value="首页" visible="true" x="0" y="818" width="83" height="44"/>'
+                    '<XCUIElementTypeStaticText name="消息" label="消息" value="消息" visible="true" x="248" y="818" width="84" height="44"/>'
+                    '</XCUIElementTypeTabBar>'
                     '</XCUIElementTypeApplication>'
                 )
             return '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896"></XCUIElementTypeApplication>'
@@ -3667,7 +3702,7 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
                     self.reply_modal_open = True
                     return
             elif self.screen == "messages":
-                if y > 0.85 and x < 0.25:
+                if 0.91 <= y <= 0.96 and x < 0.25:
                     self.screen = "home"
                     return
                 if 0.65 <= x <= 0.95 and 0.18 <= y <= 0.30:
@@ -3678,27 +3713,33 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
                     self.screen = "search"
                     self.search_menu = ""
                     return
-                if y > 0.85 and 0.55 <= x <= 0.84:
+                # Simulate real iPhone XHS TabBar strictly inside y=[0.913, 0.962]; 0.95+ would miss
+                if 0.91 <= y <= 0.948 and 0.60 <= x <= 0.80:
                     self.screen = "messages"
                     return
             elif self.screen == "search":
-                if self.search_menu == "select_all" and 0.12 <= x <= 0.30 and 0.12 <= y <= 0.19:
+                if self.search_menu == "select_all" and 0.30 <= x <= 0.48 and 0.11 <= y <= 0.18:
                     self.search_menu = "copy"
                     return
-                if self.search_menu == "copy" and 0.26 <= x <= 0.45 and 0.12 <= y <= 0.19:
+                if self.search_menu == "copy" and 0.18 <= x <= 0.35 and 0.14 <= y <= 0.20:
                     self.clipboard = self.search_text
                     self.search_menu = ""
                     return
-                if x >= 0.84 and y <= 0.18:
+                # Left back button returns cleanly; tapping right-top '搜索' marks search_submitted=True!
+                if x < 0.15 and y < 0.14:
                     self.screen = "home"
                     self.search_menu = ""
+                    return
+                if x >= 0.84 and y <= 0.18:
+                    self.search_submitted = True
                     return
                 if 0.68 <= x <= 0.83 and 0.04 <= y <= 0.12:
                     self.search_text = ""
                     self.search_menu = ""
                     return
-                if 0.08 <= x <= 0.70 and 0.04 <= y <= 0.12 and self.search_text:
-                    self.search_menu = "select_all"
+                if 0.12 <= x <= 0.72 and 0.04 <= y <= 0.13 and self.search_text:
+                    # Simulate real UIKit: tap 1 focuses/places caret, tap 2 shows '全选' menu!
+                    self.search_menu = "select_all" if self.search_menu == "focused" else "focused"
 
         async def swipe_norm(self, *args, **kwargs) -> None:
             return
@@ -3733,19 +3774,19 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
                 OCRBlock(text="消息", x=0.45, y=0.06, w=0.10, h=0.02),
                 OCRBlock(text="评论和@", x=0.78, y=0.22, w=0.14, h=0.03),
                 OCRBlock(text="首页", x=0.10, y=0.92, w=0.08, h=0.04),
-                OCRBlock(text="消息", x=0.68, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="99+", x=0.70, y=0.92, w=0.08, h=0.04),  # Badge covers '消息' OCR
             ]
             return ScreenPerception(scene="XHS_MESSAGES_LIST", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
         if sim.screen == "home":
             blocks = [
-                OCRBlock(text="发现", x=0.45, y=0.06, w=0.10, h=0.02),
-                OCRBlock(text="搜索", x=0.88, y=0.06, w=0.08, h=0.02),
+                OCRBlock(text="关注", x=0.31, y=0.065, w=0.08, h=0.02),
+                OCRBlock(text="发现", x=0.45, y=0.065, w=0.10, h=0.02),
                 OCRBlock(text="首页", x=0.10, y=0.92, w=0.08, h=0.04),
-                OCRBlock(text="消息", x=0.68, y=0.92, w=0.08, h=0.04),
+                OCRBlock(text="99+", x=0.70, y=0.92, w=0.08, h=0.04),  # Badge covers '消息' OCR
             ]
             return ScreenPerception(scene="XHS_HOME_FEED", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
         blocks = [
-            OCRBlock(text="取消", x=0.86, y=0.06, w=0.08, h=0.02),
+            OCRBlock(text="搜索", x=0.86, y=0.06, w=0.08, h=0.02),
         ]
         return ScreenPerception(scene="XHS_SEARCH_RESULTS", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
 
@@ -3779,6 +3820,7 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
             assert sim.clipboard == target_reply
             assert sim.paste_invoked == 1
             assert sim.sent_texts == [target_reply]
+            assert sim.search_submitted is False
             assert sim.screen == "notifications"
         finally:
             device_manager.runtimes.pop(udid, None)
