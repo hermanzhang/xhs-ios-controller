@@ -961,6 +961,33 @@ class PublishManager:
                         if unneeded_stats is not None and unneeded_stats[1] >= 0.30:
                             radio_verified = False
 
+                # Also enable 原创声明 switch if it is currently OFF.
+                # The switch sits at the top of the declaration sheet (cy≈0.51); its thumb is on the
+                # right when ON (high brightness at cx≈0.898) and on the left when OFF (low brightness).
+                if decl_sheet_open:
+                    yuanc_xy = await self._resolve_button_xy(
+                        driver, perc2, ("原创声明",), include_accessible_rows=True, ignore_spaces=True
+                    )
+                    if yuanc_xy is not None:
+                        # Sample the right-hand side of the switch row (thumb position when ON)
+                        pre_switch = _sample_radio_stats(shot2, 0.898, yuanc_xy[1])
+                        # Luma < 180: thumb is on left side → switch is OFF → need to enable
+                        if pre_switch is not None and pre_switch[0] < 180.0:
+                            await driver.tap_norm(0.898, yuanc_xy[1], jitter=False)
+                            await asyncio.sleep(random.uniform(0.40, 0.65))
+                            shot2 = await driver.screenshot_bytes()
+                            perc2 = await analyze_screen(shot2)
+                            if perc2.is_risk_blocked:
+                                raise RuntimeError("CAPTCHA_BLOCK")
+                            # Verify switch flipped to ON
+                            post_switch = _sample_radio_stats(shot2, 0.898, yuanc_xy[1])
+                            if post_switch is not None and post_switch[0] < 180.0:
+                                # Retry once: direct tap on switch thumb area
+                                await driver.tap_norm(0.898, yuanc_xy[1], jitter=False)
+                                await asyncio.sleep(random.uniform(0.40, 0.65))
+                                shot2 = await driver.screenshot_bytes()
+                                perc2 = await analyze_screen(shot2)
+
                 confirm_btn = find_block(perc2.blocks, ("确定", "完成", "保存"))
                 if confirm_btn:
                     await driver.tap_norm(confirm_btn.cx, confirm_btn.cy)

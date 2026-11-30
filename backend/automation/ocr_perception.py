@@ -729,8 +729,17 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
                     result["input_box"] = (cx, cy, val)
 
         elif el.tag == "XCUIElementTypeButton":
-            btn_text = (el.attrib.get("name") or el.attrib.get("label") or el.attrib.get("value") or "").strip()
-            if "发送" in btn_text and cx >= 0.65:
+            btn_text = (
+                el.attrib.get("name")
+                or el.attrib.get("label")
+                or el.attrib.get("value")
+                or el.attrib.get("accessibilityIdentifier")
+                or ""
+            ).strip()
+            # Match "发送" or accessibility id variants like "send", "SendButton"
+            is_send = "发送" in btn_text or btn_text.lower() in ("send", "sendbutton", "send_btn")
+            # Lower threshold to 0.60: XHS note-detail reply bar places the send pill at cx≈0.63–0.68
+            if is_send and cx >= 0.60:
                 max_cy = kbd_top if kbd_top is not None else 0.78
                 if 0.30 <= cy < max_cy:
                     result["send_btn"] = (cx, cy)

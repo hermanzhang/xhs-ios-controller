@@ -1394,10 +1394,26 @@ class DeviceWorker:
                 if not _reply_text_entered(reply_text, perc.blocks, xml):
                     return False, "评论输入框未接收到回复文本，已中止以免误报已发送", shot
 
-        # 3. Require explicit non-keyboard 发送 button (never tap blind background coords and pretend success)
-        send_xy = _find_send_button_xy(perc.blocks, xml)
+        # 3. Require explicit non-keyboard 发送 button (never tap blind background coords and pretend success).
+        #    Always take a fresh screenshot here: when the exact draft was already in the box (skipping text
+        #    entry above), `perc`/`xml` come from the initial keyboard-open check and may be slightly stale
+        #    relative to the current keyboard layout.  One extra capture costs ~200 ms but eliminates the
+        #    "send button not found" false failures that occur when the XML snapshot lags behind the UI.
+        send_shot, send_xml, send_perc = await self._capture_screen_and_xml(driver)
+        if send_perc.is_risk_blocked:
+            return False, send_perc.risk_reason, send_shot
+        send_xy = _find_send_button_xy(send_perc.blocks, send_xml)
+        # Broaden OCR fallback: if XML + standard OCR both miss it, scan cx≥0.60 (not 0.70) across the
+        # reply-box band.  This covers XHS note-detail view where the send pill sits at ~cx=0.63–0.68.
         if send_xy is None:
-            return False, "未识别到输入框旁「发送」按钮，未能发出回复", shot
+            xml_kbd = parse_xml_reply_ui(send_xml).get("keyboard_top")
+            max_cy = float(xml_kbd) if xml_kbd is not None else 0.78
+            wide_send = [b for b in send_perc.blocks if 0.35 <= b.cy < max_cy and b.cx >= 0.60 and "发送" in b.text]
+            if wide_send:
+                send_xy = (wide_send[0].cx, wide_send[0].cy)
+        if send_xy is None:
+            return False, "未识别到输入框旁「发送」按钮，未能发出此回复", send_shot
+        shot = send_shot  # keep the latest screenshot for post-send verification bookkeeping
         await driver.tap_norm(send_xy[0], send_xy[1])
 
         # 4. Verify post-send outcome: no risk/error cues and reply box/draft actually dismissed
