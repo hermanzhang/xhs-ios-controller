@@ -25,7 +25,7 @@ from backend.automation.daily_rhythm import (
     is_in_time_window,
     to_local,
 )
-from backend.automation.ocr_perception import analyze_screen, find_block
+from backend.automation.ocr_perception import analyze_screen, find_block, find_xml_editor_body_xy, parse_xml_reply_ui
 from backend.automation.photo_picker import (
     PickerCell,
     PickerLayout,
@@ -830,6 +830,35 @@ class PublishManager:
                 except Exception:
                     pass
 
+    async def _dismiss_editor_keyboard(self, driver: Any) -> bool:
+        """Close the publish-editor soft keyboard reliably via XML/OCR '完成' before scrolling or declaring AI."""
+        for _ in range(3):
+            shot = await driver.screenshot_bytes()
+            xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+            perc = await analyze_screen(shot)
+            if perc.is_risk_blocked:
+                raise RuntimeError("CAPTCHA_BLOCK")
+
+            kbd_top = parse_xml_reply_ui(xml).get("keyboard_top") if xml else None
+            done_xy: tuple[float, float] | None = None
+            if xml and hasattr(driver, "window_size"):
+                win_w, win_h = await driver.window_size()
+                done_xy = find_xml_action_button(xml, win_w, win_h, ("完成", "收起"))
+            if done_xy is None:
+                done_blk = find_block([b for b in perc.blocks if 0.42 <= b.cy <= 0.72 and b.cx >= 0.72], ("完成", "收起"))
+                if done_blk is not None:
+                    done_xy = (done_blk.cx, done_blk.cy)
+
+            if kbd_top is None and done_xy is None:
+                return True
+
+            if done_xy is not None:
+                await driver.tap_norm(done_xy[0], done_xy[1])
+            else:
+                await driver.tap_norm(0.48, 0.075)
+            await asyncio.sleep(random.uniform(0.55, 0.85))
+        return False
+
     async def _mark_ai_content_declaration(self, task_id: int, driver: Any) -> bool:
         """Locate and toggle Xiaohongshu's AI-generated content declaration on the publish editor."""
         await self._update_task(task_id, progress="正在勾选小红书「AI 生成内容」声明...")
@@ -838,6 +867,11 @@ class PublishManager:
 
         for attempt in range(3):
             shot = await driver.screenshot_bytes()
+            xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+            if xml and parse_xml_reply_ui(xml).get("keyboard_top") is not None:
+                await self._dismiss_editor_keyboard(driver)
+                shot = await driver.screenshot_bytes()
+                xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
             perc = await analyze_screen(shot)
             if perc.is_risk_blocked:
                 raise RuntimeError("CAPTCHA_BLOCK")
@@ -934,7 +968,8 @@ class PublishManager:
                     shot2 = await driver.screenshot_bytes()
                     perc2 = await analyze_screen(shot2)
                 elif decl_sheet_open:
-                    await driver.tap_norm(0.50, 0.30)
+                    # Tap high header area above Title/Body so dismissing sheet never refocuses text & opens keyboard
+                    await driver.tap_norm(0.48, 0.075)
                     await asyncio.sleep(random.uniform(0.55, 0.90))
                     shot2 = await driver.screenshot_bytes()
                     perc2 = await analyze_screen(shot2)
@@ -1445,22 +1480,27 @@ class PublishManager:
         await driver.input_text(title[:20], submit=False, humanize=humanize_typing, allow_pasteboard=False)
         await asyncio.sleep(random.uniform(0.40, 0.85))
 
-        content_field = find_block(perc.blocks, ("添加正文", "正文", "分享此刻"))
-        fallback_cy = min(0.50, title_field.cy + 0.09) if title_field else 0.42
-        await driver.tap_norm(content_field.cx if content_field else 0.35, content_field.cy if content_field else fallback_cy)
+        # Re-capture post-title layout (opening the keyboard shifts the editor and Title has lower hit-slop)
+        body_shot = await driver.screenshot_bytes()
+        body_xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+        body_perc = await analyze_screen(body_shot)
+        if body_perc.is_risk_blocked:
+            return False, "CAPTCHA_BLOCK"
+        body_xy = find_xml_editor_body_xy(body_xml) if body_xml else None
+        if body_xy is None:
+            content_field = find_block(body_perc.blocks, ("添加正文", "正文", "分享此刻"))
+            if content_field is not None:
+                body_xy = (max(0.28, content_field.cx), min(0.46, content_field.cy + 0.06))
+            else:
+                fallback_cy = min(0.46, max(0.35, (title_field.cy + 0.11) if title_field else 0.35))
+                body_xy = (0.35, fallback_cy)
+        await driver.tap_norm(body_xy[0], body_xy[1])
         await asyncio.sleep(random.uniform(0.40, 0.75))
         await self._input_body_with_tags(driver, content, tags, humanize_typing=humanize_typing)
         await asyncio.sleep(random.uniform(0.45, 0.90))
 
-        # Dismiss keyboard via Done key if visible, otherwise tap safe upper whitespace
-        kb_shot = await driver.screenshot_bytes()
-        kb_perc = await analyze_screen(kb_shot)
-        done_btn = find_block([b for b in kb_perc.blocks if 0.44 <= b.cy <= 0.70 and b.cx >= 0.74], ("完成", "收起"))
-        if done_btn:
-            await driver.tap_norm(done_btn.cx, done_btn.cy)
-        else:
-            await driver.tap_norm(0.50, 0.16)
-        await asyncio.sleep(random.uniform(0.50, 0.95))
+        # Reliably dismiss keyboard (via XML/OCR '完成') before locating declaration rows or buttons
+        await self._dismiss_editor_keyboard(driver)
 
         if mark_ai_content:
             try:
@@ -1482,6 +1522,16 @@ class PublishManager:
             if not draft_xy:
                 return False, "未在发布页识别到「存草稿」按钮"
             await driver.tap_norm(draft_xy[0], draft_xy[1])
+            await asyncio.sleep(random.uniform(0.75, 1.15))
+            confirm_shot = await driver.screenshot_bytes()
+            confirm_perc = await analyze_screen(confirm_shot)
+            if confirm_perc.is_risk_blocked:
+                return False, "CAPTCHA_BLOCK"
+            if any(k in _compact_ws(confirm_perc.full_text) for k in ("确认保存", "保存笔记至草稿箱")):
+                save_xy = await self._resolve_button_xy(driver, confirm_perc, (), exact_fallback="保存")
+                if not save_xy:
+                    return False, "弹出保存草稿确认框后未识别到「保存」按钮"
+                await driver.tap_norm(save_xy[0], save_xy[1])
         else:
             pub_xy = await self._resolve_button_xy(driver, perc, ("发笔记", "发布笔记"), exact_fallback="发布")
             if not pub_xy:
@@ -1494,6 +1544,8 @@ class PublishManager:
         post_perc = await analyze_screen(post_shot)
         if post_perc.is_risk_blocked:
             return False, "CAPTCHA_BLOCK"
+        if mode == "draft" and any(k in _compact_ws(post_perc.full_text) for k in ("确认保存", "保存笔记至草稿箱")):
+            return False, "点击「存草稿」后确认弹窗仍未关闭，未能确认存入草稿箱"
         for err_cue in ("包含敏感", "违规", "无法发布", "请修改", "发布失败", "网络异常", "审核不通过", "操作过于频繁"):
             if err_cue in post_perc.full_text:
                 return False, f"发布页提示：{err_cue}"

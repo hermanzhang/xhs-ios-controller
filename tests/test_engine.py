@@ -3825,3 +3825,180 @@ async def test_manual_reply_modal_collapse_recovers_via_search_copy_and_paste(
         finally:
             device_manager.runtimes.pop(udid, None)
             worker_registry.workers.pop(udid, None)
+
+
+@pytest.mark.asyncio
+async def test_publish_keyboard_dismissal_body_tap_and_draft_confirm_popup(
+    isolated_db, monkeypatch
+) -> None:
+    """Verify XML body tap isolation, XML Done dismissal before AI declaration, and exact 保存 draft confirm."""
+    import io
+    from PIL import Image, ImageDraw
+    import backend.automation.publisher as pub_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, find_xml_editor_body_xy
+    from backend.automation.publisher import PublishManager
+    from backend.automation.worker import WorkerRegistry
+    from backend.core.device_manager import DeviceManager
+
+    class _RealPublishQuirksDriver:
+        def __init__(self) -> None:
+            self.kbd_open = False
+            self.focused = "none"  # none | title | body
+            self.title_val = ""
+            self.body_val = ""
+            self.decl_open = False
+            self.ai_checked = False
+            self.draft_confirm_open = False
+            self.saved = False
+            self.taps: list[tuple[float, float]] = []
+
+        async def launch_app(self, bundle_id: str = "") -> None:
+            return None
+
+        async def active_app_bundle_id(self) -> str:
+            return "com.xingin.discover"
+
+        async def window_size(self) -> tuple[int, int]:
+            return (414, 896)
+
+        async def screenshot_bytes(self) -> bytes:
+            im = Image.new("RGB", (414, 896), (22, 22, 24))
+            draw = ImageDraw.Draw(im)
+            if self.decl_open:
+                draw.rectangle((0, 435, 414, 896), fill=(35, 35, 38))
+                ai_col = (230, 230, 235) if self.ai_checked else (50, 50, 54)
+                un_col = (50, 50, 54) if self.ai_checked else (230, 230, 235)
+                draw.ellipse((360, 683, 384, 707), fill=ai_col)
+                draw.ellipse((360, 840, 384, 864), fill=un_col)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        async def source_xml(self) -> str:
+            if self.saved:
+                return '<XCUIElementTypeApplication x="0" y="0" width="414" height="896"></XCUIElementTypeApplication>'
+            if self.draft_confirm_open:
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeStaticText value="确认保存笔记至草稿箱吗？" enabled="true" visible="true" x="108" y="410" width="200" height="24"/>'
+                    '<XCUIElementTypeButton name="取消" label="取消" enabled="true" visible="true" x="72" y="472" width="135" height="21"/>'
+                    '<XCUIElementTypeButton name="保存" label="保存" enabled="true" visible="true" x="207" y="458" width="135" height="49"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            if self.decl_open:
+                return (
+                    '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                    '<XCUIElementTypeOther name="含 AI 合成内容" label="含 AI 合成内容" accessible="true" visible="true" x="16" y="671" width="382" height="49"/>'
+                    '<XCUIElementTypeOther name="无需声明" label="无需声明" accessible="true" visible="true" x="36" y="828" width="342" height="48"/>'
+                    '</XCUIElementTypeApplication>'
+                )
+            kbd = ""
+            if self.kbd_open:
+                kbd = (
+                    '<XCUIElementTypeButton type="XCUIElementTypeButton" name="完成" label="完成" enabled="true" visible="true" x="362" y="506" width="40" height="44"/>'
+                    '<XCUIElementTypeKeyboard enabled="true" visible="true" x="0" y="595" width="414" height="243"/>'
+                )
+            return (
+                '<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="414" height="896">'
+                '<XCUIElementTypeButton name="存草稿" label="存草稿" enabled="true" visible="true" x="320" y="52" width="78" height="28"/>'
+                f'<XCUIElementTypeTextField value="{self.title_val or "添加标题"}" placeholderValue="添加标题" enabled="true" visible="true" x="15" y="205" width="359" height="22"/>'
+                f'<XCUIElementTypeTextView name="添加正文" label="添加正文" value="{self.body_val}" enabled="true" visible="true" x="0" y="242" width="414" height="214"/>'
+                f'{kbd}'
+                '</XCUIElementTypeApplication>'
+            )
+
+        async def tap_norm(self, nx: float, ny: float, jitter: bool = True) -> None:
+            px, py = nx * 414.0, ny * 896.0
+            self.taps.append((nx, ny))
+            if self.draft_confirm_open:
+                # Only exact '保存' button closes & commits draft; tapping message title (py < 455) must NOT save
+                if 207 <= px <= 342 and 458 <= py <= 507:
+                    self.draft_confirm_open = False
+                    self.saved = True
+                return
+            if self.decl_open:
+                if 668 <= py <= 722:
+                    self.ai_checked = True
+                    self.decl_open = False
+                return
+            if self.kbd_open and 355 <= px <= 408 and 500 <= py <= 555:
+                self.kbd_open = False
+                return
+            # Title hit-slop extends down to y=258 (matching real XHS quirk) -> py=252 still focuses Title!
+            if 200 <= py <= 258:
+                self.focused = "title"
+                self.kbd_open = True
+                return
+            if 260 <= py <= 456 and not self.kbd_open or (260 <= py <= 456):
+                # Do not steal tap into body when tapping upper nav header (py <= 120)
+                self.focused = "body"
+                self.kbd_open = True
+                return
+            if px >= 310 and py <= 90 and not self.kbd_open:
+                self.draft_confirm_open = True
+                return
+            if (not self.kbd_open) and 730 <= py <= 770 and px <= 180:
+                self.decl_open = True
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return None
+
+        async def input_text(self, text: str, submit: bool = False, **kwargs) -> None:
+            if self.focused == "title":
+                self.title_val = (self.title_val + text)[:20]
+            elif self.focused == "body":
+                self.body_val += text
+
+    # Direct XML body helper check matches live XHS coordinates strictly below Title hit-slop
+    drv = _RealPublishQuirksDriver()
+    body_pt = find_xml_editor_body_xy(await drv.source_xml())
+    assert body_pt is not None
+    assert body_pt[1] * 896.0 > 260.0
+
+    async def fake_analyze(_: bytes) -> ScreenPerception:
+        if drv.saved:
+            return ScreenPerception(scene="XHS_HOME_FEED", blocks=[OCRBlock(text="发现", x=0.45, y=0.06, w=0.10, h=0.02)], full_text="关注 | 发现")
+        if drv.draft_confirm_open:
+            # Message block with '保存' appears BEFORE the exact '保存' button, matching real Vision OCR order!
+            return ScreenPerception(
+                scene="OTHER",
+                blocks=[
+                    OCRBlock(text="确认保存笔记至草稿箱吗？", x=0.25, y=0.46, w=0.50, h=0.03),
+                    OCRBlock(text="取消", x=0.20, y=0.52, w=0.28, h=0.04),
+                    OCRBlock(text="保存", x=0.52, y=0.52, w=0.30, h=0.04),
+                ],
+                full_text="确认保存笔记至草稿箱吗？ | 取消 | 保存",
+            )
+        if drv.decl_open:
+            return ScreenPerception(
+                scene="OTHER",
+                blocks=[
+                    OCRBlock(text="含 AI 合成内容", x=0.06, y=0.76, w=0.30, h=0.03),
+                    OCRBlock(text="无需声明", x=0.08, y=0.93, w=0.16, h=0.03),
+                ],
+                full_text="原创声明 | 含 AI 合成内容 | 无需声明",
+            )
+        blocks = [
+            OCRBlock(text="存草稿", x=0.77, y=0.05, w=0.18, h=0.03),
+            OCRBlock(text="添加标题", x=0.04, y=0.22, w=0.20, h=0.04),
+            OCRBlock(text="添加正文", x=0.04, y=0.27, w=0.20, h=0.02),  # at cy=0.28 -> edge of Title hit-slop!
+        ]
+        # Intentionally OMIT '完成' from OCR when kbd_open=True so XML toolbar button resolution is exercised!
+        if not drv.kbd_open:
+            blocks.append(OCRBlock(text="笔记内容声明", x=0.04, y=0.83, w=0.28, h=0.02))
+        return ScreenPerception(scene="OTHER", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+    dm = DeviceManager()
+    pm = PublishManager(dm, WorkerRegistry(dm))
+    monkeypatch.setattr(pub_mod, "analyze_screen", fake_analyze)
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(pub_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+
+    ok, err = await pm._execute_real_xhs_publish(
+        301, drv, "深灰大衣只加一点酒红，你选哪边？", "同一件深灰大衣\n\n看第2张", [], 1, "draft", True, pre_warmup=False
+    )
+    assert ok is True, err
+    assert drv.title_val == "深灰大衣只加一点酒红，你选哪边？"
+    assert drv.body_val.startswith("同一件深灰大衣")
+    assert drv.ai_checked is True
+    assert drv.saved is True

@@ -865,3 +865,24 @@ def find_xml_menu_button(
         sub_hits.sort(key=lambda item: item[0])
         return (sub_hits[0][1], sub_hits[0][2])
     return None
+
+
+def find_xml_editor_body_xy(source_xml: str) -> tuple[float, float] | None:
+    """Locate a safe tap point inside XHS publish-editor body TextView, strictly clear of Title hit-slop."""
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
+        return None
+    root, app_w, app_h = parsed
+    for el in root.iter("XCUIElementTypeTextView"):
+        if el.attrib.get("visible", "true") != "true" or el.attrib.get("enabled", "true") == "false":
+            continue
+        box = _el_norm_box(el, app_w, app_h)
+        if not box:
+            continue
+        cx, _, top_y, bot_y = box
+        name = (el.attrib.get("name") or el.attrib.get("label") or "").strip()
+        px_h = (bot_y - top_y) * app_h
+        if px_h >= 75 and 0.22 <= top_y <= 0.48 and ("正文" in name or px_h >= 120):
+            safe_cy = min(bot_y - 0.03, top_y + min((bot_y - top_y) * 0.40, 80.0 / app_h))
+            return (max(0.25, min(0.65, cx)), safe_cy)
+    return None
