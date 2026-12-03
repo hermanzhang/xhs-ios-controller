@@ -4978,4 +4978,98 @@ async def test_parse_note_detail_filters_chrome_headers_pinned_badge_and_author_
         assert [r.user_name for r in rows] == ["薯薯王"]
 
 
+@pytest.mark.asyncio
+async def test_multidevice_interactions_isolation_and_concurrent_sync(isolated_db, monkeypatch) -> None:
+    import asyncio
+    import time
+    from httpx import ASGITransport, AsyncClient
+    from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import app, device_manager, worker_registry
+    from backend.models.orm import RepliedRecord
+
+    shared_title = "秋冬短裙穿搭指南"
+    fp = compute_note_fingerprint(shared_title)
+    async with isolated_db() as db:
+        db.add_all(
+            [
+                RepliedRecord(
+                    device_udid="dev-multi-a",
+                    channel="comment",
+                    note_fingerprint=fp,
+                    note_title=shared_title,
+                    user_name="粉丝A",
+                    comment_hash=compute_comment_hash("粉丝A", "A机评论"),
+                    comment_text="A机评论",
+                    status="pending",
+                ),
+                RepliedRecord(
+                    device_udid="dev-multi-b",
+                    channel="comment",
+                    note_fingerprint=fp,
+                    note_title=shared_title,
+                    user_name="粉丝B",
+                    comment_hash=compute_comment_hash("粉丝B", "B机评论"),
+                    comment_text="B机评论",
+                    status="sent",
+                    reply_text="B机已回",
+                ),
+            ]
+        )
+        await db.commit()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Same note title on two different devices must appear as two distinct groups
+        groups = (await client.get("/api/interactions/notes")).json()
+        matched = [g for g in groups if g["note_fingerprint"] == fp]
+        assert len(matched) == 2
+        assert {g["device_udid"] for g in matched} == {"dev-multi-a", "dev-multi-b"}
+
+        # 2. Deleting note group scoped to dev-multi-a must leave dev-multi-b intact
+        del_res = await client.delete(f"/api/interactions/notes/{fp}?device_udid=dev-multi-a")
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted_count"] == 1
+        after = [g for g in (await client.get("/api/interactions/notes")).json() if g["note_fingerprint"] == fp]
+        assert len(after) == 1
+        assert after[0]["device_udid"] == "dev-multi-b"
+
+        # 3. Multi-device sync runs concurrently via asyncio.gather and aggregates counts
+        device_manager.runtimes["dev-multi-a"] = ManagedRuntime(
+            udid="dev-multi-a", connection_type="usb", wda_port=8110, mjpeg_port=9110, wda_ready=True, driver=object()
+        )
+        device_manager.runtimes["dev-multi-b"] = ManagedRuntime(
+            udid="dev-multi-b", connection_type="usb", wda_port=8111, mjpeg_port=9111, wda_ready=True, driver=object()
+        )
+
+        async def _fake_sync(self, *, auto_navigate: bool = True, mode: str = "quick", clean_dirty: bool = True):
+            await asyncio.sleep(0.25)
+            return {
+                "scene": "XHS_PROFILE" if mode == "full" else "XHS_COMMENT_NOTIFICATIONS",
+                "scene_label": "个人主页笔记全量对账" if mode == "full" else "收到的评论和@",
+                "notes_scanned": 2 if mode == "full" else 0,
+                "captured": 3,
+                "new_count": 1,
+                "cleaned_count": 1,
+            }
+
+        monkeypatch.setattr(type(worker_registry.get_or_create("dev-multi-a")), "sync_visible_comments", _fake_sync)
+        try:
+            t0 = time.monotonic()
+            sync_res = await client.post("/api/interactions/sync", json={"device_udid": "", "mode": "full"})
+            elapsed = time.monotonic() - t0
+            assert sync_res.status_code == 200
+            body = sync_res.json()
+            assert body["notes_scanned"] == 4
+            assert body["captured"] == 6
+            assert body["new_count"] == 2
+            assert body["cleaned_count"] == 2
+            assert len(body["device_results"]) == 2
+            assert "并发同步 2 台设备" in body["message"]
+            # Two 0.25s tasks running concurrently must finish well under 0.45s
+            assert elapsed < 0.45
+        finally:
+            device_manager.runtimes.pop("dev-multi-a", None)
+            device_manager.runtimes.pop("dev-multi-b", None)
+
+
 

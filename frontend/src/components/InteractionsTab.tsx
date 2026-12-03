@@ -57,6 +57,8 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
   const [executeOnPhone, setExecuteOnPhone] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
 
+  const groupKey = (g: NoteInteractionGroup) => `${g.device_udid}::${g.note_fingerprint}`;
+
   const loadInteractions = useCallback(async () => {
     try {
       const params = new URLSearchParams();
@@ -66,7 +68,13 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
       if (searchQ.trim()) params.set('q', searchQ.trim());
       const data = await apiFetch<NoteInteractionGroup[]>(`/api/interactions/notes?${params.toString()}`);
       setGroups(data);
-      setSelectedFp((prev) => (prev && data.some((g) => g.note_fingerprint === prev) ? prev : data[0]?.note_fingerprint || ''));
+      setSelectedFp((prev) =>
+        prev && data.some((g) => `${g.device_udid}::${g.note_fingerprint}` === prev)
+          ? prev
+          : data[0]
+            ? `${data[0].device_udid}::${data[0].note_fingerprint}`
+            : '',
+      );
     } catch {
       // Ignore transient poll error
     }
@@ -78,7 +86,7 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
     return () => clearInterval(timer);
   }, [loadInteractions]);
 
-  const activeGroup = groups.find((g) => g.note_fingerprint === selectedFp) || groups[0] || null;
+  const activeGroup = groups.find((g) => groupKey(g) === selectedFp) || groups[0] || null;
 
   const handleSyncPhone = async (mode: 'quick' | 'full') => {
     setSyncing(true);
@@ -333,13 +341,15 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem', maxBlockSize: '68vh', overflowY: 'auto' }}>
               {groups.map((grp) => {
-                const selected = activeGroup?.note_fingerprint === grp.note_fingerprint;
+                const gKey = groupKey(grp);
+                const selected = activeGroup ? groupKey(activeGroup) === gKey : false;
                 const latest = grp.items[0];
+                const devLabel = devices.find((d) => d.udid === grp.device_udid)?.alias || grp.device_udid;
                 return (
                   <button
-                    key={grp.note_fingerprint}
+                    key={gKey}
                     type="button"
-                    onClick={() => setSelectedFp(grp.note_fingerprint)}
+                    onClick={() => setSelectedFp(gKey)}
                     style={{
                       textAlign: 'left',
                       display: 'flex',
@@ -367,6 +377,9 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                         {latest ? `${latest.user_name}: ${latest.comment_text}` : ''}
                       </div>
                       <div className="toolbar" style={{ marginBlockStart: '0.35rem', gap: '0.35rem' }}>
+                        {devices.length > 1 && (
+                          <span className="status-pill" style={{ fontSize: '0.7rem' }}>{devLabel}</span>
+                        )}
                         <span className="status-pill running" style={{ fontSize: '0.72rem' }}>已回 {grp.sent_count}</span>
                         {grp.pending_count > 0 && (
                           <span className="status-pill paused_captcha" style={{ fontSize: '0.72rem' }}>待回 {grp.pending_count}</span>

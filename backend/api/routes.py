@@ -732,41 +732,56 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             stmt = stmt.where(RepliedRecord.status == status)
         rows = (await db.execute(stmt)).scalars().all()
 
-        # Map published task titles -> first media preview URL, plus harvested profile note covers
+        # Map (device_udid, title) -> first media preview URL, plus per-device harvested profile note covers
         pub_rows = (
-            await db.execute(select(PublishTask).order_by(PublishTask.created_at.desc()).limit(100))
+            await db.execute(select(PublishTask).order_by(PublishTask.created_at.desc()).limit(200))
         ).scalars().all()
+        cover_by_dev_title: dict[tuple[str, str], str] = {}
         cover_by_title: dict[str, str] = {}
         for p in pub_rows:
             tkey = (p.title or "").strip()
-            if tkey and tkey not in cover_by_title:
-                ser = _serialize_publish_task(p)
-                if ser["media_urls"]:
-                    cover_by_title[tkey] = ser["media_urls"][0]
+            if not tkey:
+                continue
+            ser = _serialize_publish_task(p)
+            if ser["media_urls"]:
+                cover_by_dev_title.setdefault((p.device_udid, tkey), ser["media_urls"][0])
+                cover_by_title.setdefault(tkey, ser["media_urls"][0])
         note_cover_dir = SCREENSHOT_DIR.parent / "note_covers"
+        cover_by_safe_udid_title: dict[tuple[str, str], str] = {}
         for idx_file in note_cover_dir.glob("index_*.json") if note_cover_dir.exists() else []:
+            safe_u = idx_file.stem[len("index_") :]
             try:
                 entries = json.loads(idx_file.read_text(encoding="utf-8"))
                 for tkey, fname in entries.items():
-                    if tkey and tkey not in cover_by_title and (note_cover_dir / fname).exists():
-                        cover_by_title[tkey] = f"/api/note-covers/{fname}"
+                    if tkey and (note_cover_dir / fname).exists():
+                        url = f"/api/note-covers/{fname}"
+                        cover_by_safe_udid_title.setdefault((safe_u, tkey), url)
+                        cover_by_title.setdefault(tkey, url)
             except Exception:
                 pass
 
         kw = q.strip().lower()
-        grouped: dict[str, dict[str, Any]] = {}
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
         for r in rows:
             if kw:
                 hay = f"{r.note_title} {r.user_name} {r.comment_text} {r.reply_text}".lower()
                 if kw not in hay:
                     continue
-            key = r.note_fingerprint or r.note_title or "default_note"
-            if key not in grouped:
+            fp_key = r.note_fingerprint or r.note_title or "default_note"
+            grp_key = (r.device_udid, fp_key)
+            if grp_key not in grouped:
                 title = r.note_title or "小红书笔记互动"
-                grouped[key] = {
-                    "note_fingerprint": key,
+                t_clean = title.strip()
+                safe_u = "".join(ch for ch in (r.device_udid or "") if ch.isalnum() or ch in "_-") or "default"
+                cover_url = (
+                    cover_by_dev_title.get((r.device_udid, t_clean))
+                    or cover_by_safe_udid_title.get((safe_u, t_clean))
+                    or cover_by_title.get(t_clean, "")
+                )
+                grouped[grp_key] = {
+                    "note_fingerprint": fp_key,
                     "note_title": title,
-                    "cover_url": cover_by_title.get(title.strip(), ""),
+                    "cover_url": cover_url,
                     "device_udid": r.device_udid,
                     "total_count": 0,
                     "sent_count": 0,
@@ -775,7 +790,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                     "latest_at": _iso_utc(r.created_at),
                     "items": [],
                 }
-            grp = grouped[key]
+            grp = grouped[grp_key]
             grp["total_count"] += 1
             if r.status == "sent":
                 grp["sent_count"] += 1
@@ -829,32 +844,47 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
 
         mode = body.mode if body else "quick"
         clean_dirty = body.clean_dirty if body else True
+
+        async def _sync_one(u: str) -> dict[str, Any]:
+            return await workers.get_or_create(u).sync_visible_comments(
+                auto_navigate=True,
+                mode=mode,
+                clean_dirty=clean_dirty,
+            )
+
+        raw_results = await asyncio.gather(*(_sync_one(u) for u in target_udids), return_exceptions=True)
+
         synced_total = 0
         captured_total = 0
         cleaned_total = 0
         notes_scanned = 0
         last_scene = ""
         scene_label = ""
-        for u in target_udids:
-            try:
-                res = await workers.get_or_create(u).sync_visible_comments(
-                    auto_navigate=True,
-                    mode=mode,
-                    clean_dirty=clean_dirty,
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        device_results: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for u, res in zip(target_udids, raw_results):
+            if isinstance(res, Exception):
+                errors.append(f"{u[:8]}: {res}")
+                device_results.append({"device_udid": u, "ok": False, "error": str(res)})
+                continue
             synced_total += int(res.get("new_count", 0))
             captured_total += int(res.get("captured", 0))
             cleaned_total += int(res.get("cleaned_count", 0))
             notes_scanned += int(res.get("notes_scanned", 0))
             last_scene = str(res.get("scene", ""))
             scene_label = str(res.get("scene_label", last_scene))
+            device_results.append({"device_udid": u, "ok": True, **res})
+
+        if errors and len(errors) == len(target_udids):
+            raise HTTPException(status_code=400, detail="；".join(errors))
+
+        dev_prefix = f"并发同步 {len(target_udids)} 台设备 · " if len(target_udids) > 1 else ""
         clean_seg = f"，清理异常 {cleaned_total} 条" if cleaned_total else ""
+        err_seg = f"（{len(errors)} 台失败：{errors[0]}）" if errors else ""
         if mode == "full":
-            msg = f"全量对账完成 · 核查 {notes_scanned} 篇笔记，扫描 {captured_total} 条评论，新增待回复 {synced_total} 条{clean_seg}"
+            msg = f"{dev_prefix}全量对账完成 · 核查 {notes_scanned} 篇笔记，扫描 {captured_total} 条评论，新增待回复 {synced_total} 条{clean_seg}{err_seg}"
         else:
-            msg = f"已自动定位到 [{scene_label or last_scene}]，识别 {captured_total} 条评论，新增待回复 {synced_total} 条{clean_seg}"
+            msg = f"{dev_prefix}已自动定位到 [{scene_label or last_scene}]，识别 {captured_total} 条评论，新增待回复 {synced_total} 条{clean_seg}{err_seg}"
         return {
             "ok": True,
             "mode": mode,
@@ -864,6 +894,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "captured": captured_total,
             "new_count": synced_total,
             "cleaned_count": cleaned_total,
+            "device_results": device_results,
             "message": msg,
         }
 
