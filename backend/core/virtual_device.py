@@ -67,6 +67,7 @@ class VirtualDeviceSession:
     width: int = 390
     height: int = 844
     pushed_media_count: int = 0
+    last_pushed_media_type: str = "photo"
     published_notes: list[dict[str, str]] = field(default_factory=list)
     prev_scene: ScreenScene = "XHS_COMMENT_NOTIFICATIONS"
     search_query: str = ""
@@ -303,8 +304,16 @@ class VirtualDeviceSession:
         self.unread_dm = 1
         self.scene = "XHS_MESSAGES_LIST"
 
-    async def save_media_to_photos(self, media_bytes: bytes) -> None:
+    async def save_media_to_photos(
+        self, media_bytes: bytes, *, media_type: str = "auto", filename: str = ""
+    ) -> None:
         self.pushed_media_count += 1
+        if media_type in ("photo", "video"):
+            self.last_pushed_media_type = media_type
+        elif filename.lower().endswith((".mp4", ".mov", ".m4v")) or (len(media_bytes) >= 12 and media_bytes[4:8] == b"ftyp"):
+            self.last_pushed_media_type = "video"
+        else:
+            self.last_pushed_media_type = "photo"
 
     def publish_note(self, title: str, full_content: str, image_count: int, mode: str = "publish", mark_ai_content: bool = True) -> None:
         self.note_title = title

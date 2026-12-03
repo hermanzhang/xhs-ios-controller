@@ -4,6 +4,7 @@ import asyncio
 import base64
 import math
 import random
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -376,9 +377,29 @@ class WDAClient:
     async def press_home(self) -> None:
         await self._request("POST", "/wda/homescreen", retries=1, timeout=10.0)
 
-    async def save_media_to_photos(self, media_bytes: bytes) -> None:
+    async def save_media_to_photos(
+        self, media_bytes: bytes, *, media_type: str = "auto", filename: str = ""
+    ) -> None:
+        resolved_kind = media_type if media_type in ("photo", "video") else "photo"
+        if media_type == "auto":
+            ext = Path(filename).suffix.lower() if filename else ""
+            has_ftyp = len(media_bytes) >= 12 and media_bytes[4:8] == b"ftyp"
+            if ext in {".mp4", ".mov", ".m4v"} or has_ftyp:
+                resolved_kind = "video"
+        resolved_name = filename or ("video.mp4" if resolved_kind == "video" else "photo.jpg")
         encoded = base64.b64encode(media_bytes).decode("ascii")
-        resp = await self._request("POST", "/wda/saveMedia", retries=1, json={"content": encoded}, timeout=35.0)
+        timeout = 120.0 if resolved_kind == "video" else 35.0
+        resp = await self._request(
+            "POST",
+            "/wda/saveMedia",
+            retries=1,
+            json={"content": encoded, "mediaType": resolved_kind, "filename": resolved_name},
+            timeout=timeout,
+        )
         if resp.status_code == 404:
             raise RuntimeError("当前手机上的 WDA 不支持 /wda/saveMedia，请使用项目内新版 WDA 重新编译安装一次")
+        if resolved_kind == "video" and resp.status_code == 400 and "Failed to decode image from data" in resp.text:
+            raise RuntimeError(
+                "当前手机上运行的 WDA 仍是旧版（仅支持写入图片，不支持写入视频），请用 Xcode 打开 vendor/WebDriverAgent 按 Cmd+U 重新编译安装一次"
+            )
         resp.raise_for_status()

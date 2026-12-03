@@ -222,6 +222,8 @@ export interface PublishTaskItem {
   tags: string[];
   media_count: number;
   media_urls: string[];
+  media_type?: 'image' | 'video';
+  cover_url?: string;
   mode: 'publish' | 'draft';
   source: 'api' | 'upload' | 'ui';
   mark_ai_content: boolean;

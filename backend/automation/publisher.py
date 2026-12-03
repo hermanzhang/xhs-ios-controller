@@ -6,6 +6,7 @@ import io
 import json
 import random
 import re
+import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -154,36 +155,255 @@ def _prepare_publish_tags(tags: list[str], *, shuffle_tags: bool = True) -> list
     return cleaned
 
 
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"})
+IOS_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v"})
+
+
+def is_video_path(path: Path | str) -> bool:
+    return Path(str(path)).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def _detect_video_source(item: str, head_bytes: bytes, content_type: str = "") -> tuple[bool, str]:
+    """Detect whether an upload/path/URL/base64 item is a video and return (is_video, ext)."""
+    low_item = (item or "").strip().lower()
+    ct = (content_type or "").split(";")[0].strip().lower()
+
+    if low_item.startswith("data:video/"):
+        mime = low_item[5:].split(";", 1)[0]
+        ext_map = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/x-m4v": ".m4v", "video/webm": ".webm"}
+        return True, ext_map.get(mime, ".mp4")
+
+    if not low_item.startswith("data:"):
+        clean_path = low_item.split("?", 1)[0].split("#", 1)[0]
+        ext = Path(clean_path).suffix.lower()
+        if ext in VIDEO_EXTENSIONS:
+            return True, ext
+
+    if ct.startswith("video/"):
+        ext_map = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/x-m4v": ".m4v", "video/webm": ".webm", "video/x-matroska": ".mkv"}
+        return True, ext_map.get(ct, ".mp4")
+
+    if len(head_bytes) >= 12 and head_bytes[4:8] == b"ftyp":
+        brand = head_bytes[8:12]
+        return True, ".mov" if brand == b"qt  " else ".mp4"
+    if head_bytes.startswith(b"\x1a\x45\xdf\xa3"):
+        return True, ".webm"
+    if len(head_bytes) >= 12 and head_bytes[:4] == b"RIFF" and head_bytes[8:12] == b"AVI ":
+        return True, ".avi"
+    return False, ".jpg"
+
+
+async def _run_proc(*args: str, timeout: float = 120.0) -> tuple[int, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return -1, b"", b"timeout"
+    return int(proc.returncode or 0), out, err
+
+
+async def _probe_video_codec(path: Path) -> str:
+    ffprobe_bin = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    if not Path(ffprobe_bin).exists():
+        return ""
+    rc, out, _ = await _run_proc(
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+        timeout=15.0,
+    )
+    if rc == 0:
+        return out.decode("utf-8", errors="ignore").strip().splitlines()[0].strip().lower() if out.strip() else ""
+    return ""
+
+
+async def _extract_video_cover_and_dhash(video_path: Path, cover_path: Path) -> str:
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        return ""
+    for ss in ("0.3", "0"):
+        rc, _, _ = await _run_proc(
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            ss,
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(cover_path),
+            timeout=25.0,
+        )
+        if rc == 0 and cover_path.exists() and cover_path.stat().st_size > 0:
+            break
+    if not cover_path.exists() or cover_path.stat().st_size == 0:
+        return ""
+    try:
+        with Image.open(cover_path) as im:
+            return _compute_dhash(im.convert("RGB"))
+    except Exception:
+        return ""
+
+
+async def _prepare_video_asset(
+    src_path: Path,
+    target_dir: Path,
+    idx: int,
+    ext: str,
+    *,
+    perturb: bool = True,
+) -> tuple[Path, str]:
+    """Ensure video is iOS Photos compatible (.mp4/.mov/.m4v H.264/HEVC), strip dup metadata, and extract cover."""
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    has_ffmpeg = Path(ffmpeg_bin).exists()
+    codec = await _probe_video_codec(src_path) if has_ffmpeg else ""
+    ios_friendly_ext = ext if ext in IOS_VIDEO_EXTENSIONS else ".mp4"
+    ios_friendly_codec = (not codec) or codec in {"h264", "hevc", "h265", "mpeg4"}
+    needs_transcode = (ext not in IOS_VIDEO_EXTENSIONS) or (not ios_friendly_codec)
+
+    if needs_transcode:
+        if not has_ffmpeg:
+            raise ValueError(f"当前系统未安装 ffmpeg，无法将 {ext} 视频转换为 iPhone 支持的 MP4 格式")
+        out_path = target_dir / f"{idx:02d}.mp4"
+        rc, _, err = await _run_proc(
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(src_path),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+            timeout=180.0,
+        )
+        if rc != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            raise ValueError(f"视频转码为 MP4 失败：{err.decode('utf-8', errors='ignore')[-200:]}")
+    else:
+        out_path = target_dir / f"{idx:02d}{ios_friendly_ext}"
+        remux_ok = False
+        if perturb and has_ffmpeg:
+            rc, _, _ = await _run_proc(
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_path),
+                "-map_metadata",
+                "-1",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+                timeout=45.0,
+            )
+            remux_ok = rc == 0 and out_path.exists() and out_path.stat().st_size > 0
+        if not remux_ok and src_path.resolve() != out_path.resolve():
+            shutil.copyfile(src_path, out_path)
+
+    cover_path = target_dir / f"{idx:02d}_cover.jpg"
+    dhash = await _extract_video_cover_and_dhash(out_path, cover_path)
+    return out_path, dhash
+
+
 async def resolve_media_inputs(
     images: list[str], task_key: str, *, perturb: bool = True
 ) -> tuple[list[Path], list[str]]:
-    """Normalize local file paths, HTTP URLs, or base64 strings into perturbed JPEG files + dHashes."""
+    """Normalize local paths, HTTP URLs, or base64 strings into iOS-ready images or MP4/MOV video + cover."""
     target_dir = PUBLISH_MEDIA_DIR / task_key
     target_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
     hashes: list[str] = []
+    kinds: list[str] = []
 
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as http:
+    async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as http:
         for idx, raw_item in enumerate(images, start=1):
             item = (raw_item or "").strip()
             if not item:
                 continue
 
-            raw_bytes: bytes
+            raw_bytes: bytes | None = None
+            local_src: Path | None = None
+            content_type = ""
             if item.startswith("http://") or item.startswith("https://"):
                 resp = await http.get(item)
                 resp.raise_for_status()
                 raw_bytes = resp.content
-            elif item.startswith("data:image") and "," in item:
-                _, b64_part = item.split(",", 1)
+                content_type = resp.headers.get("content-type", "")
+            elif (item.startswith("data:image") or item.startswith("data:video")) and "," in item:
+                header, b64_part = item.split(",", 1)
+                if "video/" in header.lower():
+                    content_type = header[5:].split(";", 1)[0]
                 raw_bytes = base64.b64decode(b64_part)
             elif len(item) > 128 and "/" not in item and "\\" not in item:
                 raw_bytes = base64.b64decode(item)
             else:
                 local_path = Path(item).expanduser()
                 if not local_path.exists() or not local_path.is_file():
-                    raise FileNotFoundError(f"图片文件不存在：{item}")
-                raw_bytes = local_path.read_bytes()
+                    raise FileNotFoundError(f"媒体文件不存在：{item}")
+                local_src = local_path
+
+            if local_src is not None:
+                with local_src.open("rb") as fh:
+                    head = fh.read(32)
+            else:
+                assert raw_bytes is not None
+                head = raw_bytes[:32]
+
+            is_vid, vid_ext = _detect_video_source(item, head, content_type)
+            if is_vid:
+                kinds.append("video")
+                if "image" in kinds:
+                    raise ValueError("小红书暂不支持在同一个发布任务中混传视频与图片，请分开发布")
+                if kinds.count("video") > 1:
+                    raise ValueError("小红书视频笔记每次仅支持发布 1 个视频")
+
+                tmp_src = local_src
+                cleanup_tmp = False
+                if tmp_src is None:
+                    assert raw_bytes is not None
+                    tmp_src = target_dir / f"raw_{idx:02d}{vid_ext}"
+                    tmp_src.write_bytes(raw_bytes)
+                    cleanup_tmp = True
+                try:
+                    out_path, dhash = await _prepare_video_asset(
+                        tmp_src, target_dir, idx, vid_ext, perturb=perturb
+                    )
+                finally:
+                    if cleanup_tmp and tmp_src.exists():
+                        tmp_src.unlink(missing_ok=True)
+                if dhash:
+                    hashes.append(dhash)
+                saved.append(out_path)
+                continue
+
+            kinds.append("image")
+            if "video" in kinds:
+                raise ValueError("小红书暂不支持在同一个发布任务中混传视频与图片，请分开发布")
+            if raw_bytes is None and local_src is not None:
+                raw_bytes = local_src.read_bytes()
+            assert raw_bytes is not None
 
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 rgb = img.convert("RGB")
@@ -197,7 +417,7 @@ async def resolve_media_inputs(
                 saved.append(out_path)
 
     if not saved:
-        raise ValueError("未解析到任何有效图片")
+        raise ValueError("未解析到任何有效图片或视频")
     return saved, hashes
 
 
@@ -252,11 +472,21 @@ def _load_target_vectors(media_paths: list[Path] | None) -> list[list[float]]:
     for p in media_paths[:9]:
         if not p.exists() or not p.is_file():
             return []
-        try:
-            with Image.open(p) as im:
-                vecs.append(compute_thumb_vector(im, crop_square=True))
-        except Exception:
-            return []
+        if is_video_path(p):
+            cover = p.with_name(f"{p.stem}_cover.jpg")
+            if not cover.exists():
+                return []
+            try:
+                with Image.open(cover) as im:
+                    vecs.append(compute_thumb_vector(im, crop_square=True, mask_video_duration=True))
+            except Exception:
+                return []
+        else:
+            try:
+                with Image.open(p) as im:
+                    vecs.append(compute_thumb_vector(im, crop_square=True))
+            except Exception:
+                return []
     return vecs
 
 
@@ -284,9 +514,16 @@ def _nearest_cell_selected(layout: PickerLayout, ref: PickerCell) -> bool:
     return best.is_selected
 
 
-def _find_nearest_unselected_cell(layout: PickerLayout, ref: PickerCell) -> PickerCell | None:
+def _find_nearest_unselected_cell(
+    layout: PickerLayout, ref: PickerCell, *, media_kind: str = "image"
+) -> PickerCell | None:
+    want_video = media_kind == "video"
     best = min(
-        (c for c in layout.cells if not c.is_selected and not c.is_video),
+        (
+            c
+            for c in layout.cells
+            if not c.is_selected and (c.is_video or layout.videos_tab_selected if want_video else not c.is_video)
+        ),
         key=lambda c: abs(c.x - ref.x) + abs(c.y - ref.y),
         default=None,
     )
@@ -442,8 +679,9 @@ class PublishManager:
                         f"发布合规预检拦截，包含高危违禁或导流词：{', '.join(risk_hits[:5])}；请修改文案或改用草稿模式"
                     )
 
+            media_inputs = [*req.images, *getattr(req, "videos", [])]
             media_paths, media_hashes = await resolve_media_inputs(
-                req.images,
+                media_inputs,
                 task_key,
                 perturb=bool(getattr(setting, "publish_media_perturb_enabled", True)),
             )
@@ -732,20 +970,32 @@ class PublishManager:
         try:
             if was_worker_running:
                 await self.workers.stop_device(task.device_udid, status="online", action_label="暂停值守·执行自动发布")
-            await self._update_task(task_id, status="running", progress="正在将图片写入手机相册...")
             media_paths = [Path(p) for p in json.loads(task.media_paths_json or "[]")]
+            media_kind = "video" if any(is_video_path(p) for p in media_paths) else "image"
+            await self._update_task(
+                task_id,
+                status="running",
+                progress="正在将视频写入手机相册..." if media_kind == "video" else "正在将图片写入手机相册...",
+            )
             tags = json.loads(task.tags_json or "[]")
             full_content = _format_full_content(task.content, tags)
 
             # Push in forward order so chronological bottom-up pickers align 01..N left-to-right;
-            # real-iOS picker matches each saved image visually regardless of album sort order.
+            # real-iOS picker matches each saved image/video visually regardless of album sort order.
             is_virtual_drv = isinstance(rt.driver, VirtualDeviceSession)
-            for img_path in media_paths:
-                await rt.driver.save_media_to_photos(img_path.read_bytes())
+            for media_path in media_paths:
+                await rt.driver.save_media_to_photos(
+                    media_path.read_bytes(),
+                    media_type="video" if is_video_path(media_path) else "photo",
+                    filename=media_path.name,
+                )
                 await asyncio.sleep(0.1 if is_virtual_drv else random.uniform(0.85, 2.05))
 
             if is_virtual_drv:
-                await self._update_task(task_id, progress="演示机模拟进入小红书发布器选图...")
+                await self._update_task(
+                    task_id,
+                    progress="演示机模拟进入小红书发布器选视频..." if media_kind == "video" else "演示机模拟进入小红书发布器选图...",
+                )
                 await asyncio.sleep(0.6)
                 if task.mark_ai_content:
                     await self._update_task(task_id, progress="演示机模拟勾选「AI 生成内容」自主声明...")
@@ -772,6 +1022,7 @@ class PublishManager:
                     humanize_typing=bool(getattr(setting, "humanize_typing_enabled", True)) if setting else True,
                     pre_warmup=bool(getattr(setting, "publish_pre_warmup_enabled", True)) if setting else True,
                     media_paths=media_paths,
+                    media_kind=media_kind,
                 )
                 if not ok:
                     if err == "CAPTCHA_BLOCK":
@@ -1257,10 +1508,12 @@ class PublishManager:
         perc: Any,
         layout: PickerLayout,
         screen_img: Image.Image,
+        *,
+        media_kind: str = "image",
     ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
         for _ in range(3):
             tappable, clipped, clip_dir, _ = find_matching_cell(
-                target_vecs, target_idx, layout, screen_img
+                target_vecs, target_idx, layout, screen_img, media_kind=media_kind
             )
             if tappable is not None:
                 return perc, layout, screen_img, tappable
@@ -1277,7 +1530,9 @@ class PublishManager:
                 return perc, new_layout, new_img, None
             layout, screen_img = new_layout, new_img
             if _picker_layout_signature(layout) == prev_sig:
-                tappable2, _, _, _ = find_matching_cell(target_vecs, target_idx, layout, screen_img)
+                tappable2, _, _, _ = find_matching_cell(
+                    target_vecs, target_idx, layout, screen_img, media_kind=media_kind
+                )
                 return perc, layout, screen_img, tappable2
         return perc, layout, screen_img, None
 
@@ -1292,6 +1547,7 @@ class PublishManager:
         *,
         swipe_args: tuple[float, float, float, float],
         max_swipes: int,
+        media_kind: str = "image",
     ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
         fx, fy, tx, ty = swipe_args
         for _ in range(max_swipes):
@@ -1303,7 +1559,7 @@ class PublishManager:
                 return perc, new_layout, new_img, None
             layout, screen_img = new_layout, new_img
             perc, layout2, img2, found = await self._locate_target_with_nudges(
-                driver, target_vecs, target_idx, perc, layout, screen_img
+                driver, target_vecs, target_idx, perc, layout, screen_img, media_kind=media_kind
             )
             if layout2 is None or img2 is None:
                 return perc, layout2, img2, None
@@ -1322,14 +1578,17 @@ class PublishManager:
         perc: Any,
         layout: PickerLayout,
         screen_img: Image.Image,
+        *,
+        media_kind: str = "image",
     ) -> tuple[Any, PickerLayout | None]:
         total = len(target_vecs)
+        unit_label = "个待发布视频" if media_kind == "video" else "张待发布图片"
         for target_idx in range(total):
             await self._update_task(
-                task_id, progress=f"正在视觉匹配并勾选第 {target_idx + 1}/{total} 张待发布图片..."
+                task_id, progress=f"正在视觉匹配并勾选第 {target_idx + 1}/{total} {unit_label}..."
             )
             perc, layout2, img2, found = await self._locate_target_with_nudges(
-                driver, target_vecs, target_idx, perc, layout, screen_img
+                driver, target_vecs, target_idx, perc, layout, screen_img, media_kind=media_kind
             )
             if layout2 is None or img2 is None:
                 return perc, layout2
@@ -1339,7 +1598,7 @@ class PublishManager:
                 # Tray popup covers bottom row (or multi-row sets need scroll down toward newest items first)
                 perc, layout2, img2, found = await self._sweep_for_target(
                     driver, target_vecs, target_idx, perc, layout, screen_img,
-                    swipe_args=(0.50, 0.62, 0.50, 0.28), max_swipes=4,
+                    swipe_args=(0.50, 0.62, 0.50, 0.28), max_swipes=4, media_kind=media_kind,
                 )
                 if layout2 is None or img2 is None:
                     return perc, layout2
@@ -1349,22 +1608,27 @@ class PublishManager:
                 # Scan upward toward earlier items (multi-screen batches or newest-at-top sorting)
                 perc, layout2, img2, found = await self._sweep_for_target(
                     driver, target_vecs, target_idx, perc, layout, screen_img,
-                    swipe_args=(0.50, 0.30, 0.50, 0.72), max_swipes=8,
+                    swipe_args=(0.50, 0.30, 0.50, 0.72), max_swipes=8, media_kind=media_kind,
                 )
                 if layout2 is None or img2 is None:
                     return perc, layout2
                 layout, screen_img = layout2, img2
 
-            if found is None and layout.photos_tab_center and not layout.photos_tab_selected:
-                # Switch to pure '照片' tab to exclude mixed videos cleanly and rescan
-                await driver.tap_norm(*layout.photos_tab_center, jitter=False)
+            tab_xy = (
+                layout.videos_tab_center
+                if (media_kind == "video" and not layout.videos_tab_selected)
+                else (layout.photos_tab_center if (media_kind != "video" and not layout.photos_tab_selected) else None)
+            )
+            if found is None and tab_xy:
+                # Switch to '视频' tab for videos or '照片' tab for images and rescan
+                await driver.tap_norm(*tab_xy, jitter=False)
                 await asyncio.sleep(1.0)
                 perc, layout2, img2 = await self._capture_picker_state(driver)
                 if layout2 is None or img2 is None:
                     return perc, layout2
                 layout, screen_img = layout2, img2
                 perc, layout2, img2, found = await self._locate_target_with_nudges(
-                    driver, target_vecs, target_idx, perc, layout, screen_img
+                    driver, target_vecs, target_idx, perc, layout, screen_img, media_kind=media_kind
                 )
                 if layout2 is None or img2 is None:
                     return perc, layout2
@@ -1372,7 +1636,7 @@ class PublishManager:
                 if found is None:
                     perc, layout2, img2, found = await self._sweep_for_target(
                         driver, target_vecs, target_idx, perc, layout, screen_img,
-                        swipe_args=(0.50, 0.70, 0.50, 0.24), max_swipes=10,
+                        swipe_args=(0.50, 0.70, 0.50, 0.24), max_swipes=10, media_kind=media_kind,
                     )
                     if layout2 is None or img2 is None:
                         return perc, layout2
@@ -1380,7 +1644,7 @@ class PublishManager:
                 if found is None:
                     perc, layout2, img2, found = await self._sweep_for_target(
                         driver, target_vecs, target_idx, perc, layout, screen_img,
-                        swipe_args=(0.50, 0.30, 0.50, 0.74), max_swipes=10,
+                        swipe_args=(0.50, 0.30, 0.50, 0.74), max_swipes=10, media_kind=media_kind,
                     )
                     if layout2 is None or img2 is None:
                         return perc, layout2
@@ -1388,7 +1652,7 @@ class PublishManager:
 
             if found is None:
                 raise RuntimeError(
-                    f"未能在小红书相册中匹配到第 {target_idx + 1}/{total} 张待发布图片（已停止选图，避免误选相册中其他照片或视频）"
+                    f"未能在小红书相册中匹配到第 {target_idx + 1}/{total} {unit_label}（已停止选择，避免误选相册中其他照片或视频）"
                 )
 
             prev_count = layout.selected_count
@@ -1397,7 +1661,7 @@ class PublishManager:
             confirmed = False
             for tap_try in range(2):
                 await driver.tap_norm(tap_x, tap_y, jitter=False)
-                await asyncio.sleep(random.uniform(0.45, 0.72))
+                await asyncio.sleep(random.uniform(0.50, 0.80))
                 perc, post_layout, post_img = await self._capture_picker_state(driver)
                 if post_layout is None or post_img is None:
                     return perc, post_layout
@@ -1406,14 +1670,18 @@ class PublishManager:
                     confirmed = True
                     break
                 if tap_try == 0:
-                    re_cell = _find_nearest_unselected_cell(layout, found)
-                    if re_cell is not None:
+                    re_cell = _find_nearest_unselected_cell(layout, found, media_kind=media_kind)
+                    if media_kind == "video" and re_cell is not None:
+                        # Single-video tabs sometimes open preview on cell-center tap instead of corner button
+                        tap_x = (re_cell.x + re_cell.w / 2.0) / layout.win_w
+                        tap_y = (re_cell.y + re_cell.h / 2.0) / layout.win_h
+                    elif re_cell is not None:
                         tap_x = re_cell.btn_cx / layout.win_w
                         tap_y = re_cell.btn_cy / layout.win_h
 
             if not confirmed:
                 raise RuntimeError(
-                    f"已定位第 {target_idx + 1}/{total} 张待发布图片但勾选未生效（当前已选 {layout.selected_count} 张），已中止以防错发"
+                    f"已定位第 {target_idx + 1}/{total} {unit_label}但勾选未生效（当前已选 {layout.selected_count} 项），已中止以防错发"
                 )
 
         return perc, layout
@@ -1424,15 +1692,20 @@ class PublishManager:
         driver: Any,
         image_count: int,
         media_paths: list[Path] | None = None,
+        *,
+        media_kind: str = "image",
     ) -> Any:
-        await self._update_task(task_id, progress=f"正在选取刚推送的 {image_count} 张穿搭图...")
-        pick_total = min(9, max(1, image_count))
+        await self._update_task(
+            task_id,
+            progress="正在选取刚推送的待发布视频..." if media_kind == "video" else f"正在选取刚推送的 {image_count} 张穿搭图...",
+        )
+        pick_total = 1 if media_kind == "video" else min(9, max(1, image_count))
         target_vecs = _load_target_vectors(media_paths)
         perc, layout, screen_img = await self._capture_picker_state(driver)
 
         if target_vecs and layout is not None and screen_img is not None:
             perc, layout = await self._pick_visual_media_cells(
-                task_id, driver, target_vecs, perc, layout, screen_img
+                task_id, driver, target_vecs, perc, layout, screen_img, media_kind=media_kind
             )
         elif not any(k in perc.full_text for k in XHS_EDITOR_CUES):
             # Fallback 3-column checkbox grid (used only when XML / image bytes are unavailable, e.g. mock drivers)
@@ -1452,22 +1725,25 @@ class PublishManager:
                     raise RuntimeError("选图数量为 0，已中止点击「下一步」以防误触发空选状态")
                 next_xy = layout.next_btn_center
             else:
-                next_xy = await self._resolve_button_xy(driver, perc, ("下一步",))
+                next_cues = ("下一步", "完成", "使用") if media_kind == "video" else ("下一步",)
+                next_xy = await self._resolve_button_xy(driver, perc, next_cues)
             await driver.tap_norm(next_xy[0] if next_xy else 0.74, next_xy[1] if next_xy else 0.93)
-            await asyncio.sleep(random.uniform(1.4, 2.3))
+            await asyncio.sleep(random.uniform(1.8, 2.8) if media_kind == "video" else random.uniform(1.4, 2.3))
             perc = await self._snap_and_check_risk(driver)
 
-        # Filter/edit stage often requires a second '下一步'
-        for _ in range(2):
+        # Filter/trim/edit stage often requires a second '下一步' (or '完成'/'使用' for video trimmers)
+        edit_cues = ("下一步", "完成", "使用", "确认") if media_kind == "video" else ("下一步",)
+        max_next_steps = 3 if media_kind == "video" else 2
+        for _ in range(max_next_steps):
             if any(k in perc.full_text for k in XHS_EDITOR_CUES):
                 return perc
-            next2_xy = await self._resolve_button_xy(driver, perc, ("下一步",))
+            next2_xy = await self._resolve_button_xy(driver, perc, edit_cues)
             if next2_xy:
                 await driver.tap_norm(next2_xy[0], next2_xy[1])
-                await asyncio.sleep(random.uniform(1.2, 2.0))
+                await asyncio.sleep(random.uniform(1.6, 2.6) if media_kind == "video" else random.uniform(1.2, 2.0))
                 perc = await self._snap_and_check_risk(driver)
             else:
-                await asyncio.sleep(1.1)
+                await asyncio.sleep(1.3 if media_kind == "video" else 1.1)
                 perc = await self._snap_and_check_risk(driver)
                 if any(k in perc.full_text for k in XHS_EDITOR_CUES):
                     return perc
@@ -1491,11 +1767,14 @@ class PublishManager:
         humanize_typing: bool = True,
         pre_warmup: bool = True,
         media_paths: list[Path] | None = None,
+        media_kind: str = "image",
     ) -> tuple[bool, str]:
         try:
             perc = await self._ensure_xhs_open_picker(task_id, driver, pre_warmup=pre_warmup)
             if not any(k in perc.full_text for k in XHS_EDITOR_CUES):
-                perc = await self._advance_to_editor(task_id, driver, image_count, media_paths=media_paths)
+                perc = await self._advance_to_editor(
+                    task_id, driver, image_count, media_paths=media_paths, media_kind=media_kind
+                )
         except RuntimeError as exc:
             return False, str(exc)
 

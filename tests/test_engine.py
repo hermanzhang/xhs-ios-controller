@@ -4320,3 +4320,196 @@ async def test_note_detail_sync_ignores_other_creators_notes_and_metadata(isolat
         assert res_own["new_count"] == 1
         assert res_own["note_title"] == "同一条短裙，配短靴还是长靴？"
 
+
+@pytest.mark.asyncio
+async def test_video_publish_upload_picker_and_wda_save_media(isolated_db, monkeypatch, tmp_path) -> None:
+    """Verify video upload, ffmpeg cover extraction, video picker matching, and WDA saveMedia video payload."""
+    import io
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    import httpx
+    from backend.automation import publisher as pub_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.automation.photo_picker import parse_picker_xml, find_matching_cell
+    from backend.core.device_manager import ManagedRuntime
+    from backend.core.wda_client import WDAClient
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    assert Path(ffmpeg_bin).exists(), "ffmpeg must be installed for video publishing tests"
+
+    # 1. Generate a real 0.6s crimson MP4 clip and a dummy JPEG image
+    vid_path = tmp_path / "demo_clip.mp4"
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xB22234:s=240x320:d=0.6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(vid_path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    assert proc.returncode == 0 and vid_path.exists()
+    vid_bytes = vid_path.read_bytes()
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (200, 200), (40, 90, 200)).save(img_buf, format="JPEG")
+    jpg_bytes = img_buf.getvalue()
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_vdev = await client.post("/api/devices/virtual")
+        assert res_vdev.status_code == 200
+        v_udid = res_vdev.json()["data"]["udid"]
+        try:
+            # 2. Mixed video + image upload and >1 video upload must be rejected cleanly
+            res_mix = await client.post(
+                "/api/publish/upload",
+                data={"title": "混传测试", "device_udid": v_udid, "mode": "draft"},
+                files=[
+                    ("files", ("demo.mp4", vid_bytes, "video/mp4")),
+                    ("files", ("pic.jpg", jpg_bytes, "image/jpeg")),
+                ],
+            )
+            assert res_mix.status_code == 400
+
+            res_two_vids = await client.post(
+                "/api/publish/upload",
+                data={"title": "双视频测试", "device_udid": v_udid, "mode": "draft"},
+                files=[
+                    ("files", ("a.mp4", vid_bytes, "video/mp4")),
+                    ("files", ("b.mp4", vid_bytes, "video/mp4")),
+                ],
+            )
+            assert res_two_vids.status_code == 400
+
+            # 3. Valid single video upload via /api/publish/upload
+            res_up = await client.post(
+                "/api/publish/upload",
+                data={
+                    "title": "酒红穿搭视频测试",
+                    "content": "动态上身效果来了",
+                    "tags": "AI穿搭,视频穿搭",
+                    "device_udid": v_udid,
+                    "mode": "draft",
+                    "mark_ai_content": "true",
+                    "respect_golden_window": "false",
+                },
+                files=[("files", ("outfit.mp4", vid_bytes, "video/mp4"))],
+            )
+            assert res_up.status_code == 200, res_up.text
+            payload = res_up.json()
+            assert "视频" in payload["message"]
+            task_info = payload["tasks"][0]
+            assert task_info["media_type"] == "video"
+            assert task_info["media_urls"][0].endswith(".mp4")
+            assert task_info["cover_url"].endswith("_cover.jpg")
+
+            # Media serving returns video/mp4 and cover image/jpeg
+            res_mp4 = await client.get(task_info["media_urls"][0])
+            assert res_mp4.status_code == 200
+            assert "video/mp4" in res_mp4.headers.get("content-type", "")
+            res_cov = await client.get(task_info["cover_url"])
+            assert res_cov.status_code == 200
+            assert "image/jpeg" in res_cov.headers.get("content-type", "")
+
+            # Execute queued task directly against virtual device driver
+            await publish_manager._execute_task(task_info["id"])
+            cur = (await client.get(f"/api/publish/tasks/{task_info['id']}")).json()
+            assert cur["status"] == "completed"
+            vdev = device_manager.get_runtime(v_udid).driver
+            assert vdev.last_pushed_media_type == "video"
+        finally:
+            if "task_info" in locals() and task_info.get("media_urls"):
+                key_dir = pub_mod.PUBLISH_MEDIA_DIR / task_info["media_urls"][0].split("/")[-2]
+                shutil.rmtree(key_dir, ignore_errors=True)
+            await device_manager.remove_virtual_device(v_udid)
+
+    # 4. Picker parser & visual video cell matcher: ignore photo of same color, select video cell with duration badge
+    # Synthesize picker screenshot with [0]=blue photo, [1]=crimson photo (distractor), [2]=crimson video with '0:01' badge
+    picker_img = Image.new("RGB", (414, 896), (255, 255, 255))
+    draw = ImageDraw.Draw(picker_img)
+    cells_spec = [
+        (2, 130, 134, 134, (40, 90, 200), False),
+        (140, 130, 134, 134, (178, 34, 52), False),
+        (278, 130, 134, 134, (178, 34, 52), True),
+    ]
+    cell_xmls: list[str] = []
+    for idx, (cx, cy, cw, ch, col, is_vid) in enumerate(cells_spec):
+        draw.rectangle([cx, cy, cx + cw, cy + ch], fill=col)
+        if is_vid:
+            draw.rectangle([cx + 76, cy + 104, cx + 128, cy + 126], fill=(20, 20, 20))
+        extra = (
+            f'<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="0:01" label="0:01" value="0:01" visible="true" x="{cx + 80}" y="{cy + 106}" width="40" height="16"/>'
+            if is_vid
+            else ""
+        )
+        cell_xmls.append(
+            f'<XCUIElementTypeCell type="XCUIElementTypeCell" index="{idx}" visible="true" x="{cx}" y="{cy}" width="{cw}" height="{ch}">'
+            f'<XCUIElementTypeButton type="XCUIElementTypeButton" name="" value="" visible="true" x="{cx + cw - 30}" y="{cy + 5}" width="25" height="25"/>'
+            f"{extra}</XCUIElementTypeCell>"
+        )
+    picker_xml = (
+        '<XCUIElementTypeApplication type="XCUIElementTypeApplication" width="414" height="896">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="全部" value="1" visible="true" x="30" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="视频" value="0" visible="true" x="100" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="照片" value="0" visible="true" x="170" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" visible="true" x="0" y="124" width="414" height="650">'
+        f'{"".join(cell_xmls)}'
+        "</XCUIElementTypeCollectionView>"
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="下一步" visible="true" x="290" y="820" width="90" height="40"/>'
+        "</XCUIElementTypeApplication>"
+    )
+    layout = parse_picker_xml(picker_xml, 414, 896)
+    assert layout is not None and layout.videos_tab_center is not None
+    assert layout.cells[2].is_video is True and layout.cells[1].is_video is False
+
+    resolved_paths, _ = await pub_mod.resolve_media_inputs([str(vid_path)], "vid_test_01", perturb=False)
+    try:
+        from backend.automation.photo_picker import compute_thumb_vector
+        vecs = pub_mod._load_target_vectors(resolved_paths)
+        assert len(vecs) == 1
+        best_vid, _, _, _ = find_matching_cell(vecs, 0, layout, picker_img, media_kind="video")
+        assert best_vid is not None and best_vid.index == 2
+        with Image.open(resolved_paths[0].with_name("01_cover.jpg")) as cov_im:
+            img_vecs = [compute_thumb_vector(cov_im, crop_square=True)]
+        best_img, _, _, _ = find_matching_cell(img_vecs, 0, layout, picker_img, media_kind="image")
+        assert best_img is not None and best_img.index == 1
+    finally:
+        shutil.rmtree(pub_mod.PUBLISH_MEDIA_DIR / "vid_test_01", ignore_errors=True)
+
+    # 5. WDA save_media_to_photos sends mediaType='video' and gives clear message if old WDA rejects it
+    sent_payloads: list[dict] = []
+
+    class _FakeWDAClient(WDAClient):
+        def __init__(self, fail_old: bool) -> None:
+            super().__init__(8100, 9100)
+            self.fail_old = fail_old
+
+        async def _request(self, method: str, path: str, **kwargs):
+            sent_payloads.append(kwargs.get("json", {}))
+            req_obj = httpx.Request(method, f"http://127.0.0.1:8100{path}")
+            if self.fail_old:
+                return httpx.Response(400, request=req_obj, json={"value": {"message": "Failed to decode image from data"}})
+            return httpx.Response(200, request=req_obj, json={"value": None})
+
+    ok_wda = _FakeWDAClient(fail_old=False)
+    await ok_wda.save_media_to_photos(vid_bytes, media_type="auto", filename="01.mp4")
+    assert sent_payloads[0]["mediaType"] == "video"
+    assert sent_payloads[0]["filename"] == "01.mp4"
+
+    old_wda = _FakeWDAClient(fail_old=True)
+    with pytest.raises(RuntimeError, match="Cmd\\+U"):
+        await old_wda.save_media_to_photos(vid_bytes, media_type="video", filename="01.mp4")
+
+

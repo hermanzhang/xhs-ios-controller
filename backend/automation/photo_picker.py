@@ -49,6 +49,8 @@ class PickerLayout:
     next_btn_visible: bool
     selected_count: int
     cells: list[PickerCell]
+    videos_tab_center: tuple[float, float] | None = None
+    videos_tab_selected: bool = False
 
 
 def _fattr(el: ET.Element, key: str, default: float = 0.0) -> float:
@@ -80,6 +82,8 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
     tab_bottoms: list[float] = []
     photos_tab_center: tuple[float, float] | None = None
     photos_tab_selected = False
+    videos_tab_center: tuple[float, float] | None = None
+    videos_tab_selected = False
     tray_tops: list[float] = []
     next_btn_center: tuple[float, float] | None = None
     next_btn_visible = False
@@ -104,6 +108,9 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
                 if btn_name == "照片":
                     photos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
                     photos_tab_selected = val == "1" or "Selected" in traits
+                elif btn_name == "视频":
+                    videos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
+                    videos_tab_selected = val == "1" or "Selected" in traits
             if btn_name == "下一步" and w > 40 and h > 20:
                 next_btn_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
                 next_btn_visible = vis
@@ -227,11 +234,15 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
         next_btn_visible=next_btn_visible,
         selected_count=selected_count,
         cells=cells,
+        videos_tab_center=videos_tab_center,
+        videos_tab_selected=videos_tab_selected,
     )
 
 
-def compute_thumb_vector(im: Image.Image, *, crop_square: bool = True, size: int = 32) -> list[float]:
-    """Compute masked RGB vector invariant to 1px grid borders and top-right/top-left picker overlays."""
+def compute_thumb_vector(
+    im: Image.Image, *, crop_square: bool = True, size: int = 32, mask_video_duration: bool = False
+) -> list[float]:
+    """Compute masked RGB vector invariant to 1px grid borders and top-right/top-left/video-duration overlays."""
     rgb = im.convert("RGB")
     if crop_square:
         cw, ch = rgb.size
@@ -255,6 +266,9 @@ def compute_thumb_vector(im: Image.Image, *, crop_square: bool = True, size: int
             fx = x / size
             # Exclude top-right selection badge (○ / number) and top-left GIF badge
             if (fx >= 0.66 and fy <= 0.34) or (fx <= 0.28 and fy <= 0.25):
+                continue
+            # Also exclude bottom-right duration pill ('00:15') when matching video thumbnails
+            if mask_video_duration and fx >= 0.54 and fy >= 0.72:
                 continue
             r, g, b = px[x, y]
             vals.extend((float(r), float(g), float(b)))
@@ -317,8 +331,9 @@ def find_matching_cell(
     *,
     min_corr: float = 0.84,
     max_mae: float = 34.0,
+    media_kind: str = "image",
 ) -> tuple[PickerCell | None, PickerCell | None, str | None, float]:
-    """Find the best matching unselected photo cell for target_vecs[target_idx].
+    """Find the best matching unselected photo/video cell for target_vecs[target_idx].
 
     Returns (best_tappable, best_clipped, clipped_direction, best_corr).
     """
@@ -326,9 +341,14 @@ def find_matching_cell(
     clipped: list[tuple[float, float, str, PickerCell]] = []
     cur_vec = target_vecs[target_idx]
     other_vecs = [v for k, v in enumerate(target_vecs) if k > target_idx]
+    want_video = media_kind == "video"
 
     for cell in layout.cells:
-        if cell.is_selected or cell.is_video:
+        if cell.is_selected:
+            continue
+        if not want_video and cell.is_video:
+            continue
+        if want_video and not cell.is_video and not layout.videos_tab_selected:
             continue
         vis_ratio, status = cell_viewport_status(cell, layout)
         if vis_ratio < 0.72:
@@ -338,7 +358,7 @@ def find_matching_cell(
             continue
         # Only crop square cleanly if cell itself is close to full height; otherwise crop_square
         # on a heavily clipped cell would distort vertical alignment.
-        cvec = compute_thumb_vector(crop, crop_square=False)
+        cvec = compute_thumb_vector(crop, crop_square=False, mask_video_duration=want_video)
         corr, mae = score_thumb_vectors(cur_vec, cvec)
         if corr < min_corr or mae > max_mae:
             continue

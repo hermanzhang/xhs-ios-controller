@@ -26,6 +26,13 @@ const STATUS_LABEL: Record<PublishTaskItem['status'], string> = {
   cancelled: '已取消',
 };
 
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|avi|mkv|webm)(?:$|\?)/i;
+
+const isVideoFile = (f: File): boolean =>
+  f.type.startsWith('video/') || VIDEO_EXT_RE.test(f.name);
+
+const isVideoUrl = (url: string): boolean => VIDEO_EXT_RE.test(url);
+
 export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings, notify }) => {
   const [tasks, setTasks] = useState<PublishTaskItem[]>([]);
   const [browseLogs, setBrowseLogs] = useState<PublishBrowseLogItem[]>([]);
@@ -37,6 +44,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
   const [editContent, setEditContent] = useState('');
   const [editTags, setEditTags] = useState('');
   const detailDialogRef = useRef<HTMLDialogElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   useDialogLightDismiss(detailDialogRef);
 
   // Manual submission form state
@@ -124,6 +132,18 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
     setSubmitting(true);
     try {
       if (selectedFiles.length > 0) {
+        const videoFiles = selectedFiles.filter(isVideoFile);
+        const imageFiles = selectedFiles.filter((f) => !isVideoFile(f));
+        if (videoFiles.length > 0 && imageFiles.length > 0) {
+          notify('暂不支持同时上传视频和图片，请分开发布');
+          setSubmitting(false);
+          return;
+        }
+        if (videoFiles.length > 1) {
+          notify('视频笔记每次仅支持上传 1 个视频');
+          setSubmitting(false);
+          return;
+        }
         const fd = new FormData();
         fd.append('title', title.trim());
         fd.append('content', content.trim());
@@ -147,7 +167,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
           .map((s) => s.trim())
           .filter(Boolean);
         if (images.length === 0) {
-          notify('请上传图片文件，或在下方填写本地图片路径/URL');
+          notify('请上传图片或视频文件，或在下方填写本地路径/URL');
           setSubmitting(false);
           return;
         }
@@ -180,6 +200,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
       setTitle('');
       setContent('');
       setSelectedFiles([]);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       setImagePathsText('');
       await loadTasks();
     } catch (err: unknown) {
@@ -372,7 +393,28 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                       </div>
                     </td>
                     <td data-label="首图">
-                      {t.media_urls?.[0] ? (
+                      {t.media_type === 'video' || (t.media_urls?.[0] && isVideoUrl(t.media_urls[0])) ? (
+                        <div style={{ position: 'relative', inlineSize: '52px', blockSize: '68px', cursor: 'pointer' }} onClick={() => setInspectTask(t)}>
+                          {t.cover_url ? (
+                            <img
+                              src={t.cover_url}
+                              alt={t.title}
+                              style={{ inlineSize: '52px', blockSize: '68px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--border)', display: 'block' }}
+                            />
+                          ) : (
+                            <video
+                              src={t.media_urls[0]}
+                              muted
+                              playsInline
+                              preload="metadata"
+                              style={{ inlineSize: '52px', blockSize: '68px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--border)', display: 'block' }}
+                            />
+                          )}
+                          <span style={{ position: 'absolute', insetBlockEnd: '3px', insetInlineStart: '3px', background: 'rgba(15,23,42,0.78)', color: '#fff', fontSize: '0.62rem', padding: '1px 4px', borderRadius: '4px' }}>
+                            视频
+                          </span>
+                        </div>
+                      ) : t.media_urls?.[0] ? (
                         <img
                           src={t.media_urls[0]}
                           alt={t.title}
@@ -380,7 +422,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                           onClick={() => setInspectTask(t)}
                         />
                       ) : (
-                        <span className="muted">{t.media_count} 张</span>
+                        <span className="muted">{t.media_count} 项</span>
                       )}
                     </td>
                     <td data-label="笔记内容">
@@ -389,7 +431,10 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                         {t.content || '（无正文）'}
                       </div>
                       <div className="muted" style={{ fontSize: '0.75rem' }}>
-                        {t.media_count} 张图 {t.tags.length > 0 ? `· ${t.tags.map((x) => `#${x}`).join(' ')}` : ''}
+                        {t.media_type === 'video' || (t.media_urls?.[0] && isVideoUrl(t.media_urls[0]))
+                          ? '1 个视频'
+                          : `${t.media_count} 张图`}{' '}
+                        {t.tags.length > 0 ? `· ${t.tags.map((x) => `#${x}`).join(' ')}` : ''}
                       </div>
                     </td>
                     <td data-label="设备">
@@ -631,24 +676,31 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
           </div>
 
           <div className="field">
-            <label htmlFor="pub-files">方式 A：选择本地图片文件（可多选 1~9 张）</label>
+            <label htmlFor="pub-files">方式 A：选择本地图片（1~9 张）或视频文件（1 个 MP4/MOV/M4V/WebM）</label>
             <input
+              ref={fileInputRef}
               id="pub-files"
               type="file"
-              accept="image/*"
+              accept="image/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp4,.mov,.m4v,.mkv,.webm"
               multiple
               onChange={(e) => setSelectedFiles(Array.from(e.target.files || []))}
             />
-            {selectedFiles.length > 0 && <span className="muted">已选 {selectedFiles.length} 张本地图片</span>}
+            {selectedFiles.length > 0 && (
+              <span className="muted">
+                {selectedFiles.some(isVideoFile)
+                  ? `已选视频：${selectedFiles[0].name}（${(selectedFiles[0].size / 1024 / 1024).toFixed(1)} MB）`
+                  : `已选 ${selectedFiles.length} 张本地图片`}
+              </span>
+            )}
           </div>
 
           <div className="field">
-            <label htmlFor="pub-paths">方式 B：或填写 Mac 本地路径 / HTTP 图片 URL（每行一张）</label>
+            <label htmlFor="pub-paths">方式 B：或填写 Mac 本地图片/视频路径或 HTTP URL（每行一个）</label>
             <textarea
               id="pub-paths"
               value={imagePathsText}
               onChange={(e) => setImagePathsText(e.target.value)}
-              placeholder={'/Users/hermanzhang/Pictures/look1.jpg\nhttps://example.com/look2.jpg'}
+              placeholder={'/Users/hermanzhang/Movies/outfit.mp4\n/Users/hermanzhang/Pictures/look1.jpg\nhttps://example.com/look2.jpg'}
             />
           </div>
 
@@ -695,7 +747,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
             </div>
           </div>
           <p className="muted" style={{ margin: 0 }}>
-            外部 AI 出图脚本、n8n、Coze 或 Dify 可直接向 <code>POST http://127.0.0.1:8765/api/publish</code> 传入 JSON 参数（支持图片 URL、本地路径、Base64），推送成功后会立刻出现在上方「API 推送与发布任务记录」中。
+            外部 AI 出图/视频脚本、n8n、Coze 或 Dify 可直接向 <code>POST http://127.0.0.1:8765/api/publish</code> 传入 JSON 参数（支持图片或 MP4/MOV 视频的 URL、本地路径、Base64；视频也可用 <code>videos</code> 字段），推送成功后会立刻出现在上方「API 推送与发布任务记录」中。
           </p>
           <pre
             style={{
@@ -759,17 +811,32 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
 
             {currentInspect.media_urls && currentInspect.media_urls.length > 0 && (
               <div>
-                <div className="muted" style={{ marginBlockEnd: '0.4rem' }}>推送图片（{currentInspect.media_urls.length} 张，第 1 张为封面）：</div>
+                <div className="muted" style={{ marginBlockEnd: '0.4rem' }}>
+                  {currentInspect.media_type === 'video' || isVideoUrl(currentInspect.media_urls[0])
+                    ? '推送视频预览：'
+                    : `推送图片（${currentInspect.media_urls.length} 张，第 1 张为封面）：`}
+                </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.55rem' }}>
-                  {currentInspect.media_urls.map((url, idx) => (
-                    <a key={idx} href={url} target="_blank" rel="noreferrer">
-                      <img
+                  {currentInspect.media_urls.map((url, idx) =>
+                    currentInspect.media_type === 'video' || isVideoUrl(url) ? (
+                      <video
+                        key={idx}
                         src={url}
-                        alt={`图 ${idx + 1}`}
-                        style={{ inlineSize: '92px', blockSize: '122px', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border)', display: 'block' }}
+                        poster={currentInspect.cover_url || undefined}
+                        controls
+                        playsInline
+                        style={{ maxInlineSize: '260px', maxBlockSize: '340px', borderRadius: '10px', border: '1px solid var(--border)', display: 'block' }}
                       />
-                    </a>
-                  ))}
+                    ) : (
+                      <a key={idx} href={url} target="_blank" rel="noreferrer">
+                        <img
+                          src={url}
+                          alt={`图 ${idx + 1}`}
+                          style={{ inlineSize: '92px', blockSize: '122px', objectFit: 'cover', borderRadius: '10px', border: '1px solid var(--border)', display: 'block' }}
+                        />
+                      </a>
+                    ),
+                  )}
                 </div>
               </div>
             )}

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class DeviceUpdate(BaseModel):
@@ -291,7 +291,8 @@ class PublishRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=100)
     content: str = ""
     tags: list[str] = Field(default_factory=list)
-    images: list[str] = Field(..., min_length=1, max_length=18)
+    images: list[str] = Field(default_factory=list, max_length=18)
+    videos: list[str] = Field(default_factory=list, max_length=3)
     mode: Literal["publish", "draft"] = "publish"
     source: Literal["api", "upload", "ui"] = "api"
     mark_ai_content: bool = True
@@ -299,6 +300,12 @@ class PublishRequest(BaseModel):
     respect_golden_window: bool | None = None
     auto_resume_worker: bool = True
     link_mapping: PublishLinkMappingIn | None = None
+
+    @model_validator(mode="after")
+    def _validate_media_non_empty(self) -> "PublishRequest":
+        if not self.images and not self.videos:
+            raise ValueError("请至少提供 1 张图片或 1 个视频")
+        return self
 
 
 class PublishTaskOut(BaseModel):
@@ -309,6 +316,8 @@ class PublishTaskOut(BaseModel):
     tags: list[str]
     media_count: int
     media_urls: list[str]
+    media_type: str = "image"
+    cover_url: str = ""
     mode: str
     source: str
     mark_ai_content: bool

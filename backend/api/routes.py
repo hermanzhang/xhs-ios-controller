@@ -5,12 +5,14 @@ import base64
 import csv
 import io
 import json
+import shutil
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,7 +24,7 @@ from backend.automation.daily_rhythm import (
     to_local,
     today_local_bounds_utc,
 )
-from backend.automation.publisher import PublishManager
+from backend.automation.publisher import PublishManager, VIDEO_EXTENSIONS, is_video_path
 from backend.automation.reply_engine import decide_reply
 from backend.automation.worker import WorkerRegistry
 from backend.config import DEFAULT_SPINTAX_VARS, PUBLISH_MEDIA_DIR, SCREENSHOT_DIR, XHS_BUNDLE_ID
@@ -956,10 +958,20 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
     def _serialize_publish_task(t: PublishTask, *, browse_count: int = 0, window_minutes: int = 10) -> dict[str, Any]:
         raw_paths = json.loads(t.media_paths_json or "[]")
         media_urls: list[str] = []
+        media_type = "video" if any(is_video_path(p) for p in raw_paths) else "image"
+        cover_url = ""
         for p in raw_paths:
             path_obj = Path(p)
             if path_obj.parent.name and path_obj.name:
-                media_urls.append(f"/api/publish/media/{path_obj.parent.name}/{path_obj.name}")
+                url = f"/api/publish/media/{path_obj.parent.name}/{path_obj.name}"
+                media_urls.append(url)
+                if not cover_url:
+                    if is_video_path(path_obj):
+                        cover_obj = path_obj.with_name(f"{path_obj.stem}_cover.jpg")
+                        if cover_obj.exists():
+                            cover_url = f"/api/publish/media/{path_obj.parent.name}/{cover_obj.name}"
+                    else:
+                        cover_url = url
         within_window = False
         if t.status == "completed" and t.mode == "publish" and t.completed_at is not None:
             comp = t.completed_at if t.completed_at.tzinfo else t.completed_at.replace(tzinfo=timezone.utc)
@@ -972,6 +984,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             "tags": json.loads(t.tags_json or "[]"),
             "media_count": len(raw_paths),
             "media_urls": media_urls,
+            "media_type": media_type,
+            "cover_url": cover_url,
             "mode": t.mode,
             "source": t.source or "api",
             "mark_ai_content": bool(t.mark_ai_content),
@@ -993,13 +1007,23 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         }
 
     @router.get("/publish/media/{task_key}/{filename}")
-    async def get_publish_media(task_key: str, filename: str) -> Response:
+    async def get_publish_media(task_key: str, filename: str) -> FileResponse:
         safe_key = task_key.replace("/", "").replace("..", "")
         safe_name = filename.replace("/", "").replace("..", "")
         file_path = PUBLISH_MEDIA_DIR / safe_key / safe_name
         if not file_path.exists() or not file_path.is_file():
-            raise HTTPException(status_code=404, detail="图片不存在")
-        return Response(content=file_path.read_bytes(), media_type="image/jpeg")
+            raise HTTPException(status_code=404, detail="媒体文件不存在")
+        ext_mime = {
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".m4v": "video/x-m4v",
+            ".webm": "video/webm",
+            ".mkv": "video/x-matroska",
+            ".avi": "video/x-msvideo",
+            ".png": "image/png",
+            ".webp": "image/webp",
+        }.get(file_path.suffix.lower(), "image/jpeg")
+        return FileResponse(path=file_path, media_type=ext_mime)
 
     @router.post("/publish")
     async def create_publish_task(body: PublishRequest) -> dict[str, Any]:
@@ -1035,40 +1059,71 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         respect_golden_window: bool | None = Form(None),
         files: list[UploadFile] = File(...),
     ) -> dict[str, Any]:
+        staging_dir = PUBLISH_MEDIA_DIR / f"_upload_{uuid.uuid4().hex[:10]}"
         encoded_images: list[str] = []
-        for f in files:
-            raw = await f.read()
-            if raw:
-                encoded_images.append("data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii"))
-        if not encoded_images:
-            raise HTTPException(status_code=400, detail="请至少上传 1 张图片")
-        tag_list = [t.strip() for t in tags.replace("，", ",").split(",") if t.strip()]
-        link_mapping = (
-            PublishLinkMappingIn(item_keywords=item_keywords, reply_template=reply_template, dm_guide_text=dm_guide_text)
-            if (item_keywords.strip() or reply_template.strip())
-            else None
-        )
-        req = PublishRequest(
-            device_udid=device_udid.strip() or None,
-            group_name=group_name.strip(),
-            title=title,
-            content=content,
-            tags=tag_list,
-            images=encoded_images,
-            mode="draft" if mode == "draft" else "publish",
-            source="ui" if source == "ui" else "upload",
-            mark_ai_content=mark_ai_content,
-            auto_resume_worker=auto_resume_worker,
-            respect_golden_window=respect_golden_window,
-            link_mapping=link_mapping,
-        )
+        uploaded_videos: list[str] = []
         try:
-            tasks = await publisher.enqueue_publish(req)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            for idx, f in enumerate(files, start=1):
+                raw = await f.read()
+                if not raw:
+                    continue
+                fname = (f.filename or "").strip()
+                ext = Path(fname).suffix.lower()
+                ctype = (f.content_type or "").lower()
+                is_vid = (
+                    ctype.startswith("video/")
+                    or ext in VIDEO_EXTENSIONS
+                    or (len(raw) >= 12 and raw[4:8] == b"ftyp")
+                )
+                if is_vid:
+                    staging_dir.mkdir(parents=True, exist_ok=True)
+                    vid_ext = ext if ext in VIDEO_EXTENSIONS else ".mp4"
+                    dst = staging_dir / f"{idx:02d}{vid_ext}"
+                    dst.write_bytes(raw)
+                    uploaded_videos.append(str(dst))
+                else:
+                    mime = ctype if ctype.startswith("image/") else "image/jpeg"
+                    encoded_images.append(f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"))
+            if not encoded_images and not uploaded_videos:
+                raise HTTPException(status_code=400, detail="请至少上传 1 张图片或 1 个视频")
+            if encoded_images and uploaded_videos:
+                raise HTTPException(status_code=400, detail="暂不支持同时上传图片和视频，请分开发布")
+            if len(uploaded_videos) > 1:
+                raise HTTPException(status_code=400, detail="视频笔记每次仅支持上传 1 个视频")
+
+            tag_list = [t.strip() for t in tags.replace("，", ",").split(",") if t.strip()]
+            link_mapping = (
+                PublishLinkMappingIn(item_keywords=item_keywords, reply_template=reply_template, dm_guide_text=dm_guide_text)
+                if (item_keywords.strip() or reply_template.strip())
+                else None
+            )
+            req = PublishRequest(
+                device_udid=device_udid.strip() or None,
+                group_name=group_name.strip(),
+                title=title,
+                content=content,
+                tags=tag_list,
+                images=encoded_images,
+                videos=uploaded_videos,
+                mode="draft" if mode == "draft" else "publish",
+                source="ui" if source == "ui" else "upload",
+                mark_ai_content=mark_ai_content,
+                auto_resume_worker=auto_resume_worker,
+                respect_golden_window=respect_golden_window,
+                link_mapping=link_mapping,
+            )
+            try:
+                tasks = await publisher.enqueue_publish(req)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+        kind_label = "视频" if uploaded_videos else "图片"
         return {
             "ok": True,
-            "message": f"已上传图片并提交 {len(tasks)} 条发布任务",
+            "message": f"已上传{kind_label}并提交 {len(tasks)} 条发布任务",
             "task_ids": [t.id for t in tasks],
             "tasks": [_serialize_publish_task(t) for t in tasks],
         }
