@@ -337,18 +337,25 @@ def parse_comment_notifications(blocks: list[OCRBlock], source_xml: str = "") ->
     return cards
 
 
-def extract_profile_note_covers(image_bytes: bytes, source_xml: str) -> list[tuple[str, bytes]]:
-    """Extract (note_title, jpeg_cover_bytes) pairs from visible published note cards on XHS_PROFILE."""
+def extract_profile_note_cards(image_bytes: bytes, source_xml: str) -> list[dict[str, Any]]:
+    """Extract {'title', 'cx', 'cy', 'cover_bytes'} dicts for visible published note cards on XHS_PROFILE."""
     raw = (source_xml or "").strip()
-    if not image_bytes or not raw or not raw.startswith("<"):
+    if not raw or not raw.startswith("<"):
         return []
     try:
         root = ET.fromstring(raw)
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    except Exception:
+    except ET.ParseError:
         return []
 
-    pw, ph = img.size
+    img: Image.Image | None = None
+    pw, ph = 0, 0
+    if image_bytes:
+        try:
+            img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            pw, ph = img.size
+        except Exception:
+            img = None
+
     app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
     try:
         aw = max(float(app.attrib.get("width", 414)) if app is not None else 414.0, 1.0)
@@ -356,7 +363,7 @@ def extract_profile_note_covers(image_bytes: bytes, source_xml: str) -> list[tup
     except (TypeError, ValueError):
         aw, ah = 414.0, 896.0
 
-    results: list[tuple[str, bytes]] = []
+    results: list[dict[str, Any]] = []
     skip_texts = {"笔记", "视频", "日常", "收藏", "赞过", "草稿箱"}
     for cell in root.iter("XCUIElementTypeCell"):
         if cell.attrib.get("visible", "true") != "true":
@@ -399,16 +406,38 @@ def extract_profile_note_covers(image_bytes: bytes, source_xml: str) -> list[tup
         if "小时前" in note_title or "天前" in note_title or note_title.startswith("昨天"):
             continue
 
-        x1 = max(0, int(ix / aw * pw))
-        y1 = max(0, int(iy / ah * ph))
-        x2 = min(pw, int((ix + iw) / aw * pw))
-        y2 = min(ph, int((iy + ih) / ah * ph))
-        if x2 - x1 < 40 or y2 - y1 < 40:
-            continue
-        buf = io.BytesIO()
-        img.crop((x1, y1, x2, y2)).save(buf, format="JPEG", quality=88)
-        results.append((note_title, buf.getvalue()))
+        cover_bytes = b""
+        if img is not None:
+            x1 = max(0, int(ix / aw * pw))
+            y1 = max(0, int(iy / ah * ph))
+            x2 = min(pw, int((ix + iw) / aw * pw))
+            y2 = min(ph, int((iy + ih) / ah * ph))
+            if x2 - x1 < 40 or y2 - y1 < 40:
+                continue
+            buf = io.BytesIO()
+            img.crop((x1, y1, x2, y2)).save(buf, format="JPEG", quality=88)
+            cover_bytes = buf.getvalue()
+
+        results.append(
+            {
+                "title": note_title,
+                "cx": (ix + iw / 2.0) / aw,
+                "cy": (iy + ih / 2.0) / ah,
+                "cover_bytes": cover_bytes,
+            }
+        )
     return results
+
+
+def extract_profile_note_covers(image_bytes: bytes, source_xml: str) -> list[tuple[str, bytes]]:
+    """Extract (note_title, jpeg_cover_bytes) pairs from visible published note cards on XHS_PROFILE."""
+    if not image_bytes:
+        return []
+    return [
+        (card["title"], card["cover_bytes"])
+        for card in extract_profile_note_cards(image_bytes, source_xml)
+        if card["cover_bytes"]
+    ]
 
 
 CAPTCHA_CUES = (

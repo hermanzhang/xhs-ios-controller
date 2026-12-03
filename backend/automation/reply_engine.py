@@ -221,6 +221,106 @@ def find_matching_comment_record(
     return None
 
 
+def _is_corrupted_comment_row(row: RepliedRecord) -> bool:
+    """Identify legacy OCR-garbled rows (metadata headers, author-reply timestamps) that are not real fan comments."""
+    title = (row.note_title or "").strip()
+    comment = (row.comment_text or "").strip()
+    if title.startswith("编辑于") or ("含ai生成" in title.lower()):
+        return True
+    if re.search(r"(?:^|\s)回复\s+\S+(?:\s+\S+){0,2}\s+作者\s*$", comment):
+        return True
+    if not comment:
+        return True
+    return False
+
+
+async def cleanup_dirty_comment_records(
+    db: AsyncSession,
+    *,
+    device_udid: str = "",
+    valid_note_titles: set[str] | None = None,
+) -> int:
+    """Remove corrupted/self-leaked/duplicate non-sent comment rows (and foreign notes when full profile titles are known)."""
+    stmt = select(RepliedRecord).where(RepliedRecord.channel == "comment")
+    if device_udid:
+        stmt = stmt.where(RepliedRecord.device_udid == device_udid)
+    rows = list((await db.execute(stmt.order_by(RepliedRecord.id.asc()))).scalars().all())
+    if not rows:
+        return 0
+
+    sent_by_dev: dict[str, list[RepliedRecord]] = {}
+    for r in rows:
+        if r.status == "sent":
+            sent_by_dev.setdefault(r.device_udid, []).append(r)
+
+    valid_fps = {
+        (vt.strip(), compute_note_fingerprint(vt.strip()))
+        for vt in (valid_note_titles or set())
+        if vt and vt.strip() and not is_placeholder_note_title(vt.strip())
+    }
+
+    to_delete_ids: set[int] = set()
+    for r in rows:
+        if r.status == "sent":
+            continue
+        if _is_corrupted_comment_row(r):
+            to_delete_ids.add(r.id)
+            continue
+        if any(reply_matches_self_text(r.comment_text, s.reply_text) for s in sent_by_dev.get(r.device_udid, [])):
+            to_delete_ids.add(r.id)
+            continue
+        if valid_fps and not is_placeholder_note_title(r.note_title):
+            if not any(
+                note_titles_compatible(r.note_title, r.note_fingerprint, vt, vfp, allow_placeholder=False)
+                for vt, vfp in valid_fps
+            ):
+                to_delete_ids.add(r.id)
+
+    # Deduplicate remaining rows referencing the exact same fan comment on a compatible note.
+    status_rank = {"sent": 5, "needs_human": 4, "pending": 3, "failed": 2, "skipped": 1}
+    survivors: list[RepliedRecord] = []
+    # Sort best-first so the canonical surviving record comes first.
+    candidates = sorted(
+        (r for r in rows if r.id not in to_delete_ids),
+        key=lambda r: (
+            status_rank.get(r.status, 0),
+            0 if is_placeholder_note_title(r.note_title) else 1,
+            r.id,
+        ),
+        reverse=True,
+    )
+    for r in candidates:
+        dup = next(
+            (
+                kept
+                for kept in survivors
+                if kept.device_udid == r.device_udid
+                and note_titles_compatible(
+                    kept.note_title, kept.note_fingerprint, r.note_title, r.note_fingerprint
+                )
+                and (
+                    kept.comment_hash == r.comment_hash
+                    or records_refer_same_comment(
+                        kept.user_name, kept.comment_text, r.user_name, r.comment_text, kept.reply_text
+                    )
+                )
+            ),
+            None,
+        )
+        if dup is not None:
+            to_delete_ids.add(r.id)
+        else:
+            survivors.append(r)
+
+    if not to_delete_ids:
+        return 0
+    for r in rows:
+        if r.id in to_delete_ids:
+            await db.delete(r)
+    await db.commit()
+    return len(to_delete_ids)
+
+
 def _split_keywords(raw: str) -> list[str]:
     return [part.strip().lower() for part in raw.replace("，", ",").replace("\n", ",").split(",") if part.strip()]
 

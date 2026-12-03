@@ -4513,3 +4513,384 @@ async def test_video_publish_upload_picker_and_wda_save_media(isolated_db, monke
         await old_wda.save_media_to_photos(vid_bytes, media_type="video", filename="01.mp4")
 
 
+@pytest.mark.asyncio
+async def test_sync_quick_multiscreen_and_opportunistic_reconcile(isolated_db, monkeypatch) -> None:
+    import io
+    from PIL import Image
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import device_manager, worker_registry
+    from backend.models.orm import Device, RepliedRecord
+
+    udid = "quick-multi-udid-001"
+    blank_img = Image.new("RGB", (414, 896), (245, 245, 245))
+    buf = io.BytesIO()
+    blank_img.save(buf, format="JPEG")
+    shot_bytes = buf.getvalue()
+
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="MultiPhone", alias="MultiPhone", status="online"))
+        # Pre-seed an unsettled pending record (on screen 2) + dirty metadata/self-reply rows to verify cleanup
+        db.add_all(
+            [
+                RepliedRecord(
+                    device_udid=udid,
+                    channel="comment",
+                    note_fingerprint=compute_note_fingerprint("同一条短裙"),
+                    note_title="同一条短裙",
+                    user_name="薯薯王",
+                    comment_hash=compute_comment_hash("薯薯王", "这个高个会好看"),
+                    comment_text="这个高个会好看",
+                    reply_text="",
+                    status="pending",
+                ),
+                RepliedRecord(
+                    device_udid=udid,
+                    channel="comment",
+                    note_fingerprint=compute_note_fingerprint("编辑于 3天前广东"),
+                    note_title="编辑于 3天前广东 ① 含ai生成内容",
+                    user_name="配长靴",
+                    comment_hash=compute_comment_hash("配长靴", "4小时前 河北 回复 晓晚穿搭 作者"),
+                    comment_text="4小时前 河北 回复 晓晚穿搭 作者",
+                    reply_text="",
+                    status="pending",
+                ),
+                RepliedRecord(
+                    device_udid=udid,
+                    channel="comment",
+                    note_fingerprint=compute_note_fingerprint("冬日约会"),
+                    note_title="冬日约会",
+                    user_name="Mashimaro🐰",
+                    comment_hash=compute_comment_hash("Mashimaro🐰", "买"),
+                    comment_text="买",
+                    reply_text="已私发同款清单宝子",
+                    status="sent",
+                ),
+                RepliedRecord(
+                    device_udid=udid,
+                    channel="comment",
+                    note_fingerprint=compute_note_fingerprint("冬日约会"),
+                    note_title="冬日约会",
+                    user_name="晓晚穿搭",
+                    comment_hash=compute_comment_hash("晓晚穿搭", "已私发同款清单宝子"),
+                    comment_text="已私发同款清单宝子",
+                    reply_text="",
+                    status="pending",
+                ),
+            ]
+        )
+        await db.commit()
+
+    xml_screen_1 = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="收到的评论和@" visible="true" x="150" y="55" width="114" height="20"/>'
+        '<XCUIElementTypeCell visible="true" x="0" y="100" width="414" height="170">'
+        '<XCUIElementTypeStaticText value="小美" visible="true" x="65" y="118" width="60" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="140" width="90" height="16"/>'
+        '<XCUIElementTypeTextView value="显瘦吗" visible="true" x="65" y="164" width="200" height="18"/>'
+        '<XCUIElementTypeButton name="回复" visible="true" x="65" y="210" width="60" height="26"/>'
+        "</XCUIElementTypeCell>"
+        "</XCUIElementTypeApplication>"
+    )
+    xml_screen_2 = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="收到的评论和@" visible="true" x="150" y="55" width="114" height="20"/>'
+        '<XCUIElementTypeCell visible="true" x="0" y="100" width="414" height="170">'
+        '<XCUIElementTypeStaticText value="薯薯王" visible="true" x="65" y="118" width="60" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="140" width="90" height="16"/>'
+        '<XCUIElementTypeTextView value="这个高个会好看" visible="true" x="65" y="164" width="200" height="18"/>'
+        '<XCUIElementTypeButton name="回复" visible="true" x="65" y="210" width="60" height="26"/>'
+        "</XCUIElementTypeCell>"
+        "</XCUIElementTypeApplication>"
+    )
+    detail_blocks_xiaomei = [
+        OCRBlock(text="同一条短裙，配短靴还是长靴？", x=0.1, y=0.23, w=0.6, h=0.04),
+        OCRBlock(text="小美", x=0.1, y=0.48, w=0.2, h=0.03),
+        OCRBlock(text="显瘦吗", x=0.1, y=0.52, w=0.4, h=0.03),
+        OCRBlock(text="3天前 · 上海 回复", x=0.1, y=0.555, w=0.4, h=0.025),
+        OCRBlock(text="路人丁", x=0.1, y=0.62, w=0.2, h=0.03),
+        OCRBlock(text="求同款链接", x=0.1, y=0.66, w=0.4, h=0.03),
+        OCRBlock(text="1天前 · 北京 回复", x=0.1, y=0.695, w=0.4, h=0.025),
+    ]
+    detail_blocks_shushuwang = [
+        OCRBlock(text="同一条短裙，配短靴还是长靴？", x=0.1, y=0.23, w=0.6, h=0.04),
+        OCRBlock(text="薯薯王", x=0.1, y=0.48, w=0.2, h=0.03),
+        OCRBlock(text="这个高个会好看", x=0.1, y=0.52, w=0.4, h=0.03),
+        OCRBlock(text="1小时前 · 广东 回复", x=0.1, y=0.555, w=0.4, h=0.025),
+        OCRBlock(text="晓晚穿搭 作者", x=0.15, y=0.59, w=0.25, h=0.025),
+        OCRBlock(text="小个子也好看", x=0.15, y=0.625, w=0.4, h=0.03),
+    ]
+
+    class _MultiScreenDriver:
+        def __init__(self) -> None:
+            self.screen_idx = 0
+            self.in_detail = ""
+
+        async def screenshot_bytes(self) -> bytes:
+            return shot_bytes
+
+        async def source_xml(self) -> str:
+            if self.in_detail:
+                return "<XCUIElementTypeApplication width='414' height='896'><XCUIElementTypeStaticText value='说点什么'/></XCUIElementTypeApplication>"
+            return xml_screen_1 if self.screen_idx == 0 else xml_screen_2
+
+        async def tap_norm(self, nx: float, ny: float) -> None:
+            if self.in_detail:
+                if nx < 0.2 and ny < 0.15:
+                    self.in_detail = ""
+                return
+            self.in_detail = "小美" if self.screen_idx == 0 else "薯薯王"
+
+        async def swipe_norm(self, x1: float, y1: float, x2: float, y2: float, duration: float = 0.4) -> None:
+            if not self.in_detail:
+                self.screen_idx = min(self.screen_idx + 1, 2)
+
+    async def fake_analyze(shot: bytes, xml: str = "") -> ScreenPerception:
+        if "说点什么" in xml:
+            blocks = detail_blocks_xiaomei if driver.in_detail == "小美" else detail_blocks_shushuwang
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text="说点什么")
+        return ScreenPerception(scene="XHS_COMMENT_NOTIFICATIONS", blocks=[], full_text="收到的评论和@")
+
+    driver = _MultiScreenDriver()
+    monkeypatch.setattr(worker_mod, "analyze_screen", fake_analyze)
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid, connection_type="usb", wda_port=8101, mjpeg_port=9101, wda_ready=True, driver=driver
+    )
+    try:
+        res = await worker_registry.get_or_create(udid).sync_visible_comments(
+            auto_navigate=False, mode="quick", clean_dirty=True
+        )
+        assert res["captured"] == 2
+        assert res["cleaned_count"] == 2
+        async with isolated_db() as db:
+            rows = list((await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == udid))).scalars().all())
+        by_user = {r.user_name: r for r in rows}
+        # Corrupted metadata row and self-reply leak were removed
+        assert "配长靴" not in by_user
+        assert "晓晚穿搭" not in by_user
+        # Screen 2's 薯薯王 got promoted to sent/manual_phone via note-detail peek
+        assert by_user["薯薯王"].status == "sent"
+        assert by_user["薯薯王"].match_source == "manual_phone"
+        # Screen 1's 小美 AND opportunistic sibling comment 路人丁 were saved under exact note title
+        assert "小美" in by_user and by_user["小美"].note_title == "同一条短裙，配短靴还是长靴？"
+        assert "路人丁" in by_user and by_user["路人丁"].comment_text == "求同款链接"
+    finally:
+        device_manager.runtimes.pop(udid, None)
+
+
+@pytest.mark.asyncio
+async def test_sync_full_profile_reconcile_and_foreign_prune(isolated_db, monkeypatch) -> None:
+    import io
+    from PIL import Image
+    import backend.automation.worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint
+    from backend.core.device_manager import ManagedRuntime
+    from backend.main import device_manager, worker_registry
+    from backend.models.orm import Device, RepliedRecord
+
+    udid = "full-profile-udid-002"
+    blank_img = Image.new("RGB", (414, 896), (255, 255, 255))
+    buf = io.BytesIO()
+    blank_img.save(buf, format="JPEG")
+    shot_bytes = buf.getvalue()
+
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="FullPhone", alias="FullPhone", status="online"))
+        db.add_all(
+            [
+                # Placeholder-titled pending row that should heal title AND status from XHS_PROFILE -> note detail
+                RepliedRecord(
+                    device_udid=udid,
+                    channel="comment",
+                    note_fingerprint=compute_note_fingerprint("未归类笔记 (112233)"),
+                    note_title="未归类笔记 (112233)",
+                    user_name="小七",
+                    comment_hash=compute_comment_hash("小七", "好看"),
+                    comment_text="好看",
+                    reply_text="",
+                    status="pending",
+                ),
+                # Pending row from a foreign creator's note that does not exist on user's profile
+                RepliedRecord(
+                    device_udid=udid,
+                    channel="comment",
+                    note_fingerprint=compute_note_fingerprint("Hi dark seal"),
+                    note_title="Hi dark seal",
+                    user_name="seal mood",
+                    comment_hash=compute_comment_hash("seal mood", "黑暗海豹"),
+                    comment_text="黑暗海豹",
+                    reply_text="",
+                    status="pending",
+                ),
+            ]
+        )
+        await db.commit()
+
+    prof_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="编辑资料" visible="true" x="30" y="180" width="80" height="24"/>'
+        '<XCUIElementTypeCell label="笔记" visible="true" x="10" y="230" width="190" height="320">'
+        '<XCUIElementTypeImage visible="true" x="10" y="230" width="190" height="250"/>'
+        '<XCUIElementTypeStaticText value="冬日约会穿什么" visible="true" x="16" y="490" width="170" height="36"/>'
+        "</XCUIElementTypeCell>"
+        "</XCUIElementTypeApplication>"
+    )
+
+    class _FullProfileDriver:
+        def __init__(self) -> None:
+            self.scene = "XHS_COMMENT_NOTIFICATIONS"
+
+        async def screenshot_bytes(self) -> bytes:
+            return shot_bytes
+
+        async def source_xml(self) -> str:
+            if self.scene == "XHS_PROFILE":
+                return prof_xml
+            if self.scene == "XHS_NOTE_DETAIL":
+                return "<XCUIElementTypeApplication width='414' height='896'><XCUIElementTypeStaticText value='说点什么'/></XCUIElementTypeApplication>"
+            return (
+                '<XCUIElementTypeApplication width="414" height="896">'
+                '<XCUIElementTypeButton name="我" visible="true" x="350" y="830" width="40" height="40"/>'
+                "</XCUIElementTypeApplication>"
+            )
+
+        async def tap_norm(self, nx: float, ny: float) -> None:
+            if self.scene == "XHS_COMMENT_NOTIFICATIONS":
+                self.scene = "XHS_PROFILE"
+            elif self.scene == "XHS_PROFILE":
+                self.scene = "XHS_NOTE_DETAIL"
+            elif self.scene == "XHS_NOTE_DETAIL" and nx < 0.2 and ny < 0.15:
+                self.scene = "XHS_PROFILE"
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return None
+
+    async def fake_analyze(shot: bytes, xml: str = "") -> ScreenPerception:
+        if driver.scene == "XHS_PROFILE":
+            return ScreenPerception(
+                scene="XHS_PROFILE",
+                blocks=[
+                    OCRBlock(text="晓晚穿搭", x=0.15, y=0.10, w=0.3, h=0.04),
+                    OCRBlock(text="小红书号：xhs123", x=0.15, y=0.15, w=0.3, h=0.02),
+                ],
+                full_text="编辑资料 晓晚穿搭",
+            )
+        if driver.scene == "XHS_NOTE_DETAIL":
+            return ScreenPerception(
+                scene="XHS_NOTE_DETAIL",
+                blocks=[
+                    OCRBlock(text="冬日约会穿什么", x=0.1, y=0.20, w=0.6, h=0.04),
+                    OCRBlock(text="关闭评论区", x=0.70, y=0.40, w=0.2, h=0.03),
+                    OCRBlock(text="小七", x=0.1, y=0.46, w=0.2, h=0.03),
+                    OCRBlock(text="好看", x=0.1, y=0.495, w=0.2, h=0.03),
+                    OCRBlock(text="1小时前 · 广东 回复", x=0.1, y=0.53, w=0.4, h=0.025),
+                    OCRBlock(text="晓晚穿搭 作者", x=0.15, y=0.565, w=0.25, h=0.025),
+                    OCRBlock(text="谢谢宝子", x=0.15, y=0.60, w=0.3, h=0.03),
+                    OCRBlock(text="刚刚 · 广东 回复", x=0.15, y=0.635, w=0.35, h=0.025),
+                    OCRBlock(text="豆安安", x=0.1, y=0.69, w=0.2, h=0.03),
+                    OCRBlock(text="什么时候出同款", x=0.1, y=0.725, w=0.4, h=0.03),
+                    OCRBlock(text="2小时前 · 广东 回复", x=0.1, y=0.76, w=0.4, h=0.025),
+                ],
+                full_text="冬日约会穿什么 关闭评论区 说点什么",
+            )
+        return ScreenPerception(scene="XHS_COMMENT_NOTIFICATIONS", blocks=[], full_text="收到的评论和@")
+
+    driver = _FullProfileDriver()
+    monkeypatch.setattr(worker_mod, "analyze_screen", fake_analyze)
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid, connection_type="usb", wda_port=8101, mjpeg_port=9101, wda_ready=True, driver=driver
+    )
+    try:
+        res = await worker_registry.get_or_create(udid).sync_visible_comments(
+            auto_navigate=True, mode="full", clean_dirty=True
+        )
+        assert res["scene"] == "XHS_PROFILE"
+        assert res["notes_scanned"] == 1
+        assert res["cleaned_count"] == 1  # Foreign-creator note "Hi dark seal" pruned
+        async with isolated_db() as db:
+            rows = list((await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == udid))).scalars().all())
+        by_user = {r.user_name: r for r in rows}
+        assert "seal mood" not in by_user
+        assert by_user["小七"].status == "sent"
+        assert by_user["小七"].note_title == "冬日约会穿什么"
+        assert by_user["小七"].match_source == "manual_phone"
+        assert by_user["豆安安"].status == "pending"
+        assert by_user["豆安安"].note_title == "冬日约会穿什么"
+    finally:
+        device_manager.runtimes.pop(udid, None)
+
+
+@pytest.mark.asyncio
+async def test_interactions_clean_dirty_and_delete_endpoints(isolated_db) -> None:
+    from httpx import ASGITransport, AsyncClient
+    from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint
+    from backend.main import app
+    from backend.models.orm import RepliedRecord
+
+    fp_keep = compute_note_fingerprint("保留笔记")
+    fp_group = compute_note_fingerprint("批量删除笔记")
+    async with isolated_db() as db:
+        r_single = RepliedRecord(
+            device_udid="dev-del",
+            channel="comment",
+            note_fingerprint=fp_keep,
+            note_title="保留笔记",
+            user_name="粉丝甲",
+            comment_hash=compute_comment_hash("粉丝甲", "求链接"),
+            comment_text="求链接",
+            status="pending",
+        )
+        r_dirty = RepliedRecord(
+            device_udid="dev-del",
+            channel="comment",
+            note_fingerprint=compute_note_fingerprint("编辑于 2天前"),
+            note_title="编辑于 2天前",
+            user_name="错乱",
+            comment_hash=compute_comment_hash("错乱", "1小时前 上海 回复 博主 作者"),
+            comment_text="1小时前 上海 回复 博主 作者",
+            status="pending",
+        )
+        r_grp1 = RepliedRecord(
+            device_udid="dev-del",
+            channel="comment",
+            note_fingerprint=fp_group,
+            note_title="批量删除笔记",
+            user_name="乙",
+            comment_hash=compute_comment_hash("乙", "好看"),
+            comment_text="好看",
+            status="pending",
+        )
+        r_grp2 = RepliedRecord(
+            device_udid="dev-del",
+            channel="comment",
+            note_fingerprint=fp_group,
+            note_title="批量删除笔记",
+            user_name="丙",
+            comment_hash=compute_comment_hash("丙", "真不错"),
+            comment_text="真不错",
+            status="sent",
+            reply_text="谢谢",
+        )
+        db.add_all([r_single, r_dirty, r_grp1, r_grp2])
+        await db.commit()
+        single_id = r_single.id
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res_clean = await client.post("/api/interactions/clean-dirty", json={"device_udid": "dev-del"})
+        assert res_clean.status_code == 200
+        assert res_clean.json()["cleaned_count"] == 1
+
+        res_del_one = await client.delete(f"/api/interactions/{single_id}")
+        assert res_del_one.status_code == 200
+        assert (await client.delete(f"/api/interactions/{single_id}")).status_code == 404
+
+        res_del_grp = await client.delete(f"/api/interactions/notes/{fp_group}?device_udid=dev-del")
+        assert res_del_grp.status_code == 200
+        assert res_del_grp.json()["deleted_count"] == 2
+        assert (await client.delete(f"/api/interactions/notes/{fp_group}?device_udid=dev-del")).status_code == 404
+
+
+

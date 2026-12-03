@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.automation.daily_rhythm import (
@@ -25,7 +25,7 @@ from backend.automation.daily_rhythm import (
     today_local_bounds_utc,
 )
 from backend.automation.publisher import PublishManager, VIDEO_EXTENSIONS, is_video_path
-from backend.automation.reply_engine import decide_reply
+from backend.automation.reply_engine import cleanup_dirty_comment_records, decide_reply
 from backend.automation.worker import WorkerRegistry
 from backend.config import DEFAULT_SPINTAX_VARS, PUBLISH_MEDIA_DIR, SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
@@ -827,26 +827,44 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         if not target_udids:
             raise HTTPException(status_code=400, detail="当前没有在线且 WDA 就绪的设备")
 
+        mode = body.mode if body else "quick"
+        clean_dirty = body.clean_dirty if body else True
         synced_total = 0
         captured_total = 0
+        cleaned_total = 0
+        notes_scanned = 0
         last_scene = ""
         scene_label = ""
         for u in target_udids:
             try:
-                res = await workers.get_or_create(u).sync_visible_comments(auto_navigate=True)
+                res = await workers.get_or_create(u).sync_visible_comments(
+                    auto_navigate=True,
+                    mode=mode,
+                    clean_dirty=clean_dirty,
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             synced_total += int(res.get("new_count", 0))
             captured_total += int(res.get("captured", 0))
+            cleaned_total += int(res.get("cleaned_count", 0))
+            notes_scanned += int(res.get("notes_scanned", 0))
             last_scene = str(res.get("scene", ""))
             scene_label = str(res.get("scene_label", last_scene))
+        clean_seg = f"，清理异常 {cleaned_total} 条" if cleaned_total else ""
+        if mode == "full":
+            msg = f"全量对账完成 · 核查 {notes_scanned} 篇笔记，扫描 {captured_total} 条评论，新增待回复 {synced_total} 条{clean_seg}"
+        else:
+            msg = f"已自动定位到 [{scene_label or last_scene}]，识别 {captured_total} 条评论，新增待回复 {synced_total} 条{clean_seg}"
         return {
             "ok": True,
+            "mode": mode,
             "scene": last_scene,
             "scene_label": scene_label,
+            "notes_scanned": notes_scanned,
             "captured": captured_total,
             "new_count": synced_total,
-            "message": f"已自动定位到 [{scene_label or last_scene}]，识别 {captured_total} 条评论，新增待回复 {synced_total} 条",
+            "cleaned_count": cleaned_total,
+            "message": msg,
         }
 
     @router.post("/interactions/{record_id}/ai-draft")
@@ -919,6 +937,51 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         row.status = next_status
         await db.commit()
         return ApiStatusResponse(ok=True, message="互动状态已更新")
+
+    @router.post("/interactions/clean-dirty")
+    async def clean_dirty_interactions(
+        body: InteractionSyncRequest | None = Body(default=None),
+        db: AsyncSession = Depends(get_db),
+    ) -> dict[str, Any]:
+        udid = (body.device_udid or "").strip() if body else ""
+        cleaned = await cleanup_dirty_comment_records(db, device_udid=udid)
+        return {
+            "ok": True,
+            "cleaned_count": cleaned,
+            "message": f"已清理 {cleaned} 条错乱/自回复/重复异常记录" if cleaned else "未发现需要清理的异常记录",
+        }
+
+    @router.delete("/interactions/notes/{note_fingerprint}")
+    async def delete_interaction_note_group(
+        note_fingerprint: str,
+        device_udid: str = "",
+        db: AsyncSession = Depends(get_db),
+    ) -> dict[str, Any]:
+        stmt = delete(RepliedRecord).where(RepliedRecord.note_fingerprint == note_fingerprint)
+        if device_udid.strip():
+            stmt = stmt.where(RepliedRecord.device_udid == device_udid.strip())
+        res = await db.execute(stmt)
+        await db.commit()
+        deleted = int(res.rowcount or 0)
+        if deleted == 0:
+            raise HTTPException(status_code=404, detail="该笔记下无互动记录")
+        return {
+            "ok": True,
+            "deleted_count": deleted,
+            "message": f"已移除该笔记组下 {deleted} 条本地记录",
+        }
+
+    @router.delete("/interactions/{record_id}")
+    async def delete_interaction_record(
+        record_id: int,
+        db: AsyncSession = Depends(get_db),
+    ) -> ApiStatusResponse:
+        row = await db.get(RepliedRecord, record_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="互动记录不存在")
+        await db.delete(row)
+        await db.commit()
+        return ApiStatusResponse(ok=True, message="该条互动记录已删除")
 
     @router.get("/logs/export.csv")
     async def export_logs_csv(db: AsyncSession = Depends(get_db)) -> StreamingResponse:

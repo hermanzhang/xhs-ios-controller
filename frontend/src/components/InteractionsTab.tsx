@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, MessageCircle, Pause, Play, RefreshCw, Send, Sparkles, XCircle } from 'lucide-react';
+import { Check, MessageCircle, Pause, Play, RefreshCw, Send, ShieldCheck, Sparkles, Trash2, XCircle } from 'lucide-react';
 import { apiFetch } from '../api';
 import { DeviceItem, NoteInteractionGroup, NoteInteractionItem } from '../types';
 
@@ -51,6 +51,8 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
   const [channelFilter, setChannelFilter] = useState('');
   const [searchQ, setSearchQ] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [syncMode, setSyncMode] = useState<'quick' | 'full' | null>(null);
+  const [cleaning, setCleaning] = useState(false);
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   const [executeOnPhone, setExecuteOnPhone] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -78,12 +80,13 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
 
   const activeGroup = groups.find((g) => g.note_fingerprint === selectedFp) || groups[0] || null;
 
-  const handleSyncPhone = async () => {
+  const handleSyncPhone = async (mode: 'quick' | 'full') => {
     setSyncing(true);
+    setSyncMode(mode);
     try {
       const res = await apiFetch<{ message: string }>('/api/interactions/sync', {
         method: 'POST',
-        body: JSON.stringify({ device_udid: deviceFilter }),
+        body: JSON.stringify({ device_udid: deviceFilter, mode, clean_dirty: true }),
       });
       notify(res.message);
       await loadInteractions();
@@ -92,6 +95,56 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
       notify(err instanceof Error ? err.message : '抓取手机评论失败');
     } finally {
       setSyncing(false);
+      setSyncMode(null);
+    }
+  };
+
+  const handleCleanDirty = async () => {
+    setCleaning(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/interactions/clean-dirty', {
+        method: 'POST',
+        body: JSON.stringify({ device_udid: deviceFilter }),
+      });
+      notify(res.message);
+      await loadInteractions();
+      onChanged?.();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '清理异常记录失败');
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const handleDeleteRecord = async (item: NoteInteractionItem) => {
+    setBusyId(item.id);
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/interactions/${item.id}`, {
+        method: 'DELETE',
+      });
+      notify(res.message);
+      await loadInteractions();
+      onChanged?.();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '删除记录失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteNoteGroup = async (grp: NoteInteractionGroup) => {
+    try {
+      const params = new URLSearchParams();
+      if (grp.device_udid) params.set('device_udid', grp.device_udid);
+      const res = await apiFetch<{ message: string }>(
+        `/api/interactions/notes/${encodeURIComponent(grp.note_fingerprint)}?${params.toString()}`,
+        { method: 'DELETE' },
+      );
+      notify(res.message);
+      await loadInteractions();
+      onChanged?.();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '移除笔记组失败');
     }
   };
 
@@ -174,8 +227,14 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
             </select>
           </div>
           <div className="toolbar">
-            <button type="button" className="btn btn-primary" disabled={syncing} onClick={() => void handleSyncPhone()}>
-              <MessageCircle size={15} /> {syncing ? '自动定位并读取中...' : '自动定位并同步评论'}
+            <button type="button" className="btn btn-primary" disabled={syncing || cleaning} onClick={() => void handleSyncPhone('quick')}>
+              <MessageCircle size={15} /> {syncing && syncMode === 'quick' ? '快速同步中...' : '快速同步(多屏)'}
+            </button>
+            <button type="button" className="btn" disabled={syncing || cleaning} onClick={() => void handleSyncPhone('full')}>
+              <ShieldCheck size={15} /> {syncing && syncMode === 'full' ? '全量对账中...' : '全量对账(主页笔记)'}
+            </button>
+            <button type="button" className="btn" disabled={syncing || cleaning} onClick={() => void handleCleanDirty()}>
+              <Trash2 size={15} /> {cleaning ? '清理中...' : '清理异常'}
             </button>
             <button type="button" className="btn" onClick={() => void loadInteractions()}>
               <RefreshCw size={15} /> 刷新
@@ -331,10 +390,19 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                       设备：{devices.find((d) => d.udid === activeGroup.device_udid)?.alias || activeGroup.device_udid} · 共 {activeGroup.total_count} 条互动（已回复 {activeGroup.sent_count} / 待处理 {activeGroup.pending_count}）
                     </div>
                   </div>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.82rem' }}>
-                    <input type="checkbox" checked={executeOnPhone} onChange={(e) => setExecuteOnPhone(e.target.checked)} />
-                    点击发送时同步操作手机在小红书回复
-                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.82rem' }}>
+                      <input type="checkbox" checked={executeOnPhone} onChange={(e) => setExecuteOnPhone(e.target.checked)} />
+                      点击发送时同步操作手机在小红书回复
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleDeleteNoteGroup(activeGroup)}
+                    >
+                      <Trash2 size={13} /> 删除该组
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
@@ -358,6 +426,15 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                               {new Date(item.created_at).toLocaleString('zh-CN', { hour12: false })}
                             </span>
                             <span className={`status-pill ${meta.cls}`}>{meta.label}</span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              aria-label={`删除 ${item.user_name} 的记录`}
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteRecord(item)}
+                            >
+                              <Trash2 size={12} /> 删除
+                            </button>
                           </div>
                         </div>
 

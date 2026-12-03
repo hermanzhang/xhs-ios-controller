@@ -265,6 +265,8 @@ class RepliedRecordOut(BaseModel):
 
 class InteractionSyncRequest(BaseModel):
     device_udid: str = ""
+    mode: Literal["quick", "full"] = "quick"
+    clean_dirty: bool = True
 
 
 class ManualInteractionReplyRequest(BaseModel):
