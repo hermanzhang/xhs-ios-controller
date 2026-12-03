@@ -651,6 +651,9 @@ class RecentPublishBrowser:
                     if was_worker_running:
                         await self.workers.start_device(viewer_udid)
                     else:
+                        from backend.automation.daily_rhythm import exit_xhs_to_home_safe
+
+                        await exit_xhs_to_home_safe(rt.driver, setting=setting)
                         await self._set_runtime_action(viewer_udid, "待机")
 
     async def _check_screen(self, driver: Any) -> tuple[Any, bytes]:

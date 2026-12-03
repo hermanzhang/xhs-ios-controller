@@ -4643,7 +4643,7 @@ async def test_sync_quick_multiscreen_and_opportunistic_reconcile(isolated_db, m
                 return
             self.in_detail = "小美" if self.screen_idx == 0 else "薯薯王"
 
-        async def swipe_norm(self, x1: float, y1: float, x2: float, y2: float, duration: float = 0.4) -> None:
+        async def swipe_norm(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 380) -> None:
             if not self.in_detail:
                 self.screen_idx = min(self.screen_idx + 1, 2)
 
@@ -5070,6 +5070,166 @@ async def test_multidevice_interactions_isolation_and_concurrent_sync(isolated_d
         finally:
             device_manager.runtimes.pop("dev-multi-a", None)
             device_manager.runtimes.pop("dev-multi-b", None)
+
+
+@pytest.mark.asyncio
+async def test_anti_idle_watchdog_swipe_guard_and_captcha_lockout(isolated_db, monkeypatch, tmp_path) -> None:
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from PIL import Image
+    from backend.automation.daily_rhythm import DeviceRhythmPlan, exit_xhs_to_home_safe
+    from backend.config import XHS_BUNDLE_ID
+    from backend.core.device_manager import ManagedRuntime
+    from backend.core.wda_client import WDAClient
+    from backend.main import device_manager, publish_manager
+    rhythm_coordinator = publish_manager.rhythm
+    from backend.models.orm import AppSetting, Device, PublishTask
+
+    # 1. WDAClient.swipe_norm automatically converts accidental float-seconds (e.g. 0.45) to milliseconds
+    captured_actions: list[dict] = []
+
+    class _FakeSwipeWDA(WDAClient):
+        def __init__(self) -> None:
+            super().__init__(8199, 9199)
+            self._screen_size = (414, 896)
+            self._session_id = "sess-1"
+
+        async def _session_request(self, method: str, path: str, **kwargs):
+            captured_actions.append(kwargs.get("json", {}))
+            req = httpx.Request(method, f"http://127.0.0.1:8199{path}")
+            return httpx.Response(200, request=req, json={"value": None})
+
+        async def _request(self, method: str, path: str, **kwargs):
+            req = httpx.Request(method, f"http://127.0.0.1:8199{path}")
+            if path == "/wda/activeAppInfo":
+                return httpx.Response(200, request=req, json={"value": {"bundleId": XHS_BUNDLE_ID}})
+            return httpx.Response(200, request=req, json={"value": None})
+
+    wda = _FakeSwipeWDA()
+    await wda.swipe_norm(0.5, 0.78, 0.5, 0.28, 0.45, bezier=False)
+    assert captured_actions[0]["duration"] == pytest.approx(0.45, rel=0.05)
+    assert await wda.active_app_bundle_id() == XHS_BUNDLE_ID
+
+    # 2. Idle foreground watchdog: daytime 2-min grace -> press_home; curfew -> immediate press_home + terminate
+    class _WatchdogDriver:
+        def __init__(self) -> None:
+            self.active_bundle = XHS_BUNDLE_ID
+            self.home_calls = 0
+            self.terminate_calls = 0
+
+        async def active_app_bundle_id(self) -> str:
+            return self.active_bundle
+
+        async def press_home(self) -> None:
+            self.home_calls += 1
+            self.active_bundle = "com.apple.springboard"
+
+        async def terminate_app(self, bundle_id: str = XHS_BUNDLE_ID) -> None:
+            self.terminate_calls += 1
+
+    wd_udid = "watchdog-udid-001"
+    wd_drv = _WatchdogDriver()
+    rt_wd = ManagedRuntime(
+        udid=wd_udid, connection_type="usb", wda_port=8120, mjpeg_port=9120, wda_ready=True, driver=wd_drv
+    )
+    setting = AppSetting(id=1, daily_rhythm_enabled=True, curfew_start="00:00", curfew_end="10:00")
+    plan = DeviceRhythmPlan(udid=wd_udid, stage="resting")
+
+    # First daytime check starts grace timer (no immediate kick)
+    kicked1 = await rhythm_coordinator._enforce_idle_foreground_watchdog(
+        udid=wd_udid, rt=rt_wd, plan=plan, setting=setting, in_curfew=False, max_idle_seconds=120
+    )
+    assert kicked1 is False
+    assert plan.idle_xhs_detected_at is not None
+    assert wd_drv.home_calls == 0
+
+    # After 2+ minutes of idle foreground XHS, watchdog automatically presses Home
+    plan.idle_xhs_detected_at = datetime.now(timezone.utc) - timedelta(seconds=130)
+    kicked2 = await rhythm_coordinator._enforce_idle_foreground_watchdog(
+        udid=wd_udid, rt=rt_wd, plan=plan, setting=setting, in_curfew=False, max_idle_seconds=120
+    )
+    assert kicked2 is True
+    assert wd_drv.home_calls == 1
+
+    # During curfew, re-opened XHS is immediately returned Home AND terminated
+    wd_drv.active_bundle = XHS_BUNDLE_ID
+    kicked3 = await rhythm_coordinator._enforce_idle_foreground_watchdog(
+        udid=wd_udid, rt=rt_wd, plan=plan, setting=setting, in_curfew=True
+    )
+    assert kicked3 is True
+    assert wd_drv.home_calls == 2
+    assert wd_drv.terminate_calls >= 1
+
+    # 3. PublishManager CAPTCHA_BLOCK locks Device.status = paused_captcha; normal failure returns Home
+    pub_udid = "pub-risk-udid-002"
+    img_file = tmp_path / "pub_test.jpg"
+    Image.new("RGB", (200, 200), (120, 140, 180)).save(img_file)
+
+    class _PubDriver:
+        def __init__(self) -> None:
+            self.home_calls = 0
+
+        async def save_media_to_photos(self, *args, **kwargs) -> None:
+            return None
+
+        async def press_home(self) -> None:
+            self.home_calls += 1
+
+        async def terminate_app(self, bundle_id: str = XHS_BUNDLE_ID) -> None:
+            return None
+
+    pub_drv = _PubDriver()
+    async with isolated_db() as db:
+        db.add(Device(udid=pub_udid, name="PubRiskPhone", alias="PubRiskPhone", status="online"))
+        t_cap = PublishTask(
+            device_udid=pub_udid,
+            title="风控测试笔记",
+            content="测试正文",
+            tags_json="[]",
+            media_paths_json=f'["{img_file}"]',
+            mode="publish",
+            status="queued",
+        )
+        t_fail = PublishTask(
+            device_udid=pub_udid,
+            title="失败退回测试",
+            content="测试正文",
+            tags_json="[]",
+            media_paths_json=f'["{img_file}"]',
+            mode="publish",
+            status="queued",
+        )
+        db.add_all([t_cap, t_fail])
+        await db.commit()
+        cap_id, fail_id = t_cap.id, t_fail.id
+
+    device_manager.runtimes[pub_udid] = ManagedRuntime(
+        udid=pub_udid, connection_type="usb", wda_port=8121, mjpeg_port=9121, wda_ready=True, driver=pub_drv
+    )
+    try:
+        # 3a. CAPTCHA_BLOCK must lock Device.status to paused_captcha
+        async def _fake_pub_captcha(*args, **kwargs):
+            return False, "CAPTCHA_BLOCK"
+
+        monkeypatch.setattr(publish_manager, "_execute_real_xhs_publish", _fake_pub_captcha)
+        await publish_manager._execute_task(cap_id)
+        async with isolated_db() as db:
+            dev_after = await db.get(Device, pub_udid)
+            assert dev_after is not None and dev_after.status == "paused_captcha"
+        assert device_manager.runtimes[pub_udid].monitor_stage == "paused_captcha"
+
+        # 3b. Normal publish failure must press Home so XHS doesn't sit on editor page
+        async def _fake_pub_fail(*args, **kwargs):
+            return False, "模拟发布失败"
+
+        monkeypatch.setattr(publish_manager, "_execute_real_xhs_publish", _fake_pub_fail)
+        await publish_manager._execute_task(fail_id)
+        assert pub_drv.home_calls >= 1
+    finally:
+        device_manager.runtimes.pop(pub_udid, None)
+
+    # 4. exit_xhs_to_home_safe works gracefully on drivers without press_home
+    assert await exit_xhs_to_home_safe(object()) is False
 
 
 

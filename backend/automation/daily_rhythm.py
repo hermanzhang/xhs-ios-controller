@@ -51,6 +51,39 @@ def effective_curfew_bounds(now_local: datetime, setting: AppSetting) -> tuple[s
     return curfew_s, curfew_e
 
 
+async def exit_xhs_to_home_safe(
+    driver: Any,
+    *,
+    setting: AppSetting | None = None,
+    force_terminate: bool = False,
+) -> bool:
+    """Safely return a real iPhone to the Home screen (and terminate XHS during night curfew) to avoid foreground idling."""
+    from backend.core.virtual_device import VirtualDeviceSession
+
+    if driver is None or isinstance(driver, VirtualDeviceSession) or not hasattr(driver, "press_home"):
+        return False
+    in_curfew = False
+    try:
+        eff_setting = setting
+        if eff_setting is None:
+            async with get_session() as db:
+                eff_setting = await db.get(AppSetting, 1)
+        if eff_setting and bool(getattr(eff_setting, "daily_rhythm_enabled", True)):
+            now_local = datetime.now().astimezone()
+            curfew_s, curfew_e = effective_curfew_bounds(now_local, eff_setting)
+            in_curfew = is_in_time_window(now_local.strftime("%H:%M"), curfew_s, curfew_e)
+    except Exception:
+        in_curfew = False
+
+    try:
+        await driver.press_home()
+        if (force_terminate or in_curfew) and hasattr(driver, "terminate_app"):
+            await driver.terminate_app(XHS_BUNDLE_ID)
+        return True
+    except Exception:
+        return False
+
+
 def to_local(dt: datetime) -> datetime:
     tz = _local_tz()
     aware = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -501,6 +534,7 @@ class DeviceRhythmPlan:
     last_exit_at: datetime | None = None
     curfew_home_pressed: bool = False
     curfew_terminated_date: str = ""
+    idle_xhs_detected_at: datetime | None = None
     active_browse_type: str = ""  # "" | "free_browse" | "post_publish_browse"
     active_publish_id: int | None = None
     active_browse_started_at: datetime | None = None
@@ -718,6 +752,66 @@ class DailyRhythmCoordinator:
                     return True
         return False
 
+    async def _enforce_idle_foreground_watchdog(
+        self,
+        *,
+        udid: str,
+        rt: Any,
+        plan: DeviceRhythmPlan,
+        setting: AppSetting,
+        in_curfew: bool,
+        max_idle_seconds: int = 120,
+    ) -> bool:
+        """
+        Ensure Xiaohongshu never stays idling in the foreground during resting/curfew states.
+        Uses lightweight WDA activeAppInfo (no screenshots/XML) and applies a 2-minute grace period in daytime.
+        """
+        from backend.core.virtual_device import VirtualDeviceSession
+
+        if isinstance(rt.driver, VirtualDeviceSession) or not hasattr(rt.driver, "active_app_bundle_id"):
+            return False
+        if self._lock_for(udid).locked():
+            plan.idle_xhs_detected_at = None
+            return False
+        worker = self.workers.workers.get(udid)
+        if worker and worker.is_running:
+            plan.idle_xhs_detected_at = None
+            return False
+        sess = self.user_sim.sessions.get(udid)
+        if sess and sess.running:
+            plan.idle_xhs_detected_at = None
+            return False
+
+        active_bundle = await rt.driver.active_app_bundle_id()
+        if active_bundle != XHS_BUNDLE_ID:
+            plan.idle_xhs_detected_at = None
+            return False
+
+        now_utc = datetime.now(timezone.utc)
+        if in_curfew:
+            ok = await exit_xhs_to_home_safe(rt.driver, setting=setting, force_terminate=True)
+            if ok:
+                plan.idle_xhs_detected_at = None
+                plan.last_exit_at = now_utc
+                await self._save_plan_state(plan)
+            return ok
+
+        if plan.idle_xhs_detected_at is None:
+            plan.idle_xhs_detected_at = now_utc
+            return False
+
+        if (now_utc - plan.idle_xhs_detected_at).total_seconds() >= max_idle_seconds:
+            ok = await exit_xhs_to_home_safe(rt.driver, setting=setting)
+            if ok:
+                plan.idle_xhs_detected_at = None
+                plan.last_exit_at = now_utc
+                plan.note = "空闲前台看门狗：检测到小红书停滞超过 2 分钟，已自动退回桌面防风控"
+                rt.current_scene = "手机桌面（空闲自动回收）"
+                rt.current_action = plan.note
+                await self._save_plan_state(plan)
+                return True
+        return False
+
     async def _tick_device(
         self,
         *,
@@ -785,6 +879,11 @@ class DailyRhythmCoordinator:
                 except Exception:
                     pass
                 await self._save_plan_state(plan)
+            else:
+                # Re-enforce curfew if XHS was re-opened manually during curfew hours
+                await self._enforce_idle_foreground_watchdog(
+                    udid=udid, rt=rt, plan=plan, setting=setting, in_curfew=True
+                )
             rt.monitor_stage = "sleeping"
             rt.current_scene = f"手机桌面（{curfew_s}-{curfew_e} 休眠）"
             rt.current_action = plan.note
@@ -840,14 +939,19 @@ class DailyRhythmCoordinator:
 
             cold_pct = max(0, min(100, int(getattr(setting, "cold_exit_probability_pct", 25) or 0)))
             did_cold = False
+            home_ok = False
             try:
                 if not self._lock_for(udid).locked():
                     await rt.driver.press_home()
+                    home_ok = True
                     if cold_pct > 0 and random.randint(1, 100) <= cold_pct:
                         await rt.driver.terminate_app(XHS_BUNDLE_ID)
                         did_cold = True
             except Exception:
-                pass
+                home_ok = False
+            if not home_ok:
+                # Mark immediately so the idle foreground watchdog retries on the next cycle
+                plan.idle_xhs_detected_at = datetime.now(timezone.utc) - timedelta(seconds=120)
 
             rest_sec = compute_irregular_rest_seconds(setting)
             stagger_sec = max(0, int(getattr(setting, "multi_device_stagger_minutes", 20) or 0)) * device_index * 60
@@ -938,11 +1042,17 @@ class DailyRhythmCoordinator:
             rt.monitor_stage = "sleeping"
             rt.current_scene = f"手机桌面（{curfew_s}-{curfew_e} 休眠）"
             rt.current_action = plan.note
+            await self._enforce_idle_foreground_watchdog(
+                udid=udid, rt=rt, plan=plan, setting=setting, in_curfew=True
+            )
             return
 
         if len(dev_logs) >= max(1, int(setting.daily_browse_sessions_limit or 5)):
             plan.stage = "resting"
             plan.note = f"今日已达 {len(dev_logs)} 次开屏浏览目标，手机保持桌面休眠等待黄金发布或明日"
+            await self._enforce_idle_foreground_watchdog(
+                udid=udid, rt=rt, plan=plan, setting=setting, in_curfew=False
+            )
             return
 
         if plan.next_open_at is None:
@@ -952,6 +1062,15 @@ class DailyRhythmCoordinator:
             plan.stage = "resting"
             plan.note = f"休整待命中，将于 {plan.next_open_at.strftime('%H:%M')} 不规律打开小红书"
             await self._save_plan_state(plan)
+            await self._enforce_idle_foreground_watchdog(
+                udid=udid, rt=rt, plan=plan, setting=setting, in_curfew=False
+            )
+            return
+
+        if now_local < plan.next_open_at:
+            await self._enforce_idle_foreground_watchdog(
+                udid=udid, rt=rt, plan=plan, setting=setting, in_curfew=False
+            )
             return
 
         if now_local >= plan.next_open_at and not self._lock_for(udid).locked():

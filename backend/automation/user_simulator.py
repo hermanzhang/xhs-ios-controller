@@ -1117,6 +1117,11 @@ class FreeBrowseSimulator:
                         if was_worker_running and state.auto_resume_worker:
                             await self.workers.start_device(udid)
                         else:
+                            # Manual browse or stopped/failed session must exit to Home screen instead of idling in XHS
+                            if state.is_manual or state.status in ("stopped", "failed"):
+                                from backend.automation.daily_rhythm import exit_xhs_to_home_safe
+
+                                await exit_xhs_to_home_safe(rt.driver, setting=setting)
                             await set_device_action_state(self.manager, udid, "待机")
                 finally:
                     state.running = False

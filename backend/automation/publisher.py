@@ -22,6 +22,7 @@ from backend.automation.daily_rhythm import (
     assign_golden_publish_plan,
     assign_golden_publish_time,
     effective_curfew_bounds,
+    exit_xhs_to_home_safe,
     is_curfew_wake_golden_time,
     is_in_time_window,
     to_local,
@@ -1027,6 +1028,23 @@ class PublishManager:
                 if not ok:
                     if err == "CAPTCHA_BLOCK":
                         await self._update_task(task_id, status="paused_captcha", progress="发布遇到风控验证，已暂停待人工", error=err, completed=True)
+                        # Lock device in paused_captcha so daily_rhythm & workers stop waking it until manual review
+                        async with get_session() as db:
+                            dev_row = await db.get(Device, task.device_udid)
+                            if dev_row:
+                                dev_row.status = "paused_captcha"
+                                await db.commit()
+                        rt.monitor_stage = "paused_captcha"
+                        rt.current_action = "发布触发风控验证，已熔断暂停"
+                        await self.manager.broadcast(
+                            "device_status",
+                            {
+                                "udid": task.device_udid,
+                                "status": "paused_captcha",
+                                "monitor_stage": "paused_captcha",
+                                "current_action": rt.current_action,
+                            },
+                        )
                         if setting and device:
                             await send_alert_async(
                                 setting.webhook_enabled,
@@ -1041,6 +1059,8 @@ class PublishManager:
                             await self.workers.start_device(task.device_udid)
                         except Exception:
                             pass
+                    else:
+                        await exit_xhs_to_home_safe(rt.driver, setting=setting)
                     return
 
             # Auto-register outfit link mapping if caller provided link_mapping parameters
@@ -1066,6 +1086,9 @@ class PublishManager:
 
             if task.auto_resume_worker and was_worker_running:
                 await self.workers.start_device(task.device_udid)
+            elif task.mode == "draft" or not (setting and bool(getattr(setting, "daily_rhythm_enabled", True))):
+                # Drafts and non-rhythm publishes won't trigger post-publish browse -> return phone to Home screen
+                await exit_xhs_to_home_safe(rt.driver, setting=setting)
 
         except Exception as exc:
             await self._update_task(
@@ -1080,6 +1103,8 @@ class PublishManager:
                     await self.workers.start_device(task.device_udid)
                 except Exception:
                     pass
+            elif "rt" in locals() and rt is not None:
+                await exit_xhs_to_home_safe(rt.driver, setting=setting if "setting" in locals() else None)
 
     async def _dismiss_editor_keyboard(self, driver: Any) -> bool:
         """Close the publish-editor soft keyboard reliably via XML/OCR '完成' before scrolling or declaring AI."""

@@ -242,9 +242,13 @@ class WDAClient:
         fy: float,
         tx: float,
         ty: float,
-        duration_ms: int = 380,
+        duration_ms: int | float = 380,
         bezier: bool = True,
     ) -> None:
+        # Guard against callers passing seconds (e.g. 0.45) instead of milliseconds (450)
+        if 0 < duration_ms < 10:
+            duration_ms = round(duration_ms * 1000)
+        duration_ms = max(180, int(duration_ms))
         x1, y1 = await self._to_points(fx, fy, jitter=True)
         x2, y2 = await self._to_points(tx, ty, jitter=True)
 
@@ -376,6 +380,17 @@ class WDAClient:
 
     async def press_home(self) -> None:
         await self._request("POST", "/wda/homescreen", retries=1, timeout=10.0)
+
+    async def active_app_bundle_id(self) -> str:
+        """Lightweight WDA query for the current foreground app bundleId (no screenshot/XML overhead)."""
+        try:
+            resp = await self._request("GET", "/wda/activeAppInfo", retries=0, timeout=5.0)
+            if resp.status_code != 200:
+                return ""
+            val = resp.json().get("value") or {}
+            return str(val.get("bundleId") or "").strip()
+        except Exception:
+            return ""
 
     async def save_media_to_photos(
         self, media_bytes: bytes, *, media_type: str = "auto", filename: str = ""

@@ -15,7 +15,7 @@ from typing import Any
 from PIL import Image
 from sqlalchemy import func, select
 
-from backend.automation.daily_rhythm import is_in_time_window
+from backend.automation.daily_rhythm import exit_xhs_to_home_safe, is_in_time_window
 from backend.automation.ocr_perception import (
     OCRBlock,
     ParsedCommentCard,
@@ -65,6 +65,20 @@ def _within_active_window(start_hm: str, end_hm: str) -> bool:
     if start_hm <= end_hm:
         return start_hm <= now_hm <= end_hm
     return now_hm >= start_hm or now_hm <= end_hm
+
+
+async def _human_scroll_up(
+    driver: Any,
+    *,
+    y1_range: tuple[float, float] = (0.74, 0.82),
+    y2_range: tuple[float, float] = (0.26, 0.36),
+) -> None:
+    """Perform a humanized vertical upward scroll with randomized start/end points and millisecond duration."""
+    fx = random.uniform(0.42, 0.58)
+    tx = max(0.35, min(0.65, fx + random.uniform(-0.05, 0.05)))
+    fy = random.uniform(*y1_range)
+    ty = random.uniform(*y2_range)
+    await driver.swipe_norm(fx, fy, tx, ty, duration_ms=random.randint(340, 520))
 
 
 def _is_bot_or_self(user_name: str, device: Device, extra_self_names: set[str] | None = None) -> bool:
@@ -1636,7 +1650,7 @@ class DeviceWorker:
                 tx = 0.915
                 ty = max(0.10, card.anchor_cy - 0.015)
             await driver.tap_norm(tx, ty)
-            await asyncio.sleep(1.3)
+            await asyncio.sleep(random.uniform(1.05, 1.55))
             det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
             title = ""
             author_reply: str | None = None
@@ -1654,8 +1668,8 @@ class DeviceWorker:
                         for it in extra_items
                     )
                     if author_reply is None and not has_target_comment:
-                        await driver.swipe_norm(0.5, 0.78, 0.5, 0.42, 0.35)
-                        await asyncio.sleep(0.7)
+                        await _human_scroll_up(driver, y1_range=(0.74, 0.81), y2_range=(0.38, 0.46))
+                        await asyncio.sleep(random.uniform(0.55, 0.95))
                         det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
                         if not det_perc.is_risk_blocked and det_perc.scene == "XHS_NOTE_DETAIL":
                             extra_items.extend(parse_note_detail_comments(det_perc.blocks))
@@ -1666,7 +1680,7 @@ class DeviceWorker:
                 close_sheet = find_block(det_perc.blocks, ("关闭评论区",))
                 if close_sheet:
                     await driver.tap_norm(close_sheet.cx, close_sheet.cy)
-                    await asyncio.sleep(0.6)
+                    await asyncio.sleep(random.uniform(0.45, 0.80))
                     det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
                 if not det_perc.is_risk_blocked and det_perc.scene == "XHS_NOTE_DETAIL":
                     title = extract_note_detail_title(det_perc.blocks, det_xml)
@@ -1676,7 +1690,7 @@ class DeviceWorker:
                 await driver.tap_norm(back_xml[0], back_xml[1])
             else:
                 await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.080)
-            await asyncio.sleep(0.9)
+            await asyncio.sleep(random.uniform(0.75, 1.15))
             return title, author_reply, extra_items
         except Exception:
             return "", None, []
@@ -2421,7 +2435,7 @@ class DeviceWorker:
                 else:
                     await driver.tap_norm(0.065, 0.080)
             steps += 1
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(random.uniform(0.80, 1.25))
         assert perc is not None
         return shot, xml, perc, steps
 
@@ -2429,6 +2443,12 @@ class DeviceWorker:
         self, driver: Any, dev: Device, *, clean_dirty: bool = True
     ) -> dict[str, Any]:
         """Authoritatively reconcile published profile notes, comments, and '作者' replies directly from XHS_PROFILE."""
+        now_mono = asyncio.get_running_loop().time()
+        last_full = getattr(self, "_last_full_sync_mono", 0.0)
+        if last_full > 0.0 and (now_mono - last_full) < 12.0:
+            raise ValueError("全量对账冷却中（防止短时间高频进出笔记触发风控），请稍候几秒再试")
+        self._last_full_sync_mono = now_mono
+
         shot, xml, perc, steps_nav = await self._navigate_to_profile(driver)
         if perc.scene != "XHS_PROFILE":
             scene_label = SCENE_LABELS.get(perc.scene, perc.scene)
@@ -2473,7 +2493,7 @@ class DeviceWorker:
                     scene_id="XHS_PROFILE",
                 )
                 await driver.tap_norm(float(pcard["cx"]), float(pcard["cy"]))
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(random.uniform(0.95, 1.55))
                 d_shot, d_xml, d_perc = await self._capture_screen_and_xml(driver)
                 if d_perc.is_risk_blocked:
                     raise ValueError(d_perc.risk_reason)
@@ -2488,8 +2508,8 @@ class DeviceWorker:
                     if not is_other_creators_note(d_perc.blocks, d_xml):
                         if not parse_note_detail_comments(d_perc.blocks) and not find_block(d_perc.blocks, ("关闭评论区",)):
                             # Scroll down past the note body so inline comments appear
-                            await driver.swipe_norm(0.5, 0.72, 0.5, 0.25, 0.35)
-                            await asyncio.sleep(0.7)
+                            await _human_scroll_up(driver, y1_range=(0.70, 0.78), y2_range=(0.22, 0.30))
+                            await asyncio.sleep(random.uniform(0.55, 0.95))
                             d_shot, d_xml, d_perc = await self._capture_screen_and_xml(driver)
                             if (
                                 d_perc.scene == "XHS_NOTE_DETAIL"
@@ -2504,7 +2524,7 @@ class DeviceWorker:
                                     comment_trigger.cx if comment_trigger else 0.84,
                                     comment_trigger.cy if comment_trigger else 0.935,
                                 )
-                                await asyncio.sleep(0.8)
+                                await asyncio.sleep(random.uniform(0.65, 1.05))
                                 d_shot, d_xml, d_perc = await self._capture_screen_and_xml(driver)
 
                         prev_c_sig: tuple[tuple[str, str, bool], ...] = ()
@@ -2530,8 +2550,8 @@ class DeviceWorker:
                             replied_total += sum(1 for c in cards_page if c.already_replied)
                             added_total += await self.sync_cards_pending(dev, real_title, cards_page)
                             if c_page < 2:
-                                await driver.swipe_norm(0.5, 0.78, 0.5, 0.38, 0.38)
-                                await asyncio.sleep(0.7)
+                                await _human_scroll_up(driver, y1_range=(0.74, 0.81), y2_range=(0.34, 0.44))
+                                await asyncio.sleep(random.uniform(0.55, 0.95))
                                 d_shot, d_xml, d_perc = await self._capture_screen_and_xml(driver)
 
                 for _ in range(3):
@@ -2543,15 +2563,15 @@ class DeviceWorker:
                         await driver.tap_norm(back_xml[0], back_xml[1])
                     else:
                         await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.080)
-                    await asyncio.sleep(0.8)
+                    await asyncio.sleep(random.uniform(0.65, 1.05))
                     d_shot, d_xml, d_perc = await self._capture_screen_and_xml(driver)
                 shot, xml, perc = d_shot, d_xml, d_perc
 
             if notes_scanned >= 8:
                 break
             if p_idx < 2:
-                await driver.swipe_norm(0.5, 0.78, 0.5, 0.30, 0.45)
-                await asyncio.sleep(0.9)
+                await _human_scroll_up(driver, y1_range=(0.74, 0.82), y2_range=(0.26, 0.35))
+                await asyncio.sleep(random.uniform(0.75, 1.15))
                 shot, xml, perc = await self._capture_screen_and_xml(driver)
                 if perc.is_risk_blocked or perc.scene != "XHS_PROFILE":
                     break
@@ -2786,8 +2806,8 @@ class DeviceWorker:
                                     added += await self.sync_cards_pending(dev, card_title, sibling_cards)
 
                         if screen_idx < 2:
-                            await rt.driver.swipe_norm(0.5, 0.78, 0.5, 0.28, 0.45)
-                            await asyncio.sleep(0.9)
+                            await _human_scroll_up(rt.driver, y1_range=(0.74, 0.82), y2_range=(0.25, 0.34))
+                            await asyncio.sleep(random.uniform(0.75, 1.15))
                             shot, xml, perc = await self._capture_screen_and_xml(rt.driver)
                             if perc.is_risk_blocked or perc.scene != "XHS_COMMENT_NOTIFICATIONS":
                                 break
@@ -2887,6 +2907,9 @@ class DeviceWorker:
         finally:
             if was_running:
                 await self.start()
+            else:
+                # Return to Home screen after one-shot sync so XHS does not stay idling in foreground
+                await exit_xhs_to_home_safe(rt.driver)
 
     async def send_manual_reply_on_phone(self, record: RepliedRecord, reply_text: str) -> tuple[bool, str]:
         """Attempt to send a manual reply for a saved comment directly on the connected device."""
@@ -2997,6 +3020,9 @@ class DeviceWorker:
         finally:
             if was_running:
                 await self.start()
+            else:
+                # Return to Home screen after one-shot manual reply so XHS does not stay idling in foreground
+                await exit_xhs_to_home_safe(rt.driver)
 
     async def run_fragmented_inbox_pass(self, *, max_steps: int = 5, max_replies: int = 2) -> dict[str, Any]:
         """
