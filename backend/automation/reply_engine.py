@@ -139,6 +139,88 @@ def compute_note_fingerprint(note_title: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]
 
 
+def is_placeholder_note_title(note_title: str) -> bool:
+    """True when title is a fallback/unresolved/metadata label rather than a real note title."""
+    t = (note_title or "").strip()
+    if not t or t in ("default_note", "小红书笔记互动", "未识别标题笔记"):
+        return True
+    if t.startswith("未归类笔记") or t.startswith("编辑于"):
+        return True
+    if "含ai生成" in t.lower() or "浏览" in t and "编辑于" in t:
+        return True
+    return False
+
+
+def note_titles_compatible(
+    t1: str, fp1: str, t2: str, fp2: str, *, allow_placeholder: bool = True
+) -> bool:
+    """True when two titles likely refer to the same note across emoji/truncation/fallback drift."""
+    if fp1 and fp2 and fp1 == fp2:
+        return True
+    if allow_placeholder and (is_placeholder_note_title(t1) or is_placeholder_note_title(t2)):
+        return True
+    nt1 = compact_match_text(t1)
+    nt2 = compact_match_text(t2)
+    if not nt1 or not nt2:
+        return allow_placeholder
+    if nt1 == nt2:
+        return True
+    shorter, longer = (nt1, nt2) if len(nt1) <= len(nt2) else (nt2, nt1)
+    return len(shorter) >= 6 and shorter in longer
+
+
+def reply_matches_self_text(comment_text: str, reply_text: str) -> bool:
+    """Detect when a pulled card text is actually our own previously sent reply text (e.g. quoted reply leak)."""
+    c_norm = canonical_comment_key((comment_text or "").replace("您", "你"))
+    r_norm = canonical_comment_key((reply_text or "").replace("您", "你"))
+    if len(c_norm) < 8 or len(r_norm) < 8:
+        return False
+    if c_norm == r_norm or c_norm in r_norm or r_norm in c_norm:
+        return True
+    return SequenceMatcher(None, c_norm, r_norm).ratio() >= 0.78
+
+
+def find_matching_comment_record(
+    rows: list[RepliedRecord],
+    note_title: str,
+    user_name: str,
+    comment_text: str,
+    *,
+    skip_pending: bool = False,
+) -> RepliedRecord | None:
+    """Find an existing RepliedRecord matching the comment across OCR/title/self-reply drift."""
+    note_fp = compute_note_fingerprint(note_title)
+    c_hash = compute_comment_hash(user_name, comment_text)
+    candidates = [r for r in rows if not (skip_pending and r.status == "pending")]
+
+    # Pass 1: exact note_fingerprint match first
+    for r in candidates:
+        if r.note_fingerprint != note_fp:
+            continue
+        if r.comment_hash == c_hash or records_refer_same_comment(
+            r.user_name, r.comment_text, user_name, comment_text, r.reply_text
+        ):
+            return r
+        if r.status == "sent" and reply_matches_self_text(comment_text, r.reply_text) and users_match(r.user_name, user_name):
+            return r
+
+    # Pass 2: cross-title match when note title had emoji/truncation/fallback drift
+    for r in candidates:
+        if r.note_fingerprint == note_fp:
+            continue
+        title_ok = note_titles_compatible(r.note_title, r.note_fingerprint, note_title, note_fp)
+        if not title_ok:
+            continue
+        if r.comment_hash == c_hash or records_refer_same_comment(
+            r.user_name, r.comment_text, user_name, comment_text, r.reply_text
+        ):
+            return r
+        if r.status == "sent" and reply_matches_self_text(comment_text, r.reply_text) and users_match(r.user_name, user_name):
+            return r
+
+    return None
+
+
 def _split_keywords(raw: str) -> list[str]:
     return [part.strip().lower() for part in raw.replace("，", ",").replace("\n", ",").split(",") if part.strip()]
 
@@ -214,29 +296,21 @@ async def decide_reply(
         setting = AppSetting(id=1)
 
     note_fp = compute_note_fingerprint(note_title)
-    comment_hash = compute_comment_hash(user_name, comment_text)
 
     if check_dedup:
-        note_rows = (
+        dev_rows = (
             await db.execute(
-                select(RepliedRecord).where(
+                select(RepliedRecord)
+                .where(
                     RepliedRecord.device_udid == device.udid,
                     RepliedRecord.channel == channel,
-                    RepliedRecord.note_fingerprint == note_fp,
                 )
+                .order_by(RepliedRecord.id.desc())
+                .limit(500)
             )
         ).scalars().all()
-        dup = next(
-            (
-                r
-                for r in note_rows
-                if r.status != "pending"
-                and (
-                    r.comment_hash == comment_hash
-                    or records_refer_same_comment(r.user_name, r.comment_text, user_name, comment_text, r.reply_text)
-                )
-            ),
-            None,
+        dup = find_matching_comment_record(
+            list(dev_rows), note_title, user_name, comment_text, skip_pending=True
         )
         if dup is not None:
             return ReplyDecision(
@@ -249,7 +323,11 @@ async def decide_reply(
 
         if channel == "comment" and user_name:
             user_replies_count = sum(
-                1 for r in note_rows if r.status == "sent" and users_match(r.user_name, user_name)
+                1
+                for r in dev_rows
+                if r.status == "sent"
+                and users_match(r.user_name, user_name)
+                and note_titles_compatible(r.note_title, r.note_fingerprint, note_title, note_fp, allow_placeholder=False)
             )
             if user_replies_count >= setting.single_user_per_note_limit:
                 return ReplyDecision(

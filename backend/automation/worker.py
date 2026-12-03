@@ -23,12 +23,17 @@ from backend.automation.ocr_perception import (
     ScreenPerception,
     analyze_screen,
     compact_match_text,
+    extract_note_detail_title,
+    extract_profile_account_name,
     extract_profile_note_covers,
     extract_reply_target_placeholder,
     find_block,
+    find_note_comment_author_reply,
     find_note_comment_reply_xy,
     find_xml_menu_button,
+    is_other_creators_note,
     parse_comment_notifications,
+    parse_note_detail_comments,
     parse_xml_reply_ui,
     parse_xml_search_ui,
     parse_xml_tab_bar,
@@ -39,7 +44,10 @@ from backend.automation.reply_engine import (
     compute_comment_hash,
     compute_note_fingerprint,
     decide_reply,
+    find_matching_comment_record,
+    is_placeholder_note_title,
     records_refer_same_comment,
+    reply_matches_self_text,
 )
 from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
@@ -57,7 +65,7 @@ def _within_active_window(start_hm: str, end_hm: str) -> bool:
     return now_hm >= start_hm or now_hm <= end_hm
 
 
-def _is_bot_or_self(user_name: str, device: Device) -> bool:
+def _is_bot_or_self(user_name: str, device: Device, extra_self_names: set[str] | None = None) -> bool:
     clean = user_name.replace(" ", "").strip().lower()
     if not clean:
         return True
@@ -66,6 +74,11 @@ def _is_bot_or_self(user_name: str, device: Device) -> bool:
     acct = (device.xhs_account or "").replace(" ", "").strip().lower()
     if acct and clean == acct:
         return True
+    if extra_self_names:
+        for nick in extra_self_names:
+            n_clean = (nick or "").replace(" ", "").strip().lower()
+            if n_clean and (clean == n_clean or users_match(user_name, nick)):
+                return True
     return False
 
 
@@ -439,25 +452,24 @@ class DeviceWorker:
 
         now_ts = datetime.now(timezone.utc)
         async with get_session() as db:
-            note_rows = (
+            dev_rows = (
                 await db.execute(
-                    select(RepliedRecord).where(
+                    select(RepliedRecord)
+                    .where(
                         RepliedRecord.device_udid == self.udid,
                         RepliedRecord.channel == channel,
-                        RepliedRecord.note_fingerprint == note_fp,
                     )
+                    .order_by(RepliedRecord.id.desc())
+                    .limit(500)
                 )
             ).scalars().all()
-            existing = next(
-                (
-                    r
-                    for r in note_rows
-                    if r.comment_hash == c_hash
-                    or records_refer_same_comment(r.user_name, r.comment_text, user_name, comment_text, r.reply_text)
-                ),
-                None,
+            existing = find_matching_comment_record(
+                list(dev_rows), note_title, user_name, comment_text, skip_pending=False
             )
             if existing:
+                if is_placeholder_note_title(existing.note_title) and not is_placeholder_note_title(note_title):
+                    existing.note_title = note_title
+                    existing.note_fingerprint = note_fp
                 existing.status = status
                 existing.reply_text = reply_text
                 existing.intent_type = intent_type
@@ -800,8 +812,29 @@ class DeviceWorker:
     def _profile_index_path(self) -> Path:
         return NOTE_COVER_DIR / f"index_{self._safe_udid_key()}.json"
 
-    def harvest_profile_covers(self, shot: bytes, source_xml: str) -> int:
+    def _self_nickname_path(self) -> Path:
+        return NOTE_COVER_DIR / f"nickname_{self._safe_udid_key()}.txt"
+
+    def _get_self_nicknames(self) -> set[str]:
+        names: set[str] = set()
+        nick_path = self._self_nickname_path()
+        if nick_path.exists():
+            try:
+                val = nick_path.read_text(encoding="utf-8").strip()
+                if val:
+                    names.add(val)
+            except Exception:
+                pass
+        return names
+
+    def harvest_profile_covers(self, shot: bytes, source_xml: str, *, nickname: str = "") -> int:
         """Persist visible published note titles & cover thumbnails from XHS_PROFILE for zero-tap matching."""
+        if nickname and nickname.strip():
+            try:
+                NOTE_COVER_DIR.mkdir(parents=True, exist_ok=True)
+                self._self_nickname_path().write_text(nickname.strip()[:32], encoding="utf-8")
+            except Exception:
+                pass
         items = extract_profile_note_covers(shot, source_xml)
         if not items:
             return 0
@@ -891,13 +924,20 @@ class DeviceWorker:
 
     async def _lookup_existing_note_title(self, card: ParsedCommentCard) -> str:
         """If this fan comment was already synced under a real note title earlier, reuse it."""
+        harvested_titles: set[str] = set()
+        idx_path = self._profile_index_path()
+        if idx_path.exists():
+            try:
+                harvested_titles = {k.strip() for k in json.loads(idx_path.read_text(encoding="utf-8")).keys() if k.strip()}
+            except Exception:
+                pass
         async with get_session() as db:
             rows = (
                 await db.execute(
                     select(RepliedRecord)
                     .where(RepliedRecord.device_udid == self.udid, RepliedRecord.channel == "comment")
                     .order_by(RepliedRecord.id.desc())
-                    .limit(200)
+                    .limit(300)
                 )
             ).scalars().all()
             draft_titles = {
@@ -912,46 +952,73 @@ class DeviceWorker:
                     await db.execute(select(PublishTask.title).where(PublishTask.device_udid == self.udid, PublishTask.mode != "draft"))
                 ).scalars().all()
             }
-        # Only trust history if not a draft-only title (unless also explicitly published)
-        untrusted_drafts = draft_titles - pub_titles
+        # Only distrust draft titles that have never been confirmed published or replied to
+        untrusted_drafts = draft_titles - pub_titles - harvested_titles
         for r in rows:
             nt = (r.note_title or "").strip()
-            if not nt or nt == "小红书笔记互动" or nt.startswith("未归类笔记") or nt in untrusted_drafts:
+            if is_placeholder_note_title(nt):
+                continue
+            if nt in untrusted_drafts and r.status != "sent":
                 continue
             if records_refer_same_comment(r.user_name, r.comment_text, card.user_name, card.comment_text, r.reply_text):
+                return nt
+            if r.status == "sent" and users_match(r.user_name, card.user_name) and reply_matches_self_text(card.comment_text, r.reply_text):
                 return nt
         return ""
 
     async def sync_cards_pending(
         self, device: Device, note_title: str, cards: list[ParsedCommentCard]
     ) -> int:
-        """Persist any newly seen fan comments as pending while deduplicating OCR drift safely."""
+        """Persist newly seen unreplied fan comments while deduplicating OCR/title drift & self-replies."""
         note_fp = compute_note_fingerprint(note_title)
+        self_names = self._get_self_nicknames()
         inserted = 0
+        dirty = False
+        now_ts = datetime.now(timezone.utc)
         async with get_session() as db:
-            note_rows = (
-                await db.execute(
-                    select(RepliedRecord).where(
-                        RepliedRecord.device_udid == self.udid,
-                        RepliedRecord.channel == "comment",
-                        RepliedRecord.note_fingerprint == note_fp,
+            dev_rows = list(
+                (
+                    await db.execute(
+                        select(RepliedRecord)
+                        .where(
+                            RepliedRecord.device_udid == self.udid,
+                            RepliedRecord.channel == "comment",
+                        )
+                        .order_by(RepliedRecord.id.desc())
+                        .limit(500)
                     )
-                )
-            ).scalars().all()
+                ).scalars().all()
+            )
             for card in cards:
-                if _is_bot_or_self(card.user_name, device):
+                if _is_bot_or_self(card.user_name, device, self_names):
                     continue
                 c_hash = compute_comment_hash(card.user_name, card.comment_text)
-                existing = next(
-                    (
-                        r
-                        for r in note_rows
-                        if r.comment_hash == c_hash
-                        or records_refer_same_comment(r.user_name, r.comment_text, card.user_name, card.comment_text, r.reply_text)
-                    ),
-                    None,
+                existing = find_matching_comment_record(
+                    dev_rows, note_title, card.user_name, card.comment_text, skip_pending=False
                 )
-                if existing is None:
+                if existing is None and any(
+                    r.status == "sent" and reply_matches_self_text(card.comment_text, r.reply_text)
+                    for r in dev_rows
+                ):
+                    # Self-reply text leaked as a notification card -> never re-queue as pending
+                    continue
+
+                if existing is not None:
+                    if is_placeholder_note_title(existing.note_title) and not is_placeholder_note_title(note_title):
+                        existing.note_title = note_title
+                        existing.note_fingerprint = note_fp
+                        dirty = True
+                    if card.already_replied and existing.status in ("pending", "failed"):
+                        existing.status = "sent"
+                        existing.fail_reason = ""
+                        existing.match_source = "manual_phone"
+                        if not existing.reply_text:
+                            existing.reply_text = card.replied_hint or "[手机端已人工回复]"
+                        existing.replied_at = existing.replied_at or now_ts
+                        dirty = True
+                    continue
+
+                if card.already_replied:
                     row = RepliedRecord(
                         device_udid=self.udid,
                         channel="comment",
@@ -960,15 +1027,34 @@ class DeviceWorker:
                         user_name=card.user_name,
                         comment_hash=c_hash,
                         comment_text=card.comment_text,
-                        intent_type="PENDING",
-                        reply_text="",
-                        match_source="sync",
-                        status="pending",
+                        intent_type="MANUAL_REPLIED",
+                        reply_text=card.replied_hint or "[手机端已人工回复]",
+                        match_source="manual_phone",
+                        status="sent",
+                        replied_at=now_ts,
                     )
                     db.add(row)
-                    note_rows.append(row)
-                    inserted += 1
-            if inserted:
+                    dev_rows.append(row)
+                    dirty = True
+                    continue
+
+                row = RepliedRecord(
+                    device_udid=self.udid,
+                    channel="comment",
+                    note_fingerprint=note_fp,
+                    note_title=note_title,
+                    user_name=card.user_name,
+                    comment_hash=c_hash,
+                    comment_text=card.comment_text,
+                    intent_type="PENDING",
+                    reply_text="",
+                    match_source="sync",
+                    status="pending",
+                )
+                db.add(row)
+                dev_rows.append(row)
+                inserted += 1
+            if inserted or dirty:
                 await db.commit()
         if inserted:
             await self.manager.broadcast("reply_log", {"device_udid": self.udid, "synced": inserted})
@@ -1528,43 +1614,16 @@ class DeviceWorker:
         await driver.launch_app(XHS_BUNDLE_ID)
         return True
 
-    async def _resolve_title_for_card(
-        self,
-        driver: Any,
-        card: ParsedCommentCard,
-        shot: bytes,
-        *,
-        allow_peek: bool = False,
-        allow_fallback: bool = True,
-    ) -> str:
-        sig = _thumb_sig(shot, card.anchor_cy, card.thumb_box)
-        if sig and sig in self._thumb_title_cache:
-            return self._thumb_title_cache[sig]
-
-        # 1. Zero-tap visual cover match against profile covers & published tasks
-        visual_title = await self._match_card_cover_title(card, shot)
-        if visual_title:
-            if sig:
-                self._thumb_title_cache[sig] = visual_title
-            return visual_title
-
-        # 2. Reuse verified existing DB attribution for this exact comment when available
-        hist_title = await self._lookup_existing_note_title(card)
-        if hist_title:
-            return hist_title
-
-        if not allow_peek or isinstance(driver, VirtualDeviceSession):
-            if not allow_fallback:
-                return ""
-            if sig:
-                # Never poison cache or merge an unrecognized note into a draft task
-                return f"未归类笔记 ({sig[:6]})"
-            return await self._resolve_default_note_title()
-
+    async def _peek_card_on_note_detail(
+        self, driver: Any, card: ParsedCommentCard
+    ) -> tuple[str, str | None]:
+        """Tap a notification card once to read its true note title and check if '作者' already replied."""
+        if isinstance(driver, VirtualDeviceSession):
+            return "", None
         try:
             await self._set_device_status(
                 "running" if self.is_running else "online",
-                f"正在识别 [{card.user_name}] 评论所属笔记标题...",
+                f"正在核对 [{card.user_name}] 所属笔记及是否已回复...",
                 stage="navigating",
                 scene_id="XHS_COMMENT_NOTIFICATIONS",
             )
@@ -1578,44 +1637,20 @@ class DeviceWorker:
             await asyncio.sleep(1.3)
             det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
             title = ""
-            if not det_perc.is_risk_blocked:
+            author_reply: str | None = None
+            if not det_perc.is_risk_blocked and det_perc.scene == "XHS_NOTE_DETAIL":
+                if not is_other_creators_note(det_perc.blocks, det_xml):
+                    author_reply = find_note_comment_author_reply(
+                        det_perc.blocks, card.user_name, card.comment_text
+                    )
                 # Collapse comment half-sheet if '关闭评论区' exists so note body/title becomes visible
                 close_sheet = find_block(det_perc.blocks, ("关闭评论区",))
                 if close_sheet:
                     await driver.tap_norm(close_sheet.cx, close_sheet.cy)
                     await asyncio.sleep(0.6)
                     det_shot, det_xml, det_perc = await self._capture_screen_and_xml(driver)
-                noise_cues = (
-                    "说点什么",
-                    "让大家听到",
-                    "有话要说",
-                    "快来评论",
-                    "爱评论",
-                    "关注",
-                    "评论区",
-                    "关闭评论区",
-                    "赞和收藏",
-                    "赞",
-                    "收藏",
-                    "作者",
-                    "首评",
-                    "展开",
-                    "到底了",
-                    "明天继续",
-                    "公开可见",
-                    "编辑和权限设置",
-                    "你的粉丝",
-                    "回复",
-                )
-                candidates = [
-                    b.text.strip()
-                    for b in det_perc.blocks
-                    if 0.12 <= b.cy <= 0.80
-                    and len(b.text.strip()) >= 4
-                    and not any(bad in b.text for bad in noise_cues)
-                ]
-                if candidates:
-                    title = candidates[0][:60]
+                if not det_perc.is_risk_blocked and det_perc.scene == "XHS_NOTE_DETAIL":
+                    title = extract_note_detail_title(det_perc.blocks, det_xml)
             back_xml = parse_xml_reply_ui(det_xml).get("back_btn")
             back_btn = find_block([b for b in det_perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
             if back_xml:
@@ -1623,17 +1658,64 @@ class DeviceWorker:
             else:
                 await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.080)
             await asyncio.sleep(0.9)
-            if title:
-                if sig:
-                    self._thumb_title_cache[sig] = title
-                return title
-            if not allow_fallback:
-                return ""
-            return f"未归类笔记 ({sig[:6]})" if sig else await self._resolve_default_note_title()
+            return title, author_reply
         except Exception:
-            if not allow_fallback:
-                return ""
-            return f"未归类笔记 ({sig[:6]})" if sig else await self._resolve_default_note_title()
+            return "", None
+
+    async def _resolve_card_title_and_replied(
+        self,
+        driver: Any,
+        card: ParsedCommentCard,
+        shot: bytes,
+        *,
+        allow_peek: bool = False,
+        force_peek_replied: bool = False,
+        allow_fallback: bool = True,
+    ) -> tuple[str, str | None]:
+        """Resolve a notification card's note title and optionally verify via note detail if already replied."""
+        sig = _thumb_sig(shot, card.anchor_cy, card.thumb_box)
+        cached_title = self._thumb_title_cache.get(sig, "") if sig else ""
+
+        visual_title = cached_title or await self._match_card_cover_title(card, shot)
+        if visual_title and sig and not cached_title:
+            self._thumb_title_cache[sig] = visual_title
+
+        hist_title = "" if visual_title else await self._lookup_existing_note_title(card)
+        resolved = visual_title or hist_title
+
+        author_reply: str | None = None
+        should_peek = (not isinstance(driver, VirtualDeviceSession)) and (
+            force_peek_replied or (allow_peek and not resolved)
+        )
+        if should_peek:
+            peek_title, author_reply = await self._peek_card_on_note_detail(driver, card)
+            if peek_title and not resolved:
+                resolved = peek_title
+                if sig:
+                    self._thumb_title_cache[sig] = peek_title
+
+        if resolved:
+            return resolved, author_reply
+        if not allow_fallback:
+            return "", author_reply
+        if sig:
+            # Never poison cache or merge an unrecognized note into a draft task
+            return f"未归类笔记 ({sig[:6]})", author_reply
+        return await self._resolve_default_note_title(), author_reply
+
+    async def _resolve_title_for_card(
+        self,
+        driver: Any,
+        card: ParsedCommentCard,
+        shot: bytes,
+        *,
+        allow_peek: bool = False,
+        allow_fallback: bool = True,
+    ) -> str:
+        title, _ = await self._resolve_card_title_and_replied(
+            driver, card, shot, allow_peek=allow_peek, allow_fallback=allow_fallback
+        )
+        return title
 
     async def _harvest_profile_and_return(self, driver: Any) -> int:
         """Briefly visit XHS_PROFILE ('我') to index manual/live note covers, then return to 收到的评论和@."""
@@ -1644,7 +1726,8 @@ class DeviceWorker:
                 if perc.is_risk_blocked:
                     return harvested
                 if perc.scene == "XHS_PROFILE":
-                    harvested += self.harvest_profile_covers(shot, xml)
+                    nick = extract_profile_account_name(perc.blocks, xml)
+                    harvested += self.harvest_profile_covers(shot, xml, nickname=nick)
                     break
                 me_btn = find_block([b for b in perc.blocks if b.cy > 0.85], ("我",))
                 if me_btn:
@@ -1684,7 +1767,8 @@ class DeviceWorker:
         source_xml: str = "",
     ) -> bool:
         if scene == "XHS_PROFILE":
-            self.harvest_profile_covers(shot, source_xml)
+            nick = extract_profile_account_name(blocks, source_xml)
+            self.harvest_profile_covers(shot, source_xml, nickname=nick)
 
         if scene == "XHS_MESSAGES_LIST":
             if device.worker_mode in ("comments", "both"):
@@ -1709,17 +1793,25 @@ class DeviceWorker:
                 return False
 
             cards = parse_comment_notifications(blocks, source_xml=source_xml)
-            valid_cards = [c for c in cards if not _is_bot_or_self(c.user_name, device)]
+            self_names = self._get_self_nicknames()
+            valid_cards = [c for c in cards if not _is_bot_or_self(c.user_name, device, self_names)]
             bot_skipped = len(cards) - len(valid_cards)
 
             actionable_pending = 0
             resolved_titles: dict[int, str] = {}
             for idx, card in enumerate(valid_cards):
-                t = await self._resolve_title_for_card(driver, card, shot, allow_peek=(idx == 0))
+                t, author_reply = await self._resolve_card_title_and_replied(
+                    driver, card, shot, allow_peek=(idx == 0 and not card.already_replied)
+                )
+                if author_reply is not None:
+                    card.already_replied = True
+                    card.replied_hint = author_reply
                 resolved_titles[idx] = t
                 await self.sync_cards_pending(device, t, [card])
 
             for idx, card in enumerate(valid_cards):
+                if card.already_replied:
+                    continue
                 note_title = resolved_titles.get(idx) or await self._resolve_default_note_title()
                 await self._set_device_status(
                     "running",
@@ -2039,26 +2131,49 @@ class DeviceWorker:
             return False
 
         if scene == "XHS_NOTE_DETAIL":
-            title_blocks = [b.text for b in blocks if 0.12 <= b.cy <= 0.45]
-            note_title = " ".join(title_blocks[:2])[:80] or await self._resolve_default_note_title()
-            comment_blocks = [
-                b for b in blocks
-                if 0.46 <= b.cy <= 0.80 and len(b.text) >= 2 and "说点什么" not in b.text
-            ]
-            if not comment_blocks:
-                await driver.swipe_norm(0.50, 0.72, 0.50, 0.36, duration_ms=340)
+            if is_other_creators_note(blocks, source_xml):
+                back_btn = find_block(blocks, ("返回", "<", "〈"))
+                await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
                 return False
 
-            user_name = comment_blocks[0].text[:32]
-            if _is_bot_or_self(user_name, device):
-                back_btn = find_block(blocks, ("返回", "<"))
-                await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
-                return False
-            comment_text = " ".join(b.text for b in comment_blocks[1:3]) or comment_blocks[0].text
-            if device.reply_depth == "top_only" and any("作者" in b.text or "已回复" in b.text for b in comment_blocks):
-                back_btn = find_block(blocks, ("返回", "<"))
-                await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
-                return False
+            note_title = extract_note_detail_title(blocks, source_xml) or await self._resolve_default_note_title()
+            parsed_items = parse_note_detail_comments(blocks)
+            self_names = self._get_self_nicknames()
+            if parsed_items:
+                chosen = next(
+                    (
+                        item
+                        for item in parsed_items
+                        if not _is_bot_or_self(item["user_name"], device, self_names)
+                        and not (device.reply_depth == "top_only" and item["already_replied"])
+                    ),
+                    None,
+                )
+                if chosen is None:
+                    back_btn = find_block(blocks, ("返回", "<", "〈"))
+                    await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+                    return False
+                user_name = chosen["user_name"]
+                comment_text = chosen["comment_text"]
+            else:
+                comment_blocks = [
+                    b for b in blocks
+                    if 0.46 <= b.cy <= 0.80 and len(b.text) >= 2 and "说点什么" not in b.text
+                ]
+                if not comment_blocks:
+                    await driver.swipe_norm(0.50, 0.72, 0.50, 0.36, duration_ms=340)
+                    return False
+
+                user_name = comment_blocks[0].text[:32]
+                if _is_bot_or_self(user_name, device, self_names):
+                    back_btn = find_block(blocks, ("返回", "<"))
+                    await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+                    return False
+                comment_text = " ".join(b.text for b in comment_blocks[1:3]) or comment_blocks[0].text
+                if device.reply_depth == "top_only" and any("作者" in b.text or "已回复" in b.text for b in comment_blocks):
+                    back_btn = find_block(blocks, ("返回", "<"))
+                    await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+                    return False
 
             async with get_session() as db:
                 decision = await decide_reply(
@@ -2261,14 +2376,13 @@ class DeviceWorker:
                     added = await self.sync_cards_pending(dev, note_title, cards)
                 else:
                     cards = parse_comment_notifications(perc.blocks, source_xml=xml)
-                    valid_sync_cards = [c for c in cards if not _is_bot_or_self(c.user_name, dev)]
-                    pre_titles: list[str] = []
+                    self_names = self._get_self_nicknames()
+                    valid_sync_cards = [c for c in cards if not _is_bot_or_self(c.user_name, dev, self_names)]
                     needs_profile_harvest = False
                     for c in valid_sync_cards:
                         t_pre = await self._resolve_title_for_card(
                             rt.driver, c, shot, allow_peek=False, allow_fallback=False
                         )
-                        pre_titles.append(t_pre)
                         if not t_pre and _thumb_sig(shot, c.anchor_cy, c.thumb_box):
                             needs_profile_harvest = True
 
@@ -2279,19 +2393,73 @@ class DeviceWorker:
                             shot, xml, perc = await self._capture_screen_and_xml(rt.driver)
                             if perc.scene == "XHS_COMMENT_NOTIFICATIONS":
                                 cards = parse_comment_notifications(perc.blocks, source_xml=xml)
-                                valid_sync_cards = [c for c in cards if not _is_bot_or_self(c.user_name, dev)]
+                                valid_sync_cards = [c for c in cards if not _is_bot_or_self(c.user_name, dev, self_names)]
+
+                    async with get_session() as db:
+                        dev_rows = list(
+                            (
+                                await db.execute(
+                                    select(RepliedRecord)
+                                    .where(
+                                        RepliedRecord.device_udid == self.udid,
+                                        RepliedRecord.channel == "comment",
+                                    )
+                                    .order_by(RepliedRecord.id.desc())
+                                    .limit(500)
+                                )
+                            ).scalars().all()
+                        )
 
                     added = 0
                     first_title = ""
+                    peeks_done = 0
+                    already_replied_skipped = 0
                     for c in valid_sync_cards:
-                        card_title = await self._resolve_title_for_card(rt.driver, c, shot, allow_peek=True)
+                        t_no_peek, _ = await self._resolve_card_title_and_replied(
+                            rt.driver, c, shot, allow_peek=False, allow_fallback=False
+                        )
+                        is_self_leak = any(
+                            r.status == "sent" and reply_matches_self_text(c.comment_text, r.reply_text)
+                            for r in dev_rows
+                        )
+                        known = None
+                        if t_no_peek or len(canonical_comment_key(c.comment_text)) >= 10:
+                            known = find_matching_comment_record(
+                                dev_rows, t_no_peek, c.user_name, c.comment_text, skip_pending=False
+                            )
+                        is_settled = c.already_replied or is_self_leak or (
+                            known is not None and known.status in ("sent", "skipped", "needs_human")
+                        )
+                        if is_settled:
+                            if c.already_replied or is_self_leak or (known is not None and known.status == "sent"):
+                                already_replied_skipped += 1
+                            card_title = t_no_peek or (known.note_title if known else "") or await self._resolve_title_for_card(
+                                rt.driver, c, shot, allow_peek=False
+                            )
+                        else:
+                            can_peek = peeks_done < 6
+                            card_title, author_reply = await self._resolve_card_title_and_replied(
+                                rt.driver,
+                                c,
+                                shot,
+                                allow_peek=can_peek,
+                                force_peek_replied=can_peek,
+                            )
+                            if can_peek:
+                                peeks_done += 1
+                            if author_reply is not None:
+                                c.already_replied = True
+                                c.replied_hint = author_reply
+                                already_replied_skipped += 1
+
                         if not first_title:
                             first_title = card_title
                         added += await self.sync_cards_pending(dev, card_title, [c])
                     note_title = first_title or await self._resolve_default_note_title()
 
-                valid_cnt = sum(1 for c in cards if not _is_bot_or_self(c.user_name, dev))
-                summary = f"自动定位 [{scene_label}] · 扫到 {len(cards)} 条（有效粉丝 {valid_cnt} 条），新增 {added} 条待回"
+                valid_cnt = sum(1 for c in cards if not _is_bot_or_self(c.user_name, dev, self._get_self_nicknames()))
+                replied_seg = f"，过滤已回复 {already_replied_skipped} 条" if (not is_virtual and already_replied_skipped) else ""
+                summary = f"自动定位 [{scene_label}] · 扫到 {len(cards)} 条（有效粉丝 {valid_cnt} 条{replied_seg}），新增 {added} 条待回"
                 await self._set_device_status(
                     "online",
                     summary,
@@ -2325,26 +2493,35 @@ class DeviceWorker:
                         if not c.replied_by_me
                     ]
                 else:
-                    title_blocks = [b.text for b in perc.blocks if 0.12 <= b.cy <= 0.45]
-                    note_title = " ".join(title_blocks[:2])[:80] or await self._resolve_default_note_title()
-                    comment_blocks = [
-                        b for b in perc.blocks if 0.46 <= b.cy <= 0.80 and len(b.text) >= 2 and "说点什么" not in b.text
-                    ]
-                    cards = []
-                    if comment_blocks:
-                        uname = comment_blocks[0].text[:32]
-                        ctext = " ".join(b.text for b in comment_blocks[1:3]) or comment_blocks[0].text
-                        cards.append(
-                            ParsedCommentCard(
-                                user_name=uname,
-                                comment_text=ctext,
-                                anchor_cy=comment_blocks[0].cy,
-                                card_cx=0.5,
-                                card_cy=comment_blocks[0].cy,
-                                reply_btn=None,
-                                like_btn=None,
-                            )
+                    if is_other_creators_note(perc.blocks, xml):
+                        summary = f"当前在 [{scene_label}] 为他人笔记详情页，未抓取他人笔记评论"
+                        await self._set_device_status("online", summary, stage="scanning", scene_id=perc.scene, summary=summary)
+                        return {
+                            "scene": perc.scene,
+                            "scene_label": scene_label,
+                            "navigated_steps": steps_navigated,
+                            "note_title": "",
+                            "captured": 0,
+                            "new_count": 0,
+                        }
+                    note_title = extract_note_detail_title(perc.blocks, xml) or await self._resolve_default_note_title()
+                    self_names = self._get_self_nicknames()
+                    parsed_items = parse_note_detail_comments(perc.blocks)
+                    cards = [
+                        ParsedCommentCard(
+                            user_name=item["user_name"],
+                            comment_text=item["comment_text"],
+                            anchor_cy=item["anchor_cy"],
+                            card_cx=0.5,
+                            card_cy=item["anchor_cy"],
+                            reply_btn=None,
+                            like_btn=None,
+                            already_replied=bool(item["already_replied"]),
+                            replied_hint=str(item["replied_hint"] or ""),
                         )
+                        for item in parsed_items
+                        if not _is_bot_or_self(item["user_name"], dev, self_names)
+                    ]
                 added = await self.sync_cards_pending(dev, note_title, cards)
                 summary = f"在 [{scene_label}] 扫到 {len(cards)} 条，新增 {added} 条待回"
                 await self._set_device_status(

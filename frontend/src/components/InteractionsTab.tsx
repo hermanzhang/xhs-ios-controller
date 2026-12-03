@@ -37,6 +37,7 @@ const SOURCE_TEXT: Record<string, string> = {
   rule: '意图规则',
   note_mapping: '单品链接库',
   manual: '人工发送',
+  manual_phone: '手机端已回',
   fallback: '礼貌兜底',
   sync: '手机抓取',
   dedup: '去重跳过',

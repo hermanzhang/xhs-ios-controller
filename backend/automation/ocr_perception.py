@@ -67,6 +67,24 @@ class ParsedCommentCard:
     reply_btn: OCRBlock | None
     like_btn: OCRBlock | None
     thumb_box: tuple[float, float, float, float] | None = None
+    already_replied: bool = False
+    replied_hint: str = ""
+    quoted_text: str = ""
+
+
+_REPLIED_CELL_CUES = ("已回复", "作者已回复", "你回复了", "我的回复")
+_NOTIF_META_RE = re.compile(
+    r"^(?:刚刚|\d+\s*(?:秒|分钟|小时|天)前|昨天|前天|\d{1,2}-\d{1,2})(?:\s+[\u4e00-\u9fff]{2,10})?$"
+)
+
+
+def _is_replied_cell_cue(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if any(cue in t for cue in _REPLIED_CELL_CUES):
+        return True
+    return bool(re.match(r"^(?:我|作者)\s*[:：]", t))
 
 
 def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentCard]:
@@ -159,16 +177,43 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
         )
         user_name = (user_candidates[0][4].strip() if user_candidates else "小红书粉丝")[:32] or "小红书粉丝"
 
-        if textviews:
+        textviews.sort(key=lambda tv: tv[1])
+        cell_texts = [s[4] for s in statics] + [tv[4] for tv in textviews]
+        replied_cue = next((t for t in cell_texts if _is_replied_cell_cue(t)), "")
+        already_replied = bool(replied_cue)
+        quoted_text = ""
+
+        # Check StaticText comment lines between anchor and the first TextView: in XHS "回复了你的评论"
+        # cards, the fan's actual new comment often sits above a quoted parent TextView.
+        first_tv_y = textviews[0][1] if textviews else None
+        upper_static_lines = [
+            s[4]
+            for s in sorted(statics, key=lambda item: item[1])
+            if s[1] > anchor_y + 4
+            and (first_tv_y is not None and s[1] < first_tv_y - 4)
+            and (reply_el is None or s[1] < reply_el[1] - 6)
+            and s[0] < 0.75 * app_w
+            and s[4] not in ("回复", "赞")
+            and not _is_replied_cell_cue(s[4])
+            and not _NOTIF_META_RE.match(s[4].strip())
+        ]
+        if textviews and upper_static_lines:
+            comment_text = " ".join(upper_static_lines).strip()
+            quoted_text = textviews[0][4]
+        elif textviews:
             comment_text = textviews[0][4]
+            if len(textviews) > 1:
+                quoted_text = textviews[1][4]
         else:
             body_lines = [
                 s[4]
-                for s in statics
+                for s in sorted(statics, key=lambda item: item[1])
                 if s[1] > anchor_y + 8
                 and (reply_el is None or s[1] < reply_el[1] - 8)
                 and s[0] < 0.75 * app_w
                 and s[4] not in ("回复", "赞")
+                and not _is_replied_cell_cue(s[4])
+                and not _NOTIF_META_RE.match(s[4].strip())
             ]
             comment_text = " ".join(body_lines).strip()
         if not comment_text:
@@ -206,6 +251,9 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
                 reply_btn=reply_btn,
                 like_btn=like_btn,
                 thumb_box=thumbs[0] if thumbs else None,
+                already_replied=already_replied,
+                replied_hint=replied_cue,
+                quoted_text=quoted_text,
             )
         )
     return cards
@@ -240,6 +288,7 @@ def parse_comment_notifications(blocks: list[OCRBlock], source_xml: str = "") ->
             ),
             None,
         )
+        replied_cue_blk = next((b for b in action_candidates if _is_replied_cell_cue(b.text)), None)
 
         # User nickname directly above the anchor line
         user_candidates = sorted(
@@ -266,6 +315,7 @@ def parse_comment_notifications(blocks: list[OCRBlock], source_xml: str = "") ->
             if anchor.cy + 0.01 < b.cy < text_end_y
             and b.cx < 0.80
             and "回复" not in b.text
+            and not _is_replied_cell_cue(b.text)
         ]
         comment_text = " ".join(t for t in body_blocks if t)
         if not comment_text:
@@ -280,6 +330,8 @@ def parse_comment_notifications(blocks: list[OCRBlock], source_xml: str = "") ->
                 card_cy=min(0.86, anchor.cy + 0.03),
                 reply_btn=reply_btn,
                 like_btn=like_btn,
+                already_replied=replied_cue_blk is not None,
+                replied_hint=replied_cue_blk.text.strip() if replied_cue_blk is not None else "",
             )
         )
     return cards
@@ -555,19 +607,20 @@ def users_match(a: str, b: str) -> bool:
     return ca == cb or (min(len(ca), len(cb)) >= 2 and (ca in cb or cb in ca))
 
 
-def find_note_comment_reply_xy(
+def _match_note_comment_body(
     blocks: list[OCRBlock], user_name: str, comment_text: str
-) -> tuple[float, float] | None:
-    """Locate the inline '回复' button for a specific fan comment visible on XHS_NOTE_DETAIL / comment drawer."""
+) -> list[tuple[OCRBlock, OCRBlock]]:
+    """Find matching (user_block, comment_body_block) pairs on XHS_NOTE_DETAIL comment drawer."""
     rec_comment = compact_match_text(comment_text)
     if not rec_comment:
-        return None
+        return []
     prefix = rec_comment[:8]
 
     user_blocks = sorted(
         (b for b in blocks if 0.10 <= b.cy <= 0.86 and b.cx < 0.72 and users_match(b.text, user_name)),
         key=lambda b: b.cy,
     )
+    matches: list[tuple[OCRBlock, OCRBlock]] = []
     for ub in user_blocks:
         body_candidates = [
             b
@@ -587,9 +640,16 @@ def find_note_comment_reply_xy(
             if len(rec_comment) >= 8 and (prefix in comp or comp[:8] in rec_comment):
                 matched_body = cb
                 break
-        if matched_body is None:
-            continue
+        if matched_body is not None:
+            matches.append((ub, matched_body))
+    return matches
 
+
+def find_note_comment_reply_xy(
+    blocks: list[OCRBlock], user_name: str, comment_text: str
+) -> tuple[float, float] | None:
+    """Locate the inline '回复' button for a specific fan comment visible on XHS_NOTE_DETAIL / comment drawer."""
+    for _, matched_body in _match_note_comment_body(blocks, user_name, comment_text):
         # Locate '回复' either standalone or at the tail of '1小时前 辽宁 回复' below matched comment
         reply_candidates = sorted(
             (
@@ -614,6 +674,224 @@ def find_note_comment_reply_xy(
         if txt.endswith("回复"):
             return min(0.95, rb.x + max(rb.w * 0.88, rb.w - 0.03)), rb.cy
     return None
+
+
+def _is_author_badge_text(text: str) -> bool:
+    """True when text represents the note author's badge/header (not a fan's '回复 xxx 作者' quote)."""
+    t = (text or "").strip()
+    if not t or "回复" in t:
+        return False
+    if t == "作者" or t.endswith("作者") or t.startswith("作者"):
+        if re.search(r"(?:刚刚|秒前|分钟前|小时前|天前|昨天|前天)", t):
+            return False
+        return True
+    return False
+
+
+def find_note_comment_author_reply(
+    blocks: list[OCRBlock], user_name: str, comment_text: str
+) -> str | None:
+    """Check if the matched fan comment on XHS_NOTE_DETAIL already has an '作者' reply beneath it."""
+    matches = _match_note_comment_body(blocks, user_name, comment_text)
+    if not matches:
+        return None
+
+    for ub, matched_body in matches:
+        # Locate the fan's own action row ('回复') so sub-replies sit strictly below it.
+        action_rows = sorted(
+            (
+                b
+                for b in blocks
+                if 0.0 <= (b.cy - matched_body.cy) <= 0.09
+                and b.cx < 0.72
+                and "回复" in b.text
+                and "回复了" not in b.text
+                and "回复 " not in b.text.strip()[:3]
+            ),
+            key=lambda b: b.cy,
+        )
+        sub_start_y = (action_rows[0].cy + 0.005) if action_rows else (matched_body.cy + 0.025)
+        following = sorted(
+            (b for b in blocks if sub_start_y <= b.cy <= min(0.88, matched_body.cy + 0.24) and b.cx < 0.85),
+            key=lambda b: b.cy,
+        )
+        for idx, b in enumerate(following):
+            txt = b.text.strip()
+            if not txt:
+                continue
+            if _is_author_badge_text(txt):
+                # Author reply body sits right below the '作者' badge row
+                reply_lines = [
+                    r.text.strip()
+                    for r in following[idx + 1 :]
+                    if 0.004 <= (r.cy - b.cy) <= 0.075
+                    and "回复" not in r.text
+                    and not _NOTIF_META_RE.match(r.text.strip())
+                    and not _is_author_badge_text(r.text)
+                ]
+                return (" ".join(reply_lines)[:120] or "作者已回复")
+            # Stop if we encounter a non-indented new root-level user row (another fan comment)
+            if b.x <= ub.x + 0.02 and not _NOTIF_META_RE.match(txt) and "展开" not in txt and "回复" not in txt:
+                # Only treat as a new root comment if there's an action row further down or it's clearly outside indent
+                if (b.cy - sub_start_y) >= 0.025:
+                    break
+    return None
+
+
+def is_other_creators_note(blocks: list[OCRBlock], source_xml: str = "") -> bool:
+    """True when XHS_NOTE_DETAIL displays a follow pill ('关注'/'已关注'/'互相关注') indicating another user's note."""
+    follow_labels = {"关注", "已关注", "互相关注", "+关注", "+ 关注"}
+    for b in blocks:
+        if b.cy <= 0.16 and b.cx >= 0.55 and b.text.strip() in follow_labels:
+            return True
+    parsed = _parse_xml_root(source_xml)
+    if parsed is not None:
+        root, app_w, app_h = parsed
+        for el in root.iter():
+            if el.tag not in ("XCUIElementTypeButton", "XCUIElementTypeStaticText"):
+                continue
+            if el.attrib.get("visible", "true") != "true":
+                continue
+            box = _el_norm_box(el, app_w, app_h)
+            if not box or box[1] > 0.16 or box[0] < 0.55:
+                continue
+            txt = (el.attrib.get("name") or el.attrib.get("label") or el.attrib.get("value") or "").strip()
+            if txt in follow_labels:
+                return True
+    return False
+
+
+_NOTE_TITLE_SKIP_CUES = (
+    "说点什么",
+    "让大家听到",
+    "有话要说",
+    "快来评论",
+    "爱评论",
+    "关注",
+    "评论区",
+    "关闭评论区",
+    "赞和收藏",
+    "赞",
+    "收藏",
+    "作者",
+    "首评",
+    "展开",
+    "到底了",
+    "明天继续",
+    "公开可见",
+    "编辑和权限设置",
+    "编辑于",
+    "含ai",
+    "含 ai",
+    "浏览",
+    "你的粉丝",
+    "回复",
+    "相关搜索",
+)
+
+
+def extract_note_detail_title(blocks: list[OCRBlock], source_xml: str = "") -> str:
+    """Extract the note title cleanly on XHS_NOTE_DETAIL, skipping metadata ('编辑于...', '浏览', etc.)."""
+    candidates = [
+        b.text.strip()
+        for b in blocks
+        if 0.12 <= b.cy <= 0.80
+        and len(b.text.strip()) >= 3
+        and not b.text.strip().startswith("#")
+        and not any(bad in b.text.lower() for bad in _NOTE_TITLE_SKIP_CUES)
+        and not _NOTIF_META_RE.match(b.text.strip())
+    ]
+    if candidates:
+        return candidates[0][:60]
+    return ""
+
+
+def parse_note_detail_comments(blocks: list[OCRBlock]) -> list[dict[str, Any]]:
+    """Parse fan comment items visible on XHS_NOTE_DETAIL, detecting whether each already has an '作者' reply."""
+    # Find comment action rows ('回复' or '4小时前 河北 回复', excluding '回复 xxx 作者' quote lines)
+    action_rows = sorted(
+        (
+            b
+            for b in blocks
+            if 0.25 <= b.cy <= 0.86
+            and b.cx < 0.72
+            and "回复" in b.text
+            and "回复了" not in b.text
+            and "回复 @" not in b.text
+            and "回复@" not in b.text
+            and "回复 " not in b.text.strip()[:3]
+        ),
+        key=lambda b: b.cy,
+    )
+    items: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    prev_action_y = 0.12
+    for act in action_rows:
+        raw_chunk = sorted(
+            (
+                b
+                for b in blocks
+                if prev_action_y < b.cy < act.cy - 0.002
+                and b.cx < 0.85
+                and "说点什么" not in b.text
+                and "编辑于" not in b.text
+                and "浏览" not in b.text
+                and "公开可见" not in b.text
+                and "关闭评论区" not in b.text
+                and not re.match(r"^评论(?:\s*\d+|区)?$", b.text.strip())
+                and "回复 " not in b.text.strip()[:3]
+            ),
+            key=lambda b: b.cy,
+        )
+        prev_action_y = act.cy + 0.005
+        # Walk bottom-up from the action row and stop at large vertical gaps (> 0.075) so the
+        # note title/body sitting above the comment list is never swept into the first comment chunk.
+        chunk_rev: list[OCRBlock] = []
+        cursor_cy = act.cy
+        for b in reversed(raw_chunk):
+            if (cursor_cy - b.cy) > 0.075:
+                break
+            chunk_rev.append(b)
+            cursor_cy = b.cy
+        chunk = list(reversed(chunk_rev))
+        if len(chunk) < 2:
+            continue
+        if any(_is_author_badge_text(b.text) for b in chunk):
+            # This action row belongs to the author's own reply row
+            continue
+        uname = chunk[0].text.strip()[:32]
+        if not uname or _NOTIF_META_RE.match(uname):
+            continue
+        ctext = " ".join(b.text.strip() for b in chunk[1:] if b.text.strip() and not _NOTIF_META_RE.match(b.text.strip()))
+        if not ctext:
+            continue
+        key = (uname, ctext)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        author_reply = find_note_comment_author_reply(blocks, uname, ctext)
+        items.append(
+            {
+                "user_name": uname,
+                "comment_text": ctext,
+                "anchor_cy": chunk[0].cy,
+                "already_replied": author_reply is not None,
+                "replied_hint": author_reply or "",
+            }
+        )
+    return items
+
+
+def extract_profile_account_name(blocks: list[OCRBlock], source_xml: str = "") -> str:
+    """Extract the logged-in account's display nickname from XHS_PROFILE."""
+    skip = {"小红书号", "ip属地", "编辑资料", "编辑主页", "关注", "粉丝", "获赞与收藏", "笔记", "日常", "收藏", "赞过", "草稿箱", "我", "消息", "首页", "市集"}
+    for b in sorted(blocks, key=lambda item: item.cy):
+        if 0.08 <= b.cy <= 0.24 and 0.18 <= b.cx <= 0.78:
+            t = b.text.strip()
+            low = t.lower()
+            if len(t) >= 2 and not any(k in low for k in skip):
+                return t[:32]
+    return ""
 
 
 _REPLY_TARGET_PLACEHOLDER_RE = re.compile(

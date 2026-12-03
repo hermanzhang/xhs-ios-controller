@@ -4002,3 +4002,321 @@ async def test_publish_keyboard_dismissal_body_tap_and_draft_confirm_popup(
     assert drv.body_val.startswith("同一件深灰大衣")
     assert drv.ai_checked is True
     assert drv.saved is True
+
+
+@pytest.mark.asyncio
+async def test_comment_sync_filters_already_replied_self_leak_and_cross_title_dedup(isolated_db, monkeypatch):
+    """Verify sync detects manual phone replies ('作者'), self-reply text leaks, card '已回复', and emoji/placeholder title drift."""
+    from backend.automation import worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception, parse_comment_notifications
+    from backend.automation.reply_engine import compute_comment_hash, compute_note_fingerprint, decide_reply
+    from backend.core.device_manager import ManagedRuntime
+    from backend.models.orm import RepliedRecord
+
+    # 1. XML parser prefers fan's StaticText above a quoted parent TextView and detects cell '已回复'
+    noti_xml = (
+        '<XCUIElementTypeApplication x="0" y="0" width="414" height="896">'
+        '<XCUIElementTypeStaticText value="收到的评论和@" visible="true" x="151" y="56" width="112" height="20"/>'
+        '<XCUIElementTypeCell visible="true" x="0" y="90" width="414" height="170">'
+        '<XCUIElementTypeStaticText value="Mashimaro🐰" visible="true" x="65" y="108" width="95" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复了你的评论" visible="true" x="65" y="130" width="90" height="16"/>'
+        '<XCUIElementTypeStaticText value="好的谢谢" visible="true" x="65" y="152" width="80" height="18"/>'
+        '<XCUIElementTypeTextView value="谢谢您喜欢这件酒红开衫呀🤎 我平时在这里分享搭配，目前这件我这边没有卖～" visible="true" x="65" y="178" width="270" height="34"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="222" width="25" height="16"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="265" width="414" height="155">'
+        '<XCUIElementTypeStaticText value="小七" visible="true" x="65" y="285" width="40" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="307" width="84" height="16"/>'
+        '<XCUIElementTypeTextView value="好看" visible="true" x="65" y="330" width="60" height="18"/>'
+        '<XCUIElementTypeStaticText value="已回复" visible="true" x="140" y="370" width="42" height="16"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="370" width="25" height="16"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="425" width="414" height="155">'
+        '<XCUIElementTypeStaticText value="豆安安" visible="true" x="65" y="445" width="55" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="467" width="84" height="16"/>'
+        '<XCUIElementTypeTextView value="小腿细短靴，粗长靴" visible="true" x="65" y="490" width="160" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="530" width="25" height="16"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="445" width="40" height="40"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="585" width="414" height="155">'
+        '<XCUIElementTypeStaticText value="新粉丝AA" visible="true" x="65" y="605" width="70" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="627" width="84" height="16"/>'
+        '<XCUIElementTypeTextView value="这件大衣链接有吗" visible="true" x="65" y="650" width="140" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="690" width="25" height="16"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="605" width="40" height="40"/>'
+        '</XCUIElementTypeCell>'
+        '<XCUIElementTypeCell visible="true" x="0" y="745" width="414" height="155">'
+        '<XCUIElementTypeStaticText value="老粉BB" visible="true" x="65" y="765" width="55" height="18"/>'
+        '<XCUIElementTypeStaticText value="评论了你的笔记" visible="true" x="65" y="787" width="84" height="16"/>'
+        '<XCUIElementTypeTextView value="这套粉色大衣真显白" visible="true" x="65" y="810" width="160" height="18"/>'
+        '<XCUIElementTypeStaticText value="回复" visible="true" x="93" y="850" width="25" height="16"/>'
+        '<XCUIElementTypeImage visible="true" x="359" y="765" width="40" height="40"/>'
+        '</XCUIElementTypeCell>'
+        '</XCUIElementTypeApplication>'
+    )
+    parsed = parse_comment_notifications([], source_xml=noti_xml)
+    assert parsed[0].comment_text == "好的谢谢"
+    assert "酒红开衫" in parsed[0].quoted_text
+    assert parsed[1].already_replied is True
+    assert parsed[2].already_replied is False
+
+    # 2. Full sync check with mocked driver:
+    # - 豆安安 (failed in DB, manually replied on phone with '作者' badge) -> promoted to 'sent' (manual_phone), NOT added as pending
+    # - 老粉BB (already sent under '粉色大衣怎么搭？' without emoji) -> cross-title deduped even if resolved as '💗粉色大衣怎么搭？'
+    # - 新粉丝AA (genuinely unreplied on phone) -> added as pending (new_count == 1)
+    # - Mashimaro self-reply leak -> ignored when comment_text equals our own sent reply_text
+    udid = "TEST-SYNC-REPLIED-01"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="iPhone", alias="评论去重测试机", group_name="all", connection_type="usb"))
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("同一条短裙，配短靴还是长靴？"),
+                note_title="同一条短裙，配短靴还是长靴？",
+                user_name="豆安安",
+                comment_hash=compute_comment_hash("豆安安", "小腿细短靴，粗长靴"),
+                comment_text="小腿细短靴，粗长靴",
+                reply_text="谢谢姐妹分享~",
+                status="failed",
+                fail_reason="old fail",
+            )
+        )
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("粉色大衣怎么搭？一周7套左右对照"),
+                note_title="粉色大衣怎么搭？一周7套左右对照",
+                user_name="老粉BB",
+                comment_hash=compute_comment_hash("老粉BB", "这套粉色大衣真显白"),
+                comment_text="这套粉色大衣真显白",
+                reply_text="谢谢喜欢呀",
+                status="sent",
+            )
+        )
+        db.add(
+            RepliedRecord(
+                device_udid=udid,
+                channel="comment",
+                note_fingerprint=compute_note_fingerprint("冬日约会穿什么？从咖啡馆到散步的4套"),
+                note_title="冬日约会穿什么？从咖啡馆到散步的4套",
+                user_name="Mashimaro🐰",
+                comment_hash=compute_comment_hash("Mashimaro🐰", "买"),
+                comment_text="买",
+                reply_text="谢谢你喜欢这件酒红开衫呀🤎 我平时在这里分享搭配，这件我这边没有卖～",
+                status="sent",
+            )
+        )
+        await db.commit()
+
+    class _SyncCheckDriver:
+        def __init__(self) -> None:
+            self.detail_for: str | None = None
+            self.sheet_closed = False
+
+        async def screenshot_bytes(self) -> bytes:
+            return b""
+
+        async def source_xml(self) -> str:
+            if self.detail_for:
+                return ""
+            # Replace first cell with self-reply leak (no StaticText above TextView) to test self-reply filter
+            return noti_xml.replace(
+                '<XCUIElementTypeStaticText value="好的谢谢" visible="true" x="65" y="152" width="80" height="18"/>',
+                "",
+            )
+
+        async def tap_norm(self, x: float, y: float) -> None:
+            if self.detail_for is None:
+                py = y * 896.0
+                if 425 <= py <= 580:
+                    self.detail_for = "dou"
+                    self.sheet_closed = False
+                elif 585 <= py <= 740:
+                    self.detail_for = "xin"
+                    self.sheet_closed = False
+                elif 745 <= py <= 900:
+                    self.detail_for = "lao"
+                    self.sheet_closed = False
+            else:
+                if y <= 0.14 and x <= 0.22:
+                    self.detail_for = None
+                    self.sheet_closed = False
+                elif 0.14 <= y <= 0.25 and x >= 0.70:
+                    self.sheet_closed = True
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return None
+
+    drv = _SyncCheckDriver()
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8195,
+        mjpeg_port=9195,
+        wda_ready=True,
+        developer_mode=True,
+        driver=drv,  # type: ignore[arg-type]
+    )
+
+    async def fake_analyze(_shot: bytes, source_xml: str = "") -> ScreenPerception:
+        if drv.detail_for == "dou":
+            if drv.sheet_closed:
+                blocks = [
+                    OCRBlock(text="<", x=0.04, y=0.06, w=0.05, h=0.03),
+                    OCRBlock(text="同一条短裙，配短靴还是长靴？", x=0.05, y=0.55, w=0.60, h=0.03),
+                ]
+            else:
+                blocks = [
+                    OCRBlock(text="<", x=0.04, y=0.06, w=0.05, h=0.03),
+                    OCRBlock(text="关闭评论区", x=0.72, y=0.18, w=0.20, h=0.03),
+                    OCRBlock(text="豆安安", x=0.14, y=0.35, w=0.16, h=0.02),
+                    OCRBlock(text="小腿细短靴，粗长靴", x=0.14, y=0.38, w=0.35, h=0.025),
+                    OCRBlock(text="3天前 浙江 回复", x=0.14, y=0.41, w=0.22, h=0.02),
+                    OCRBlock(text="晓晚穿搭 作者", x=0.20, y=0.45, w=0.24, h=0.02),
+                    OCRBlock(text="对呀看腿型选更显瘦", x=0.20, y=0.48, w=0.36, h=0.025),
+                ]
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+        if drv.detail_for == "xin":
+            if drv.sheet_closed:
+                blocks = [
+                    OCRBlock(text="<", x=0.04, y=0.06, w=0.05, h=0.03),
+                    OCRBlock(text="编辑于 1天前广东 含ai生成内容 1200浏览", x=0.05, y=0.42, w=0.65, h=0.025),
+                    OCRBlock(text="藏青A字裙，配多长的羽绒服？", x=0.05, y=0.55, w=0.60, h=0.03),
+                ]
+            else:
+                # Fan replied to author ("回复 晓晚穿搭 作者") must NOT be misread as author's own reply!
+                blocks = [
+                    OCRBlock(text="<", x=0.04, y=0.06, w=0.05, h=0.03),
+                    OCRBlock(text="关闭评论区", x=0.72, y=0.18, w=0.20, h=0.03),
+                    OCRBlock(text="新粉丝AA", x=0.14, y=0.35, w=0.16, h=0.02),
+                    OCRBlock(text="这件大衣链接有吗", x=0.14, y=0.38, w=0.35, h=0.025),
+                    OCRBlock(text="1小时前 河北 回复 晓晚穿搭 作者", x=0.14, y=0.41, w=0.45, h=0.02),
+                    OCRBlock(text="其他粉丝", x=0.14, y=0.47, w=0.18, h=0.02),
+                    OCRBlock(text="另一条无关评论", x=0.14, y=0.50, w=0.30, h=0.025),
+                ]
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+        if drv.detail_for == "lao":
+            blocks = [
+                OCRBlock(text="<", x=0.04, y=0.06, w=0.05, h=0.03),
+                OCRBlock(text="💗粉色大衣怎么搭？一周7套左右对照", x=0.05, y=0.55, w=0.65, h=0.03),
+            ]
+            return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+        return ScreenPerception(
+            scene="XHS_COMMENT_NOTIFICATIONS",
+            blocks=[OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.02)],
+            full_text="收到的评论和@",
+        )
+
+    orig_sleep = asyncio.sleep
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        mp.setattr(worker_mod.asyncio, "sleep", lambda *_a, **_kw: orig_sleep(0))
+        res = await w.sync_visible_comments(auto_navigate=False)
+
+    # Only '新粉丝AA' is genuinely unreplied -> new_count == 1
+    assert res["new_count"] == 1
+    async with isolated_db() as db:
+        rows = (
+            await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == udid).order_by(RepliedRecord.id.asc()))
+        ).scalars().all()
+        by_user = {r.user_name: r for r in rows}
+        assert by_user["豆安安"].status == "sent"
+        assert by_user["豆安安"].match_source == "manual_phone"
+        assert by_user["新粉丝AA"].status == "pending"
+        # Metadata line '编辑于...' was skipped so real title was resolved
+        assert by_user["新粉丝AA"].note_title == "藏青A字裙，配多长的羽绒服？"
+        assert "Mashimaro🐰" in by_user and len([r for r in rows if r.user_name == "Mashimaro🐰"]) == 1
+        assert "老粉BB" in by_user and len([r for r in rows if r.user_name == "老粉BB"]) == 1
+
+        # decide_reply cross-title dedup works even with emoji variation
+        dev = await db.get(Device, udid)
+        d_lao = await decide_reply(
+            db,
+            device=dev,
+            channel="comment",
+            note_title="💗粉色大衣怎么搭？一周7套左右对照",
+            user_name="老粉BB",
+            comment_text="这套粉色大衣真显白",
+            check_dedup=True,
+        )
+        assert d_lao.action == "skip" and d_lao.match_source == "dedup"
+
+
+@pytest.mark.asyncio
+async def test_note_detail_sync_ignores_other_creators_notes_and_metadata(isolated_db, monkeypatch):
+    """Syncing on XHS_NOTE_DETAIL must refuse other creators' notes ('关注') and parse own note comments cleanly."""
+    from backend.automation import worker as worker_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.core.device_manager import ManagedRuntime
+
+    udid = "TEST-NOTE-DETAIL-SYNC-01"
+    async with isolated_db() as db:
+        db.add(Device(udid=udid, name="iPhone", alias="笔记详情测试", group_name="all", connection_type="usb"))
+        await db.commit()
+
+    class _DetailDriver:
+        def __init__(self, other_creator: bool) -> None:
+            self.other_creator = other_creator
+
+        async def screenshot_bytes(self) -> bytes:
+            return b""
+
+        async def source_xml(self) -> str:
+            return ""
+
+    drv = _DetailDriver(other_creator=True)
+    device_manager.runtimes[udid] = ManagedRuntime(
+        udid=udid,
+        connection_type="usb",
+        wda_port=8194,
+        mjpeg_port=9194,
+        wda_ready=True,
+        developer_mode=True,
+        driver=drv,  # type: ignore[arg-type]
+    )
+
+    async def fake_analyze(_shot: bytes, source_xml: str = "") -> ScreenPerception:
+        if drv.other_creator:
+            blocks = [
+                OCRBlock(text="<", x=0.04, y=0.07, w=0.05, h=0.03),
+                OCRBlock(text="海豹王 XX", x=0.22, y=0.07, w=0.20, h=0.03),
+                OCRBlock(text="关注", x=0.78, y=0.07, w=0.10, h=0.03),
+                OCRBlock(text="seal mood | 黑暗海豹", x=0.05, y=0.68, w=0.40, h=0.03),
+                OCRBlock(text="黑暗海豹，合作愉快", x=0.05, y=0.73, w=0.40, h=0.03),
+            ]
+        else:
+            blocks = [
+                OCRBlock(text="<", x=0.04, y=0.07, w=0.05, h=0.03),
+                OCRBlock(text="编辑于 3天前广东 含ai生成内容 4657浏览", x=0.05, y=0.20, w=0.70, h=0.025),
+                OCRBlock(text="同一条短裙，配短靴还是长靴？", x=0.05, y=0.25, w=0.60, h=0.03),
+                OCRBlock(text="薯薯王", x=0.14, y=0.45, w=0.16, h=0.02),
+                OCRBlock(text="长裙配短靴，短裙配长靴", x=0.14, y=0.48, w=0.40, h=0.025),
+                OCRBlock(text="2天前 浙江 回复", x=0.14, y=0.51, w=0.22, h=0.02),
+                OCRBlock(text="晓晚穿搭 作者", x=0.20, y=0.55, w=0.24, h=0.02),
+                OCRBlock(text="这个搭法好记", x=0.20, y=0.58, w=0.25, h=0.02),
+                OCRBlock(text="1天前 广东 回复", x=0.20, y=0.61, w=0.20, h=0.02),
+                OCRBlock(text="小美", x=0.14, y=0.67, w=0.12, h=0.02),
+                OCRBlock(text="黑色短靴显瘦", x=0.14, y=0.70, w=0.26, h=0.025),
+                OCRBlock(text="1小时前 北京 回复", x=0.14, y=0.73, w=0.22, h=0.02),
+            ]
+        return ScreenPerception(scene="XHS_NOTE_DETAIL", blocks=blocks, full_text=" | ".join(b.text for b in blocks))
+
+    w = worker_registry.get_or_create(udid)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod, "analyze_screen", fake_analyze)
+        res_other = await w.sync_visible_comments(auto_navigate=False)
+        assert res_other["captured"] == 0
+        assert res_other["new_count"] == 0
+
+        drv.other_creator = False
+        res_own = await w.sync_visible_comments(auto_navigate=False)
+        # Only '小美' is unreplied; '薯薯王' already has '作者' reply -> new_count == 1
+        assert res_own["new_count"] == 1
+        assert res_own["note_title"] == "同一条短裙，配短靴还是长靴？"
+
