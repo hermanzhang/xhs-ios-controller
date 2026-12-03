@@ -4893,4 +4893,89 @@ async def test_interactions_clean_dirty_and_delete_endpoints(isolated_db) -> Non
         assert (await client.delete(f"/api/interactions/notes/{fp_group}?device_udid=dev-del")).status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_parse_note_detail_filters_chrome_headers_pinned_badge_and_author_like(isolated_db) -> None:
+    from backend.automation.ocr_perception import OCRBlock, parse_note_detail_comments
+    from backend.automation.reply_engine import (
+        cleanup_dirty_comment_records,
+        compute_comment_hash,
+        compute_note_fingerprint,
+    )
+    from backend.models.orm import RepliedRecord
+
+    # Reproduce real XHS note-detail layout: header metrics ('赞和收藏 176', '评论9=', '有话要说，快来评论')
+    # right above a pinned ('置顶评论') already-replied comment, plus an unreplied comment with '作者赞过'.
+    blocks = [
+        OCRBlock(text="同一条短裙，配短靴还是长靴？", x=0.05, y=0.22, w=0.65, h=0.04),
+        OCRBlock(text="赞和收藏 176", x=0.05, y=0.35, w=0.25, h=0.025),
+        OCRBlock(text="评论9=", x=0.05, y=0.385, w=0.18, h=0.025),
+        OCRBlock(text="有话要说，快来评论", x=0.10, y=0.42, w=0.42, h=0.03),
+        OCRBlock(text="置顶评论", x=0.08, y=0.46, w=0.14, h=0.022),
+        OCRBlock(text="薯薯王", x=0.08, y=0.49, w=0.15, h=0.025),
+        OCRBlock(text="长裙配短靴，短裙配长靴", x=0.08, y=0.525, w=0.45, h=0.028),
+        OCRBlock(text="2小时前 · 广东 回复", x=0.08, y=0.56, w=0.32, h=0.022),
+        OCRBlock(text="晓晚穿搭 作者", x=0.14, y=0.595, w=0.24, h=0.024),
+        OCRBlock(text="对呀姐妹", x=0.14, y=0.628, w=0.20, h=0.026),
+        OCRBlock(text="刚刚 · 广东 回复", x=0.14, y=0.66, w=0.28, h=0.022),
+        OCRBlock(text="小女人,", x=0.08, y=0.71, w=0.15, h=0.025),
+        OCRBlock(text="恩德，穿啥短裙能搭配长靴", x=0.08, y=0.745, w=0.45, h=0.028),
+        OCRBlock(text="作者赞过", x=0.08, y=0.775, w=0.14, h=0.022),
+        OCRBlock(text="3小时前 · 北京 回复", x=0.08, y=0.805, w=0.32, h=0.022),
+    ]
+    items = parse_note_detail_comments(blocks)
+    assert len(items) == 2
+    assert items[0]["user_name"] == "薯薯王"
+    assert items[0]["comment_text"] == "长裙配短靴，短裙配长靴"
+    assert items[0]["already_replied"] is True
+    assert items[1]["user_name"] == "小女人,"
+    assert items[1]["comment_text"] == "恩德，穿啥短裙能搭配长靴"
+    # '作者赞过' must not be confused with an author text reply
+    assert items[1]["already_replied"] is False
+
+    # Cleanup removes legacy UI-chrome rows even when pinned artifact was saved as 'sent'
+    fp = compute_note_fingerprint("同一条短裙，配短靴还是长靴？")
+    async with isolated_db() as db:
+        db.add_all(
+            [
+                RepliedRecord(
+                    device_udid="dev-chrome",
+                    channel="comment",
+                    note_fingerprint=fp,
+                    note_title="同一条短裙，配短靴还是长靴？",
+                    user_name="薯薯王",
+                    comment_hash=compute_comment_hash("薯薯王", "长裙配短靴，短裙配长靴"),
+                    comment_text="长裙配短靴，短裙配长靴",
+                    status="sent",
+                    match_source="manual_phone",
+                ),
+                RepliedRecord(
+                    device_udid="dev-chrome",
+                    channel="comment",
+                    note_fingerprint=fp,
+                    note_title="同一条短裙，配短靴还是长靴？",
+                    user_name="赞和收藏 176",
+                    comment_hash=compute_comment_hash("赞和收藏 176", "评论9= 有话要说，快来评论 薯薯王 长裙配短靴，短裙配长靴"),
+                    comment_text="评论9= 有话要说，快来评论 薯薯王 长裙配短靴，短裙配长靴",
+                    status="pending",
+                ),
+                RepliedRecord(
+                    device_udid="dev-chrome",
+                    channel="comment",
+                    note_fingerprint=fp,
+                    note_title="同一条短裙，配短靴还是长靴？",
+                    user_name="置顶评论",
+                    comment_hash=compute_comment_hash("置顶评论", "小女人， 配长靴"),
+                    comment_text="小女人， 配长靴",
+                    status="sent",
+                    match_source="manual_phone",
+                ),
+            ]
+        )
+        await db.commit()
+        cleaned = await cleanup_dirty_comment_records(db, device_udid="dev-chrome")
+        assert cleaned == 2
+        rows = list((await db.execute(select(RepliedRecord).where(RepliedRecord.device_udid == "dev-chrome"))).scalars().all())
+        assert [r.user_name for r in rows] == ["薯薯王"]
+
+
 

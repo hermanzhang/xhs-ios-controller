@@ -221,8 +221,25 @@ def find_matching_comment_record(
     return None
 
 
+def _is_ui_chrome_comment_row(row: RepliedRecord) -> bool:
+    """Identify rows parsed from XHS note chrome/badges rather than a real fan comment."""
+    uname = (row.user_name or "").strip()
+    comment = (row.comment_text or "").strip()
+    if uname in {"置顶评论", "置顶", "作者赞过", "热评", "神评", "首评", "精选", "评论区", "相关搜索"}:
+        return True
+    if uname.startswith(("赞和收藏", "赞和评论", "有话要说", "快来评论", "说点什么")) or re.match(
+        r"^评论\s*\d+", uname
+    ):
+        return True
+    if ("有话要说" in comment and "快来评论" in comment) or re.match(r"^评论\s*\d+\s*=", comment):
+        return True
+    return False
+
+
 def _is_corrupted_comment_row(row: RepliedRecord) -> bool:
     """Identify legacy OCR-garbled rows (metadata headers, author-reply timestamps) that are not real fan comments."""
+    if _is_ui_chrome_comment_row(row):
+        return True
     title = (row.note_title or "").strip()
     comment = (row.comment_text or "").strip()
     if title.startswith("编辑于") or ("含ai生成" in title.lower()):
@@ -250,7 +267,7 @@ async def cleanup_dirty_comment_records(
 
     sent_by_dev: dict[str, list[RepliedRecord]] = {}
     for r in rows:
-        if r.status == "sent":
+        if r.status == "sent" and not _is_ui_chrome_comment_row(r):
             sent_by_dev.setdefault(r.device_udid, []).append(r)
 
     valid_fps = {
@@ -261,6 +278,10 @@ async def cleanup_dirty_comment_records(
 
     to_delete_ids: set[int] = set()
     for r in rows:
+        # UI chrome rows (e.g. '置顶评论' / '赞和收藏 176') are always parsing artifacts, even if marked sent.
+        if _is_ui_chrome_comment_row(r):
+            to_delete_ids.add(r.id)
+            continue
         if r.status == "sent":
             continue
         if _is_corrupted_comment_row(r):

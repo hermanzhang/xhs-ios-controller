@@ -706,9 +706,9 @@ def find_note_comment_reply_xy(
 
 
 def _is_author_badge_text(text: str) -> bool:
-    """True when text represents the note author's badge/header (not a fan's '回复 xxx 作者' quote)."""
+    """True when text represents the note author's badge/header (not a fan's '回复 xxx 作者' quote or '作者赞过')."""
     t = (text or "").strip()
-    if not t or "回复" in t:
+    if not t or "回复" in t or "赞过" in t:
         return False
     if t == "作者" or t.endswith("作者") or t.startswith("作者"):
         if re.search(r"(?:刚刚|秒前|分钟前|小时前|天前|昨天|前天)", t):
@@ -835,6 +835,54 @@ def extract_note_detail_title(blocks: list[OCRBlock], source_xml: str = "") -> s
     return ""
 
 
+def _is_note_comment_divider(text: str) -> bool:
+    """True for note-detail header/divider/prompt blocks sitting above the comment list (hard ceiling for reverse chunking)."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    if any(
+        cue in low
+        for cue in (
+            "赞和收藏",
+            "赞和评论",
+            "有话要说",
+            "快来评论",
+            "说点什么",
+            "让大家听到",
+            "爱评论",
+            "编辑和权限",
+            "公开可见",
+            "关闭评论区",
+            "相关搜索",
+            "大家都在搜",
+            "含ai",
+            "含 ai",
+        )
+    ):
+        return True
+    if t.startswith(("编辑于", "共")) and ("评论" in t or t.startswith("编辑于")):
+        return True
+    if re.match(r"^评论(?:\s*\d+\s*=?|区)?$", t):
+        return True
+    return False
+
+
+_COMMENT_BADGE_NOISE = {"置顶评论", "置顶", "作者赞过", "热评", "神评", "首评", "精选"}
+
+
+def _is_comment_badge_noise(text: str) -> bool:
+    """True for pin/highlight/expand chrome inside a comment cell that must not become user_name or comment_text."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if t in _COMMENT_BADGE_NOISE:
+        return True
+    if re.match(r"^(?:展开|查看)(?:全部|更多)?\s*\d*\s*条?回复$", t):
+        return True
+    return False
+
+
 def parse_note_detail_comments(blocks: list[OCRBlock]) -> list[dict[str, Any]]:
     """Parse fan comment items visible on XHS_NOTE_DETAIL, detecting whether each already has an '作者' reply."""
     # Find comment action rows ('回复' or '4小时前 河北 回复', excluding '回复 xxx 作者' quote lines)
@@ -856,31 +904,26 @@ def parse_note_detail_comments(blocks: list[OCRBlock]) -> list[dict[str, Any]]:
     seen_keys: set[tuple[str, str]] = set()
     prev_action_y = 0.12
     for act in action_rows:
+        # Keep divider blocks in raw_chunk so the reverse walk stops cleanly at header/divider boundaries.
         raw_chunk = sorted(
             (
                 b
                 for b in blocks
                 if prev_action_y < b.cy < act.cy - 0.002
                 and b.cx < 0.85
-                and "说点什么" not in b.text
-                and "编辑于" not in b.text
-                and "浏览" not in b.text
-                and "公开可见" not in b.text
-                and "关闭评论区" not in b.text
-                and not re.match(r"^评论(?:\s*\d+|区)?$", b.text.strip())
                 and "回复 " not in b.text.strip()[:3]
             ),
             key=lambda b: b.cy,
         )
         prev_action_y = act.cy + 0.005
-        # Walk bottom-up from the action row and stop at large vertical gaps (> 0.075) so the
-        # note title/body sitting above the comment list is never swept into the first comment chunk.
+        # Walk bottom-up from the action row and stop at large vertical gaps (> 0.075) or any note-header divider.
         chunk_rev: list[OCRBlock] = []
         cursor_cy = act.cy
         for b in reversed(raw_chunk):
-            if (cursor_cy - b.cy) > 0.075:
+            if _is_note_comment_divider(b.text) or (cursor_cy - b.cy) > 0.075:
                 break
-            chunk_rev.append(b)
+            if not _is_comment_badge_noise(b.text):
+                chunk_rev.append(b)
             cursor_cy = b.cy
         chunk = list(reversed(chunk_rev))
         if len(chunk) < 2:
@@ -888,8 +931,8 @@ def parse_note_detail_comments(blocks: list[OCRBlock]) -> list[dict[str, Any]]:
         if any(_is_author_badge_text(b.text) for b in chunk):
             # This action row belongs to the author's own reply row
             continue
-        uname = chunk[0].text.strip()[:32]
-        if not uname or _NOTIF_META_RE.match(uname):
+        uname = re.sub(r"^(?:置顶评论|置顶|热评|神评|首评)\s+", "", chunk[0].text.strip())[:32].strip()
+        if not uname or _NOTIF_META_RE.match(uname) or _is_comment_badge_noise(uname):
             continue
         ctext = " ".join(b.text.strip() for b in chunk[1:] if b.text.strip() and not _NOTIF_META_RE.match(b.text.strip()))
         if not ctext:
