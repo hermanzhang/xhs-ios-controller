@@ -28,8 +28,30 @@ from backend.database import get_session
 from backend.models.orm import AppSetting, BrowseExecutionAudit, BrowseRule
 
 NAV_LABELS = frozenset(
-    {"首页", "发现", "附近", "关注", "全部", "最新", "最热", "用户", "取消", "购物", "消息", "我", "搜索", "推荐"}
+    {
+        "首页", "发现", "附近", "关注", "已关注", "全部", "综合", "最新", "最热", "筛选",
+        "图文", "视频", "商品", "用户", "取消", "购物", "消息", "我", "搜索", "推荐",
+        "赞", "收藏", "评论", "分享", "展开", "收起",
+    }
 )
+VALID_FEED_SCENES = frozenset({"XHS_HOME_FEED", "XHS_SEARCH_RESULTS"})
+_NON_TITLE_NUM_RE = re.compile(r"^[\d.,+\-\s万千wWkK]+$")
+_NON_TITLE_TIME_RE = re.compile(
+    r"^(?:\d+\s*(?:秒|分钟|小时|天|周|月)前|刚刚|昨天|前天|\d{2,4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?)$"
+)
+
+
+def _is_non_title_feed_noise(text: str) -> bool:
+    """Reject like counts ('1590', '1.2万'), timestamps, nav tabs, and tiny fragments so we never tap non-card UI."""
+    t = (text or "").strip()
+    if not t or t in NAV_LABELS:
+        return True
+    if _NON_TITLE_NUM_RE.match(t) or _NON_TITLE_TIME_RE.match(t):
+        return True
+    alnum_cn = re.sub(r"[\W_]+", "", t)
+    if len(alnum_cn) < 3 or _NON_TITLE_NUM_RE.match(alnum_cn):
+        return True
+    return False
 DISCOVER_CATEGORY_CUES = ("穿搭", "日常", "护肤", "美妆", "摄影", "家居", "旅行", "美食", "健身")
 SEARCH_TAB_ALIASES: dict[str, tuple[str, ...]] = {
     "图文": ("图文", "图片", "笔记"),
@@ -396,18 +418,17 @@ class FreeBrowseSimulator:
         seen_snippets: set[str],
         match_terms: list[str] | None = None,
         state: BrowseSessionState | None = None,
-    ) -> tuple[float, float, str, bool, bool, bool]:
+    ) -> tuple[float, float, str, bool, bool, bool] | None:
         """
-        Inspect current screen cards, filter Ads/Live promos, prefer match_terms.
-        Returns (cx, cy, snippet, kw_matched, used_fallback, had_preferred_or_no_filter).
+        Inspect current screen cards, filter Ads/Live promos & numeric/UI noise, prefer match_terms.
+        Returns (cx, cy, snippet, kw_matched, used_fallback, had_preferred_or_no_filter) or None if no valid card exists.
         """
         raw_candidates = [
             b
             for b in blocks
             if 0.22 <= b.cy <= 0.78
             and 0.08 <= b.cx <= 0.92
-            and len(b.text.strip()) >= 3
-            and b.text.strip() not in NAV_LABELS
+            and not _is_non_title_feed_noise(b.text)
         ]
         candidates: list[OCRBlock] = []
         skipped_here = 0
@@ -430,7 +451,7 @@ class FreeBrowseSimulator:
             chosen = random.choice(preferred[:6])
             snippet = chosen.text.strip()[:16]
             seen_snippets.add(chosen.text.strip()[:10])
-            return chosen.cx, max(0.24, chosen.cy - 0.05), snippet, True, False, True
+            return chosen.cx, max(0.24, chosen.cy - 0.07), snippet, True, False, True
 
         pool = fresh or candidates
         if pool:
@@ -438,10 +459,10 @@ class FreeBrowseSimulator:
             snippet = chosen.text.strip()[:16]
             seen_snippets.add(chosen.text.strip()[:10])
             no_filter = not bool(match_terms)
-            return chosen.cx, max(0.24, chosen.cy - 0.05), snippet, no_filter, not no_filter, no_filter
+            return chosen.cx, max(0.24, chosen.cy - 0.07), snippet, no_filter, not no_filter, no_filter
 
-        col_x = random.choice((0.27, 0.73)) + random.uniform(-0.04, 0.04)
-        return col_x, random.uniform(0.32, 0.62), "", False, True, False
+        # Never fabricate blind random coordinates when no valid feed card is visible
+        return None
 
     async def _apply_search_tab(
         self, driver: Any, state: BrowseSessionState, kw: str, is_virtual: bool, pre_perc: Any = None
@@ -550,10 +571,30 @@ class FreeBrowseSimulator:
         self._save_audit_screenshot(state, shot, "target")
         return state.target_verified, perc, shot
 
+    async def _ensure_xhs_foreground(
+        self, driver: Any, state: BrowseSessionState, is_virtual: bool
+    ) -> bool:
+        """Verify Xiaohongshu is still the active foreground app before tapping/swiping; recover once if drifted out."""
+        if is_virtual or not hasattr(driver, "active_app_bundle_id"):
+            return True
+        bundle = await driver.active_app_bundle_id()
+        if not bundle or bundle == XHS_BUNDLE_ID:
+            return True
+        self._record_event(state, "app_recovered", f"检测到前台切出小红书({bundle})，尝试拉回前台")
+        try:
+            await driver.launch_app(XHS_BUNDLE_ID)
+            if not await self._sleep_cancellable(state, random.uniform(1.0, 1.5)):
+                return False
+            bundle2 = await driver.active_app_bundle_id()
+            return (not bundle2) or bundle2 == XHS_BUNDLE_ID
+        except Exception:
+            return False
+
     async def _ensure_expected_scene(
         self, state: BrowseSessionState, driver: Any, is_virtual: bool
     ) -> tuple[Any, bytes]:
-        """Closed-loop scene guard: verify screen matches active rule goal; self-heal if drifted."""
+        """Closed-loop scene guard: verify app & screen match active rule goal; self-heal if drifted."""
+        await self._ensure_xhs_foreground(driver, state, is_virtual)
         perc, shot = await check_screen_safe(driver)
         expect_search = state.rule_mode == "search" or (state.rule_mode == "mixed" and bool(state.active_search_keyword))
         if expect_search and perc.scene != "XHS_SEARCH_RESULTS":
@@ -583,29 +624,57 @@ class FreeBrowseSimulator:
         is_virtual: bool,
         pre_perc: Any = None,
     ) -> tuple[float, float, str, bool] | None:
-        """Scan up to 2~3 screens for keyword/non-ad card match before falling back (or skip if strict_match)."""
+        """Scan up to 2~3 valid feed screens for a real card match; never tap blind coordinates or non-feed scenes."""
         eff_terms = self._effective_match_terms(state)
         max_attempts = (3 if state.strict_match else 2) if eff_terms else 1
 
         for attempt in range(max_attempts):
             if self._is_expired(state):
                 return None
+            if not await self._ensure_xhs_foreground(driver, state, is_virtual):
+                self._record_event(state, "scene_skip", "前台非小红书且拉回失败，跳过本轮点击")
+                return None
             if attempt == 0 and pre_perc is not None:
                 perc = pre_perc
             else:
                 perc, _ = await self._ensure_expected_scene(state, driver, is_virtual)
-            cx, cy, snippet, kw_matched, used_fallback, got_clean_match = self._pick_feed_card(
+
+            if perc.scene not in VALID_FEED_SCENES:
+                await self._return_to_feed(driver, state, is_virtual)
+                perc, _ = await check_screen_safe(driver)
+                if perc.scene not in VALID_FEED_SCENES:
+                    self._record_event(state, "scene_skip", f"当前页面({perc.scene})非信息流，跳过本轮避免无效点击")
+                    return None
+
+            picked_card = self._pick_feed_card(
                 perc.blocks, seen_snippets, eff_terms, state=state
             )
-            if got_clean_match:
-                return cx, cy, snippet, used_fallback
+            if picked_card is not None:
+                cx, cy, snippet, kw_matched, used_fallback, got_clean_match = picked_card
+                if got_clean_match:
+                    return cx, cy, snippet, used_fallback
+            else:
+                cx = cy = 0.0
+                snippet = ""
+                used_fallback = True
 
-            # If ads occupied screen or keywords not yet found, scroll slightly to hunt real matching notes
+            # If ads occupied screen or keywords/cards not yet found, scroll slightly to hunt real matching notes
             if attempt + 1 < (3 if state.strict_match else max(2, max_attempts)):
-                self._record_event(state, "scroll_hunt", f"当前屏未命中关键词/被广告占位，继续下滑筛选(第{attempt + 1}次)")
-                await driver.swipe_norm(0.50, 0.72, 0.48, 0.34, duration_ms=340, bezier=True)
-                await self._sleep_cancellable(state, 0.15 if is_virtual else 0.85)
+                self._record_event(state, "scroll_hunt", f"当前屏未命中有效卡片/被广告占位，继续下滑筛选(第{attempt + 1}次)")
+                await driver.swipe_norm(
+                    random.uniform(0.44, 0.56),
+                    random.uniform(0.68, 0.76),
+                    random.uniform(0.44, 0.56),
+                    random.uniform(0.28, 0.38),
+                    duration_ms=random.randint(320, 460),
+                    bezier=True,
+                )
+                await self._sleep_cancellable(state, 0.15 if is_virtual else random.uniform(0.75, 1.15))
                 continue
+
+            if picked_card is None:
+                self._record_event(state, "empty_skip", "当前屏未识别到有效笔记卡片，跳过本轮避免盲点")
+                return None
 
             if state.strict_match and eff_terms:
                 self._record_event(state, "strict_skip", f"严格命中模式：连刷 {attempt + 1} 屏未命中 {eff_terms[:3]}，跳过本次盲点")
@@ -613,7 +682,7 @@ class FreeBrowseSimulator:
 
             if used_fallback:
                 state.fallback_clicks_count += 1
-                self._record_event(state, "fallback_click", f"未见匹配关键词，按偏好兜底打开：{snippet or '坐标位置'}")
+                self._record_event(state, "fallback_click", f"未见匹配关键词，按偏好兜底打开：{snippet}")
             return cx, cy, snippet, used_fallback
         return None
 
@@ -948,9 +1017,13 @@ class FreeBrowseSimulator:
                     self._record_event(state, "target_verified", state.verification_note)
                     self._save_audit_screenshot(state, shot, "target")
 
+                consecutive_no_entry = 0
                 while not self._is_expired(state):
                     rem_sec = state.deadline_monotonic - time.monotonic()
                     if rem_sec <= 0.4:
+                        break
+                    if not await self._ensure_xhs_foreground(rt.driver, state, is_virtual):
+                        self._record_event(state, "abort_app_lost", "小红书不在前台且拉回失败，提前结束本轮浏览")
                         break
 
                     # Rotate channels / keywords irregularly (1~3 notes on real devices)
@@ -1027,6 +1100,7 @@ class FreeBrowseSimulator:
                     )
 
                     if entered_detail:
+                        consecutive_no_entry = 0
                         should_read = self._verify_and_record_opened_note(
                             state, det_perc, det_shot, tapped_snippet, fallback_used
                         )
@@ -1073,6 +1147,19 @@ class FreeBrowseSimulator:
                             await self._visit_creator_and_second_note(state, rt.driver, det_perc, is_virtual)
 
                         await self._return_to_feed(rt.driver, state, is_virtual)
+                    else:
+                        consecutive_no_entry += 1
+                        self._record_event(
+                            state,
+                            "tap_no_entry",
+                            f"点击[{tapped_snippet or '卡片'}]未进入详情页(当前:{det_perc.scene})，连续第 {consecutive_no_entry} 次",
+                        )
+                        if consecutive_no_entry >= 4:
+                            self._record_event(state, "abort_invalid_taps", "连续多次点击未进入笔记详情页，主动结束本轮避免无效操作")
+                            break
+                        if consecutive_no_entry >= 2:
+                            await self._return_to_feed(rt.driver, state, is_virtual)
+                        continue
 
                     if self._is_expired(state):
                         break

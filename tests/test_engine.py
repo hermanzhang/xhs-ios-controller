@@ -5232,4 +5232,83 @@ async def test_anti_idle_watchdog_swipe_guard_and_captcha_lockout(isolated_db, m
     assert await exit_xhs_to_home_safe(object()) is False
 
 
+@pytest.mark.asyncio
+async def test_user_simulator_blocks_blind_taps_numeric_noise_and_non_feed_scenes(isolated_db, monkeypatch) -> None:
+    import backend.automation.user_simulator as sim_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.automation.user_simulator import BrowseSessionState, _is_non_title_feed_noise
+    from backend.config import XHS_BUNDLE_ID
+    from backend.main import publish_manager
+
+    sim = publish_manager.user_sim
+
+    # 1. Numeric/like-count/timestamp noise must be rejected; real note titles kept
+    assert _is_non_title_feed_noise("1590") is True
+    assert _is_non_title_feed_noise("1.2万") is True
+    assert _is_non_title_feed_noise("3天前") is True
+    assert _is_non_title_feed_noise("综合") is True
+    assert _is_non_title_feed_noise("冬日大衣显瘦穿搭指南") is False
+
+    # 2. _pick_feed_card returns None (never blind coordinates) when only noise/empty blocks exist
+    noise_blocks = [
+        OCRBlock(text="1590", x=0.35, y=0.55, w=0.10, h=0.03),
+        OCRBlock(text="2小时前", x=0.15, y=0.60, w=0.15, h=0.03),
+        OCRBlock(text="综合", x=0.20, y=0.30, w=0.10, h=0.03),
+    ]
+    assert sim._pick_feed_card(noise_blocks, set(), ["穿搭"]) is None
+    assert sim._pick_feed_card([], set(), None) is None
+
+    # 3. _hunt_and_pick_card refuses to tap on non-feed OTHER scene & recovers when app drifts out of XHS
+    class _GuardDriver:
+        def __init__(self) -> None:
+            self.active_bundle = "com.apple.springboard"
+            self.launches = 0
+            self.taps = 0
+
+        async def active_app_bundle_id(self) -> str:
+            return self.active_bundle
+
+        async def launch_app(self, bundle_id: str = XHS_BUNDLE_ID) -> None:
+            self.launches += 1
+            self.active_bundle = bundle_id
+
+        async def tap_norm(self, nx: float, ny: float) -> None:
+            self.taps += 1
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return None
+
+    from datetime import datetime, timedelta, timezone
+
+    drv = _GuardDriver()
+    now_dt = datetime.now(timezone.utc)
+    state = BrowseSessionState(
+        udid="guard-udid",
+        duration_seconds=30,
+        keyword="穿搭",
+        min_stay_sec=5,
+        max_stay_sec=10,
+        visit_creator_profiles=False,
+        switch_content_modes=False,
+        auto_resume_worker=False,
+        started_at=now_dt,
+        ends_at=now_dt + timedelta(seconds=30),
+        rule_mode="search",
+        keywords_pool=["穿搭"],
+        drift_repairs_count=3,
+        running=True,
+        deadline_monotonic=1e12,
+    )
+
+    async def _fake_check_other(driver):
+        return ScreenPerception(scene="OTHER", blocks=[], full_text="加载中"), b""
+
+    monkeypatch.setattr(sim_mod, "check_screen_safe", _fake_check_other)
+    picked = await sim._hunt_and_pick_card(state, drv, set(), is_virtual=False, pre_perc=None)
+    assert picked is None
+    # Recovered XHS back to foreground once when it saw springboard
+    assert drv.launches == 1
+    assert any(ev["kind"] == "scene_skip" for ev in state.audit_timeline)
+
+
 
