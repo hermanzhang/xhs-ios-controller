@@ -5034,11 +5034,17 @@ async def test_multidevice_interactions_isolation_and_concurrent_sync(isolated_d
         assert after[0]["device_udid"] == "dev-multi-b"
 
         # 3. Multi-device sync runs concurrently via asyncio.gather and aggregates counts
-        device_manager.runtimes["dev-multi-a"] = ManagedRuntime(
-            udid="dev-multi-a", connection_type="usb", wda_port=8110, mjpeg_port=9110, wda_ready=True, driver=object()
-        )
-        device_manager.runtimes["dev-multi-b"] = ManagedRuntime(
-            udid="dev-multi-b", connection_type="usb", wda_port=8111, mjpeg_port=9111, wda_ready=True, driver=object()
+        monkeypatch.setattr(
+            device_manager,
+            "runtimes",
+            {
+                "dev-multi-a": ManagedRuntime(
+                    udid="dev-multi-a", connection_type="usb", wda_port=8110, mjpeg_port=9110, wda_ready=True, driver=object()
+                ),
+                "dev-multi-b": ManagedRuntime(
+                    udid="dev-multi-b", connection_type="usb", wda_port=8111, mjpeg_port=9111, wda_ready=True, driver=object()
+                ),
+            },
         )
 
         async def _fake_sync(self, *, auto_navigate: bool = True, mode: str = "quick", clean_dirty: bool = True):

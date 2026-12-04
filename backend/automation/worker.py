@@ -2193,7 +2193,10 @@ class DeviceWorker:
             return False
 
         if scene == "XHS_NOTE_DETAIL":
-            if is_other_creators_note(blocks, source_xml):
+            if is_other_creators_note(blocks, source_xml) or any(
+                cue in " ".join(b.text for b in blocks)
+                for cue in ("广告", "赞助", "去看看", "立即购买", "领券购买")
+            ):
                 back_btn = find_block(blocks, ("返回", "<", "〈"))
                 await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
                 return False
@@ -2201,41 +2204,26 @@ class DeviceWorker:
             note_title = extract_note_detail_title(blocks, source_xml) or await self._resolve_default_note_title()
             parsed_items = parse_note_detail_comments(blocks)
             self_names = self._get_self_nicknames()
-            if parsed_items:
-                chosen = next(
-                    (
-                        item
-                        for item in parsed_items
-                        if not _is_bot_or_self(item["user_name"], device, self_names)
-                        and not (device.reply_depth == "top_only" and item["already_replied"])
-                    ),
-                    None,
-                )
-                if chosen is None:
-                    back_btn = find_block(blocks, ("返回", "<", "〈"))
-                    await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
-                    return False
-                user_name = chosen["user_name"]
-                comment_text = chosen["comment_text"]
-            else:
-                comment_blocks = [
-                    b for b in blocks
-                    if 0.46 <= b.cy <= 0.80 and len(b.text) >= 2 and "说点什么" not in b.text
-                ]
-                if not comment_blocks:
-                    await driver.swipe_norm(0.50, 0.72, 0.50, 0.36, duration_ms=340)
-                    return False
-
-                user_name = comment_blocks[0].text[:32]
-                if _is_bot_or_self(user_name, device, self_names):
-                    back_btn = find_block(blocks, ("返回", "<"))
-                    await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
-                    return False
-                comment_text = " ".join(b.text for b in comment_blocks[1:3]) or comment_blocks[0].text
-                if device.reply_depth == "top_only" and any("作者" in b.text or "已回复" in b.text for b in comment_blocks):
-                    back_btn = find_block(blocks, ("返回", "<"))
-                    await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
-                    return False
+            if not parsed_items:
+                # Never fabricate comments from raw note/ad body text when no structured comment rows exist
+                back_btn = find_block(blocks, ("返回", "<", "〈"))
+                await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+                return False
+            chosen = next(
+                (
+                    item
+                    for item in parsed_items
+                    if not _is_bot_or_self(item["user_name"], device, self_names)
+                    and not (device.reply_depth == "top_only" and item["already_replied"])
+                ),
+                None,
+            )
+            if chosen is None:
+                back_btn = find_block(blocks, ("返回", "<", "〈"))
+                await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
+                return False
+            user_name = chosen["user_name"]
+            comment_text = chosen["comment_text"]
 
             async with get_session() as db:
                 decision = await decide_reply(
@@ -3066,7 +3054,8 @@ class DeviceWorker:
                 return {"checked": checked, "replied": replied, "risk_blocked": True}
 
             checked += 1
-            if perc.scene not in ("XHS_MESSAGES_LIST", "XHS_COMMENT_NOTIFICATIONS", "XHS_NOTE_DETAIL", "XHS_DM_CHAT"):
+            # Fragmented inbox pass must navigate strictly to inbox/notifications (never scrape an open browsed note/ad)
+            if perc.scene not in ("XHS_MESSAGES_LIST", "XHS_COMMENT_NOTIFICATIONS", "XHS_DM_CHAT"):
                 await self._navigate_toward_inbox(rt.driver, perc.scene, perc.blocks, for_sync=False, source_xml=xml)
                 await asyncio.sleep(0.15 if is_virtual else random.uniform(1.0, 1.8))
                 continue
