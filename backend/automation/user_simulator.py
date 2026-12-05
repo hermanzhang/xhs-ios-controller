@@ -11,7 +11,13 @@ from typing import Any, Callable
 
 from sqlalchemy import select
 
-from backend.automation.ocr_perception import OCRBlock, find_block
+from backend.automation.ocr_perception import (
+    OCRBlock,
+    extract_xml_interactive_elements,
+    find_block,
+    parse_xml_feed_ui,
+)
+from backend.automation.som_agent import consult_som_vlm, render_audit_tap_marker
 from backend.automation.recent_browser import (
     RiskBlockAbort,
     check_screen_safe,
@@ -65,7 +71,7 @@ SEARCH_TAB_ALIASES: dict[str, tuple[str, ...]] = {
 }
 AD_FILTER_CUES = ("广告", "赞助", "直播中", "去购买", "热卖", "旗舰店", "带货", "立即购买", "商品详情")
 COMMERCE_DETAIL_CUES = ("立即购买", "加入购物车", "商品详情", "去店铺", "已售")
-MAX_AUDIT_SCREENSHOTS = 2
+MAX_AUDIT_SCREENSHOTS = 4
 
 
 def _fmt_duration(seconds: int) -> str:
@@ -117,6 +123,8 @@ class BrowseSessionState:
     fallback_clicks_count: int = 0
     drift_repairs_count: int = 0
     ad_skipped_count: int = 0
+    som_calls_count: int = 0
+    setting_ref: AppSetting | None = None
     audit_id: int | None = None
     audit_entries: list[dict[str, Any]] = field(default_factory=list)
     audit_timeline: list[dict[str, Any]] = field(default_factory=list)
@@ -418,11 +426,51 @@ class FreeBrowseSimulator:
         seen_snippets: set[str],
         match_terms: list[str] | None = None,
         state: BrowseSessionState | None = None,
+        source_xml: str = "",
     ) -> tuple[float, float, str, bool, bool, bool] | None:
         """
-        Inspect current screen cards, filter Ads/Live promos & numeric/UI noise, prefer match_terms.
+        Inspect current screen cards (native WDA XML Cells first, OCR fallback), filter Ads/Live promos & numeric noise.
         Returns (cx, cy, snippet, kw_matched, used_fallback, had_preferred_or_no_filter) or None if no valid card exists.
         """
+        # Layer 1 (Preferred): Native WDA XML XCUIElementTypeCell feed cards (immune to dark mode / OCR noise)
+        if source_xml:
+            xml_cards = parse_xml_feed_ui(source_xml).get("feed_cards") or []
+            clean_xml: list[dict[str, Any]] = []
+            xml_ads = 0
+            for c in xml_cards:
+                if c.get("is_ad"):
+                    xml_ads += 1
+                    continue
+                title = str(c.get("title") or "").strip()
+                if not title or _is_non_title_feed_noise(title):
+                    continue
+                clean_xml.append(c)
+            if xml_ads > 0 and state is not None:
+                state.ad_skipped_count += xml_ads
+                self._record_event(state, "skipped_ad", f"XML 过滤 {xml_ads} 张广告/直播/购物卡片")
+            if clean_xml:
+                fresh_xml = [c for c in clean_xml if str(c["title"])[:10] not in seen_snippets]
+                pool_xml = fresh_xml or clean_xml
+                preferred_xml: list[dict[str, Any]] = []
+                if match_terms:
+                    low_terms = [t.lower() for t in match_terms if t.strip()]
+                    preferred_xml = [
+                        c
+                        for c in pool_xml
+                        if any(t in str(c.get("all_text") or c["title"]).lower() for t in low_terms)
+                    ]
+                if preferred_xml:
+                    chosen = random.choice(preferred_xml[:6])
+                    snippet = str(chosen["title"])[:16]
+                    seen_snippets.add(str(chosen["title"])[:10])
+                    return float(chosen["cx"]), float(chosen["cy"]), snippet, True, False, True
+                chosen = random.choice(pool_xml[:6])
+                snippet = str(chosen["title"])[:16]
+                seen_snippets.add(str(chosen["title"])[:10])
+                no_filter = not bool(match_terms)
+                return float(chosen["cx"]), float(chosen["cy"]), snippet, no_filter, not no_filter, no_filter
+
+        # Layer 2 (Fallback): OCR text blocks when XML returned no structured feed cells
         raw_candidates = [
             b
             for b in blocks
@@ -516,29 +564,140 @@ class FreeBrowseSimulator:
         self._save_audit_screenshot(state, shot, "target")
         return state.target_verified, perc, shot
 
+    async def _dismiss_popup_if_present(
+        self, driver: Any, state: BrowseSessionState, perc: Any, is_virtual: bool
+    ) -> tuple[bool, Any, bytes]:
+        """Auto-dismiss blocking iOS alerts or XHS modal popups detected in native WDA XML."""
+        if is_virtual or not getattr(perc, "source_xml", ""):
+            return False, perc, b""
+        popup = parse_xml_feed_ui(perc.source_xml).get("popup_dismiss_btn")
+        if not popup:
+            return False, perc, b""
+        self._record_event(state, "popup_dismissed", f"XML 检测到遮挡弹窗，自动点击[{popup['label']}]关闭")
+        await driver.tap_norm(float(popup["cx"]), float(popup["cy"]))
+        await self._sleep_cancellable(state, random.uniform(0.55, 0.95))
+        new_perc, new_shot = await check_screen_safe(driver)
+        return True, new_perc, new_shot
+
+    async def _try_som_self_heal(
+        self,
+        driver: Any,
+        state: BrowseSessionState,
+        perc: Any,
+        shot: bytes,
+        goal: str,
+        is_virtual: bool,
+    ) -> tuple[bool, Any, bytes]:
+        """
+        Hybrid Set-of-Mark (SoM) VLM self-healing fallback.
+        Budget-capped (max 3 calls/session) and invoked ONLY when XML+FSM is stuck/drifted or blocked by unknown UI.
+        """
+        if is_virtual or state.som_calls_count >= 3 or state.setting_ref is None or not shot:
+            return False, perc, shot
+        elements = extract_xml_interactive_elements(getattr(perc, "source_xml", ""), perc.blocks, max_items=24)
+        state.som_calls_count += 1
+        decision = await consult_som_vlm(
+            setting=state.setting_ref,
+            shot_bytes=shot,
+            elements=elements,
+            goal=goal,
+            current_scene=perc.scene,
+        )
+        if not decision:
+            return False, perc, shot
+
+        action = decision["action"]
+        reason = decision.get("reason") or ""
+        tlabel = decision.get("target_label") or ""
+        self._record_event(
+            state,
+            "som_vlm_heal",
+            f"SoM视觉自愈({decision['page_type']}) -> {action}"
+            + (f" #{decision['element_id']}[{tlabel}]" if decision.get("element_id") else "")
+            + (f"：{reason}" if reason else ""),
+        )
+        if action == "tap" and decision.get("cx") is not None and decision.get("cy") is not None:
+            marked = render_audit_tap_marker(
+                decision.get("som_image") or shot,
+                float(decision["cx"]),
+                float(decision["cy"]),
+                label=tlabel,
+                source=f"SoM#{decision['element_id']}",
+            )
+            self._save_audit_screenshot(state, marked, "som_heal")
+            await driver.tap_norm(float(decision["cx"]), float(decision["cy"]))
+            await self._sleep_cancellable(state, random.uniform(0.85, 1.35))
+        elif action == "back":
+            xml_back = parse_xml_feed_ui(getattr(perc, "source_xml", "")).get("back_btn")
+            bx, by = xml_back if xml_back else (0.065, 0.075)
+            await driver.tap_norm(bx, by)
+            await self._sleep_cancellable(state, random.uniform(0.75, 1.15))
+        elif action == "swipe_up":
+            await driver.swipe_norm(0.50, 0.72, 0.48, 0.30, duration_ms=random.randint(320, 440), bezier=True)
+            await self._sleep_cancellable(state, random.uniform(0.70, 1.05))
+        elif action == "swipe_left_bar":
+            await driver.swipe_norm(0.84, 0.155, 0.22, 0.155, duration_ms=300, bezier=True)
+            await self._sleep_cancellable(state, random.uniform(0.65, 0.95))
+        elif action == "launch_xhs":
+            await driver.launch_app(XHS_BUNDLE_ID)
+            await self._sleep_cancellable(state, random.uniform(1.1, 1.6))
+        elif action == "abort":
+            state.running = False
+            return True, perc, shot
+
+        new_perc, new_shot = await check_screen_safe(driver)
+        return True, new_perc, new_shot
+
     async def _apply_home_channel_and_category(
         self, driver: Any, state: BrowseSessionState, is_virtual: bool
     ) -> tuple[bool, Any, bytes]:
         state.active_search_keyword = ""
         await self._ensure_xhs_foreground(driver, state, is_virtual)
         perc, shot = await check_screen_safe(driver)
+
+        # FSM Step 1: Dismiss any XML popup & navigate cleanly back to XHS_HOME_FEED
         for _ in range(5):
+            dismissed, perc, d_shot = await self._dismiss_popup_if_present(driver, state, perc, is_virtual)
+            if dismissed and d_shot:
+                shot = d_shot
             if perc.scene == "XHS_HOME_FEED":
                 break
+            xml_ui = parse_xml_feed_ui(getattr(perc, "source_xml", ""))
+            tab_home = (xml_ui.get("tab_bar") or {}).get("首页")
             home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
-            if home_tab:
+            if tab_home:
+                await driver.tap_norm(tab_home[0], tab_home[1])
+            elif home_tab:
                 await driver.tap_norm(home_tab.cx, home_tab.cy)
+            elif perc.scene == "IOS_HOME":
+                await driver.launch_app(XHS_BUNDLE_ID)
             else:
                 # On sub-pages (e.g. 收到的评论和@, 笔记详情) there is no bottom tab bar: tap top-left back first
+                xml_back = xml_ui.get("back_btn")
                 back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
-                await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.075)
-            await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0)
+                if xml_back:
+                    await driver.tap_norm(xml_back[0], xml_back[1])
+                else:
+                    await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.075)
+            await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(0.85, 1.25))
             perc, shot = await check_screen_safe(driver)
+
+        # If XML+FSM still couldn't reach XHS_HOME_FEED (e.g. unknown activity popup), try SoM VLM self-heal once
+        if perc.scene != "XHS_HOME_FEED":
+            healed, perc, shot = await self._try_som_self_heal(
+                driver, state, perc, shot, f"回到小红书首页发现页并进入[{state.content_category or '发现'}]", is_virtual
+            )
+            if healed and perc.scene != "XHS_HOME_FEED":
+                xml_ui = parse_xml_feed_ui(getattr(perc, "source_xml", ""))
+                tab_home = (xml_ui.get("tab_bar") or {}).get("首页")
+                if tab_home:
+                    await driver.tap_norm(tab_home[0], tab_home[1])
+                    await self._sleep_cancellable(state, random.uniform(0.85, 1.2))
+                    perc, shot = await check_screen_safe(driver)
 
         home_ok = perc.scene == "XHS_HOME_FEED"
         if not home_ok:
             # Never tap top tabs or horizontally swipe category bars when not on XHS_HOME_FEED
-            # (prevents left-swiping notification rows into '不再通知 / 删除')
             state.target_verified = False
             state.current_channel_label = f"未回到首页({perc.scene})"
             state.verification_note = f"⚠️ 未能回到首页发现页(当前场景:{perc.scene})，已中止分类切换避免误触"
@@ -546,47 +705,108 @@ class FreeBrowseSimulator:
             self._save_audit_screenshot(state, shot, "target")
             return False, perc, shot
 
+        # FSM Step 2: Select top primary channel ('发现'/'关注'/'附近') using XML first
         desired_ch = "发现" if state.rule_mode == "discover_category" else (state.target_channel or "发现")
-        ch_fallbacks = {"关注": (0.24, 0.075), "发现": (0.45, 0.075), "附近": (0.66, 0.075)}
-        ch_btn = find_block([b for b in perc.blocks if b.cy <= 0.14], (desired_ch,))
-        fx, fy = ch_fallbacks.get(desired_ch, (0.45, 0.075))
-        await driver.tap_norm(ch_btn.cx if ch_btn else fx, ch_btn.cy if ch_btn else fy)
-        await self._sleep_cancellable(state, 0.2 if is_virtual else 0.8)
-        perc, shot = await check_screen_safe(driver)
+        xml_ui = parse_xml_feed_ui(getattr(perc, "source_xml", ""))
+        ch_xml = (xml_ui.get("top_channels") or {}).get(desired_ch)
+        if ch_xml:
+            if not ch_xml.get("selected"):
+                await driver.tap_norm(float(ch_xml["cx"]), float(ch_xml["cy"]))
+                await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(0.65, 1.0))
+                perc, shot = await check_screen_safe(driver)
+        else:
+            ch_fallbacks = {"关注": (0.24, 0.075), "发现": (0.45, 0.075), "附近": (0.66, 0.075)}
+            ch_btn = find_block([b for b in perc.blocks if b.cy <= 0.14], (desired_ch,))
+            fx, fy = ch_fallbacks.get(desired_ch, (0.45, 0.075))
+            await driver.tap_norm(ch_btn.cx if ch_btn else fx, ch_btn.cy if ch_btn else fy)
+            await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(0.65, 1.0))
+            perc, shot = await check_screen_safe(driver)
+
+        # FSM Step 3: Locate & verify discover category chip (XML chips -> horizontal scroll -> expand -> SoM)
+        def _find_category_target(cur_perc: Any, cat_name: str) -> tuple[float, float, str] | None:
+            xui = parse_xml_feed_ui(getattr(cur_perc, "source_xml", ""))
+            for chip in xui.get("category_chips") or []:
+                lbl = str(chip.get("label") or "")
+                if lbl == cat_name or cat_name in lbl:
+                    return float(chip["cx"]), float(chip["cy"]), "XML"
+            ob = find_block([b for b in cur_perc.blocks if 0.10 <= b.cy <= 0.23], (cat_name,))
+            if ob:
+                return ob.cx, ob.cy, "OCR"
+            return None
 
         cat_ok = True
+        cat_source = "XML"
         if state.rule_mode == "discover_category" and state.content_category and state.content_category != "不限":
-            cat_btn = find_block([b for b in perc.blocks if 0.10 <= b.cy <= 0.23], (state.content_category,))
-            if not cat_btn and perc.scene == "XHS_HOME_FEED":
-                for _swipe_idx in range(2):
+            cat_hit = _find_category_target(perc, state.content_category)
+            if not cat_hit and perc.scene == "XHS_HOME_FEED":
+                for _swipe_idx in range(4):
                     await driver.swipe_norm(0.84, 0.155, 0.22, 0.155, duration_ms=300, bezier=True)
-                    await self._sleep_cancellable(state, 0.15 if is_virtual else 0.7)
+                    await self._sleep_cancellable(state, 0.15 if is_virtual else random.uniform(0.55, 0.85))
                     perc, shot = await check_screen_safe(driver)
                     if perc.scene != "XHS_HOME_FEED":
                         break
-                    cat_btn = find_block([b for b in perc.blocks if 0.10 <= b.cy <= 0.23], (state.content_category,))
-                    if cat_btn:
-                        self._record_event(state, "category_scroll_found", f"横向滑动发现分类条定位[{state.content_category}]")
+                    cat_hit = _find_category_target(perc, state.content_category)
+                    if cat_hit:
+                        self._record_event(state, "category_scroll_found", f"横向滑动发现分类条定位[{state.content_category}]({cat_hit[2]})")
                         break
-            if cat_btn:
-                await driver.tap_norm(cat_btn.cx, cat_btn.cy)
-                await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0)
+
+            # Try right-side channel expand button if still not found in XML strip
+            if not cat_hit and perc.scene == "XHS_HOME_FEED":
+                exp_btn = parse_xml_feed_ui(getattr(perc, "source_xml", "")).get("category_expand_btn")
+                if exp_btn:
+                    await driver.tap_norm(exp_btn[0], exp_btn[1])
+                    await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(0.7, 1.0))
+                    perc, shot = await check_screen_safe(driver)
+                    exp_hit = find_block([b for b in perc.blocks if 0.12 <= b.cy <= 0.80], (state.content_category,))
+                    if exp_hit:
+                        cat_hit = (exp_hit.cx, exp_hit.cy, "EXPAND")
+
+            if cat_hit:
+                cx_cat, cy_cat, cat_source = cat_hit
+                marked_cat = render_audit_tap_marker(shot, cx_cat, cy_cat, label=state.content_category, source=cat_source)
+                self._save_audit_screenshot(state, marked_cat, "target")
+                await driver.tap_norm(cx_cat, cy_cat)
+                await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(0.85, 1.25))
                 perc, shot = await check_screen_safe(driver)
                 state.current_channel_label = f"类型:{state.content_category}"
             else:
-                cat_ok = False
-                state.current_channel_label = f"发现(未定位:{state.content_category})"
+                # One SoM visual attempt to locate the category chip if VLM is enabled
+                healed_cat, perc, shot = await self._try_som_self_heal(
+                    driver,
+                    state,
+                    perc,
+                    shot,
+                    f"在小红书发现页顶部分类栏找到并点击[{state.content_category}]分类标签",
+                    is_virtual,
+                )
+                if healed_cat and state.content_category in (perc.full_text or ""):
+                    cat_ok = True
+                    cat_source = "SoM"
+                    state.current_channel_label = f"类型:{state.content_category}"
+                elif (not is_virtual) and state.content_category:
+                    # Smart anti-drift degradation: if this account's Home strip doesn't expose the category,
+                    # cleanly switch to Search for that category instead of browsing off-topic home feed!
+                    self._record_event(
+                        state,
+                        "category_degraded_to_search",
+                        f"首页频道栏未找到[{state.content_category}]，自动降级为搜索[{state.content_category}]防止跑偏",
+                    )
+                    return await self._enter_and_verify_search(driver, state, state.content_category, is_virtual)
+                else:
+                    cat_ok = False
+                    state.current_channel_label = f"发现(未定位:{state.content_category})"
         else:
             state.current_channel_label = f"频道:{desired_ch}"
 
         state.target_verified = bool(home_ok and cat_ok)
         if state.target_verified:
-            state.verification_note = f"OCR已核验首页 · {state.current_channel_label}"
+            state.verification_note = f"{cat_source}已核验首页 · {state.current_channel_label}"
             self._record_event(state, "target_verified", state.verification_note)
         else:
             state.verification_note = f"⚠️ 首页/分类核验未完全通过(场景:{perc.scene}, 分类:{'OK' if cat_ok else '未找到'})"
             self._record_event(state, "target_warn", state.verification_note)
-        self._save_audit_screenshot(state, shot, "target")
+        if not state.screenshot_filenames:
+            self._save_audit_screenshot(state, shot, "target")
         return state.target_verified, perc, shot
 
     async def _ensure_xhs_foreground(
@@ -658,14 +878,29 @@ class FreeBrowseSimulator:
                 perc, _ = await self._ensure_expected_scene(state, driver, is_virtual)
 
             if perc.scene not in VALID_FEED_SCENES:
-                await self._return_to_feed(driver, state, is_virtual)
-                perc, _ = await check_screen_safe(driver)
+                dismissed, perc, _ = await self._dismiss_popup_if_present(driver, state, perc, is_virtual)
+                if perc.scene not in VALID_FEED_SCENES:
+                    await self._return_to_feed(driver, state, is_virtual)
+                    perc, shot_retry = await check_screen_safe(driver)
+                    if perc.scene not in VALID_FEED_SCENES:
+                        _, perc, _ = await self._try_som_self_heal(
+                            driver,
+                            state,
+                            perc,
+                            shot_retry,
+                            f"脱离异常页面({perc.scene})并回到小红书信息流",
+                            is_virtual,
+                        )
                 if perc.scene not in VALID_FEED_SCENES:
                     self._record_event(state, "scene_skip", f"当前页面({perc.scene})非信息流，跳过本轮避免无效点击")
                     return None
 
             picked_card = self._pick_feed_card(
-                perc.blocks, seen_snippets, eff_terms, state=state
+                perc.blocks,
+                seen_snippets,
+                eff_terms,
+                state=state,
+                source_xml=getattr(perc, "source_xml", ""),
             )
             if picked_card is not None:
                 cx, cy, snippet, kw_matched, used_fallback, got_clean_match = picked_card
@@ -803,11 +1038,24 @@ class FreeBrowseSimulator:
             if self._is_expired(state):
                 return "OTHER"
             perc, _ = await check_screen_safe(driver)
+            dismissed, perc, _ = await self._dismiss_popup_if_present(driver, state, perc, is_virtual)
             if perc.scene in ("XHS_HOME_FEED", "XHS_SEARCH_RESULTS"):
                 return perc.scene
-            back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<"))
-            await driver.tap_norm(back_btn.cx if back_btn else 0.08, back_btn.cy if back_btn else 0.07)
-            await asyncio.sleep(0.15 if is_virtual else 0.9)
+            if perc.scene == "IOS_HOME":
+                await driver.launch_app(XHS_BUNDLE_ID)
+                await asyncio.sleep(0.2 if is_virtual else 1.2)
+                continue
+            xml_ui = parse_xml_feed_ui(getattr(perc, "source_xml", ""))
+            tab_home = (xml_ui.get("tab_bar") or {}).get("首页")
+            xml_back = xml_ui.get("back_btn")
+            if tab_home and perc.scene != "XHS_SEARCH_RESULTS":
+                await driver.tap_norm(tab_home[0], tab_home[1])
+            elif xml_back:
+                await driver.tap_norm(xml_back[0], xml_back[1])
+            else:
+                back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
+                await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.075)
+            await asyncio.sleep(0.15 if is_virtual else random.uniform(0.75, 1.1))
         return "OTHER"
 
     async def _switch_content_channel(self, state: BrowseSessionState, driver: Any, is_virtual: bool) -> None:
@@ -996,6 +1244,7 @@ class FreeBrowseSimulator:
 
             async with get_session() as db:
                 setting = await db.get(AppSetting, 1) or AppSetting(id=1)
+            state.setting_ref = setting
 
             try:
                 if was_worker_running:
@@ -1013,27 +1262,60 @@ class FreeBrowseSimulator:
                 initial_perc: Any = None
                 if state.rule_mode == "search" or (state.rule_mode == "mixed" and state.keywords_pool):
                     first_kw = (state.keywords_pool[0] if state.keywords_pool else "") or state.content_category or "穿搭"
-                    _, initial_perc, _ = await self._enter_and_verify_search(rt.driver, state, first_kw, is_virtual)
+                    _, initial_perc, init_shot = await self._enter_and_verify_search(rt.driver, state, first_kw, is_virtual)
                 elif state.rule_mode in ("discover_category", "channel"):
-                    _, initial_perc, _ = await self._apply_home_channel_and_category(rt.driver, state, is_virtual)
+                    _, initial_perc, init_shot = await self._apply_home_channel_and_category(rt.driver, state, is_virtual)
                 else:
                     perc, shot = await check_screen_safe(rt.driver)
+                    init_shot = shot
+                    xml_ui = parse_xml_feed_ui(getattr(perc, "source_xml", ""))
+                    tab_home = (xml_ui.get("tab_bar") or {}).get("首页")
                     home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
-                    if home_tab or perc.scene != "XHS_HOME_FEED":
-                        await rt.driver.tap_norm(home_tab.cx if home_tab else 0.10, home_tab.cy if home_tab else 0.95)
+                    if tab_home or home_tab or perc.scene != "XHS_HOME_FEED":
+                        if tab_home:
+                            await rt.driver.tap_norm(tab_home[0], tab_home[1])
+                        elif home_tab:
+                            await rt.driver.tap_norm(home_tab.cx, home_tab.cy)
+                        elif xml_ui.get("back_btn"):
+                            bx, by = xml_ui["back_btn"]
+                            await rt.driver.tap_norm(bx, by)
+                        else:
+                            await rt.driver.tap_norm(0.065, 0.075)
                         if not await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0):
                             return
                         perc, shot = await check_screen_safe(rt.driver)
+                        init_shot = shot
                     disc_tab = find_block([b for b in perc.blocks if b.cy <= 0.15], ("发现",))
                     if disc_tab:
                         await rt.driver.tap_norm(disc_tab.cx, disc_tab.cy)
                         if not await self._sleep_cancellable(state, 0.15 if is_virtual else 0.6):
                             return
                     initial_perc = perc
-                    state.target_verified = True
-                    state.verification_note = "已核验进入混合首页推荐流"
-                    self._record_event(state, "target_verified", state.verification_note)
+                    state.target_verified = perc.scene == "XHS_HOME_FEED"
+                    state.verification_note = "已核验进入混合首页推荐流" if state.target_verified else f"⚠️ 混合浏览未进入首页({perc.scene})"
+                    self._record_event(state, "target_verified" if state.target_verified else "target_warn", state.verification_note)
                     self._save_audit_screenshot(state, shot, "target")
+
+                # Strict anti-drift gate: if we are NOT on a valid feed scene even after XML+SoM recovery,
+                # abort cleanly instead of blindly running 5 minutes of off-topic/invalid taps.
+                if (not is_virtual) and initial_perc is not None and initial_perc.scene not in VALID_FEED_SCENES:
+                    _, initial_perc, init_shot = await self._try_som_self_heal(
+                        rt.driver,
+                        state,
+                        initial_perc,
+                        init_shot,
+                        f"进入小红书信息流执行规则[{state.rule_name or state.rule_mode}]",
+                        is_virtual,
+                    )
+                    if initial_perc.scene not in VALID_FEED_SCENES:
+                        self._record_event(
+                            state,
+                            "abort_unverified_target",
+                            f"门禁拦截：当前停留在[{initial_perc.scene}]无法进入目标信息流，提前结束防跑偏",
+                        )
+                        state.status = "stopped"
+                        state.message = f"防跑偏门禁：未能进入目标页({initial_perc.scene})，已主动退出"
+                        return
 
                 consecutive_no_entry = 0
                 while not self._is_expired(state):

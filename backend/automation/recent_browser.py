@@ -11,7 +11,13 @@ from typing import Any, Callable
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.automation.ocr_perception import OCRBlock, analyze_screen, find_block
+from backend.automation.ocr_perception import (
+    OCRBlock,
+    analyze_screen,
+    find_block,
+    parse_xml_feed_ui,
+    parse_xml_search_ui,
+)
 from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
@@ -137,14 +143,40 @@ async def open_home_and_search(driver: Any, query: str, *, allow_suggestion: boo
     perc, shot = await check_screen_safe(driver)
     was_search_page = perc.scene == "XHS_SEARCH_RESULTS"
     if not was_search_page:
-        home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
-        if home_tab:
-            await driver.tap_norm(home_tab.cx, home_tab.cy)
-            await asyncio.sleep(0.4 if is_virtual else random.uniform(0.9, 1.6))
+        # Step back out of sub-pages (e.g. notification / detail) if bottom tab bar is absent
+        for _ in range(3):
+            xml_ui = parse_xml_feed_ui(perc.source_xml) if perc.source_xml else {}
+            if xml_ui.get("popup_dismiss_btn"):
+                pb = xml_ui["popup_dismiss_btn"]
+                await driver.tap_norm(pb["cx"], pb["cy"])
+                await asyncio.sleep(0.2 if is_virtual else random.uniform(0.5, 0.9))
+                perc, shot = await check_screen_safe(driver)
+                continue
+            if perc.scene == "XHS_HOME_FEED":
+                break
+            tab_home = (xml_ui.get("tab_bar") or {}).get("首页")
+            home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
+            if tab_home:
+                await driver.tap_norm(tab_home[0], tab_home[1])
+            elif home_tab:
+                await driver.tap_norm(home_tab.cx, home_tab.cy)
+            elif xml_ui.get("back_btn"):
+                bx, by = xml_ui["back_btn"]
+                await driver.tap_norm(bx, by)
+            else:
+                back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
+                if not back_btn:
+                    break
+                await driver.tap_norm(back_btn.cx, back_btn.cy)
+            await asyncio.sleep(0.4 if is_virtual else random.uniform(0.9, 1.5))
             perc, shot = await check_screen_safe(driver)
 
+        xml_ui = parse_xml_feed_ui(perc.source_xml) if perc.source_xml else {}
+        search_btn_xml = xml_ui.get("search_btn")
         search_btn = find_block([b for b in perc.blocks if b.cy < 0.16], ("搜索", "大家都在搜"))
-        if search_btn:
+        if search_btn_xml:
+            await driver.tap_norm(search_btn_xml[0], search_btn_xml[1])
+        elif search_btn:
             await driver.tap_norm(search_btn.cx, search_btn.cy)
         else:
             nav_ref = find_block([b for b in perc.blocks if b.cy < 0.16], ("发现", "关注", "附近"))
@@ -152,12 +184,21 @@ async def open_home_and_search(driver: Any, query: str, *, allow_suggestion: boo
         await asyncio.sleep(0.25 if is_virtual else random.uniform(0.8, 1.4))
         perc, shot = await check_screen_safe(driver)
 
+    xml_search = parse_xml_search_ui(perc.source_xml) if perc.source_xml else {}
+    search_input_xml = xml_search.get("search_input")
     search_box = find_block([b for b in perc.blocks if b.cy < 0.15 and b.cx < 0.75], ("搜",))
-    await driver.tap_norm(search_box.cx if search_box else 0.42, search_box.cy if search_box else 0.075)
+    if search_input_xml:
+        await driver.tap_norm(search_input_xml[0], search_input_xml[1])
+    else:
+        await driver.tap_norm(search_box.cx if search_box else 0.42, search_box.cy if search_box else 0.075)
     await asyncio.sleep(0.15 if is_virtual else random.uniform(0.35, 0.65))
     if (not is_virtual) and was_search_page:
-        # Clear existing search query via the inline 'x' icon on the right side of search bar
-        await driver.tap_norm(0.775, 0.078)
+        clear_xml = xml_search.get("clear_btn")
+        if clear_xml:
+            await driver.tap_norm(clear_xml[0], clear_xml[1])
+        else:
+            # Clear existing search query via the inline 'x' icon on the right side of search bar
+            await driver.tap_norm(0.775, 0.078)
         await asyncio.sleep(random.uniform(0.25, 0.45))
 
     clean_q = query[:24]

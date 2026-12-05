@@ -5372,4 +5372,173 @@ async def test_user_simulator_blocks_blind_taps_numeric_noise_and_non_feed_scene
     assert sub_drv.swipes == []
 
 
+@pytest.mark.asyncio
+async def test_hybrid_xml_feed_parser_popup_dismiss_and_som_vlm_self_heal(isolated_db, monkeypatch) -> None:
+    import io
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from PIL import Image
+    import backend.automation.som_agent as som_mod
+    import backend.automation.user_simulator as sim_mod
+    from backend.automation.ocr_perception import (
+        ScreenPerception,
+        analyze_screen,
+        extract_xml_interactive_elements,
+        parse_xml_feed_ui,
+    )
+    from backend.automation.som_agent import consult_som_vlm, render_audit_tap_marker, render_som_image
+    from backend.automation.user_simulator import BrowseSessionState
+    from backend.config import XHS_BUNDLE_ID
+    from backend.main import publish_manager
+    from backend.models.orm import AppSetting
+
+    # 1. Native WDA XML detects SpringBoard -> IOS_HOME (never confused with note detail!)
+    sb_xml = '<XCUIElementTypeApplication name="SpringBoard" bundleId="com.apple.springboard" width="414" height="896"/>'
+    im = Image.new("RGB", (414, 896), (30, 30, 36))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+    perc_sb = await analyze_screen(jpg_bytes, sb_xml)
+    assert perc_sb.scene == "IOS_HOME"
+
+    # 2. Native WDA XML parses XHS_HOME_FEED tabs, category chips, popup dismiss, and feed cards (filtering ads!)
+    home_xml = (
+        '<XCUIElementTypeApplication name="小红书" width="414" height="896">'
+        '<XCUIElementTypeButton name="关注" label="关注" visible="true" selected="false" x="100" y="55" width="44" height="28"/>'
+        '<XCUIElementTypeButton name="发现" label="发现" visible="true" selected="true" x="185" y="55" width="44" height="28"/>'
+        '<XCUIElementTypeButton name="search_btn" label="搜索" visible="true" x="360" y="55" width="36" height="28"/>'
+        '<XCUIElementTypeButton name="穿搭" label="穿搭" visible="true" selected="false" x="120" y="110" width="48" height="26"/>'
+        '<XCUIElementTypeButton name="all_channel" label="全部频道" visible="true" x="372" y="110" width="32" height="26"/>'
+        '<XCUIElementTypeCell visible="true" x="6" y="160" width="196" height="280">'
+        '<XCUIElementTypeStaticText value="冬日显瘦大衣穿搭合集" visible="true" x="14" y="370" width="180" height="36"/>'
+        '<XCUIElementTypeStaticText value="1590" visible="true" x="150" y="415" width="40" height="16"/>'
+        "</XCUIElementTypeCell>"
+        '<XCUIElementTypeCell visible="true" x="212" y="160" width="196" height="280">'
+        '<XCUIElementTypeStaticText value="限时领券立即购买广告" visible="true" x="220" y="370" width="180" height="36"/>'
+        "</XCUIElementTypeCell>"
+        '<XCUIElementTypeTabBar visible="true" x="0" y="810" width="414" height="86">'
+        '<XCUIElementTypeButton name="首页" label="首页" visible="true" x="10" y="818" width="70" height="44"/>'
+        '<XCUIElementTypeButton name="消息" label="消息" visible="true" x="250" y="818" width="70" height="44"/>'
+        '<XCUIElementTypeButton name="我" label="我" visible="true" x="334" y="818" width="70" height="44"/>'
+        "</XCUIElementTypeTabBar>"
+        "</XCUIElementTypeApplication>"
+    )
+    feed_ui = parse_xml_feed_ui(home_xml)
+    assert feed_ui["tab_bar"]["首页"][1] > 0.85
+    assert feed_ui["top_channels"]["发现"]["selected"] is True
+    assert any(c["label"] == "穿搭" for c in feed_ui["category_chips"])
+    assert feed_ui["category_expand_btn"] is not None
+    assert len(feed_ui["feed_cards"]) == 2
+    assert feed_ui["feed_cards"][0]["is_ad"] is False
+    assert feed_ui["feed_cards"][1]["is_ad"] is True
+
+    # XML-first card picker chooses the real non-ad card in upper cover zone (not bottom like count 1590)
+    sim = publish_manager.user_sim
+    picked = sim._pick_feed_card([], set(), ["穿搭"], source_xml=home_xml)
+    assert picked is not None
+    cx, cy, snippet, kw_matched, used_fallback, clean_match = picked
+    assert "冬日显瘦大衣" in snippet
+    assert kw_matched is True and used_fallback is False and clean_match is True
+    assert 0.25 <= cy <= 0.35
+
+    # 3. Popup XML auto-dismiss + Set-of-Mark (SoM) image & VLM self-healing
+    popup_xml = (
+        '<XCUIElementTypeApplication name="小红书" width="414" height="896">'
+        '<XCUIElementTypeAlert visible="true" x="50" y="300" width="314" height="240">'
+        '<XCUIElementTypeStaticText value="青少年模式提醒" visible="true" x="100" y="340" width="214" height="30"/>'
+        '<XCUIElementTypeButton name="我知道了" label="我知道了" visible="true" x="120" y="460" width="174" height="42"/>'
+        "</XCUIElementTypeAlert>"
+        "</XCUIElementTypeApplication>"
+    )
+    popup_ui = parse_xml_feed_ui(popup_xml)
+    assert popup_ui["popup_dismiss_btn"] is not None
+    assert popup_ui["popup_dismiss_btn"]["label"] == "我知道了"
+
+    elements = extract_xml_interactive_elements(popup_xml)
+    assert len(elements) == 1 and elements[0]["id"] == 1
+    som_img = render_som_image(jpg_bytes, elements)
+    assert len(som_img) > 100
+    marked_img = render_audit_tap_marker(jpg_bytes, 0.5, 0.5, label="我知道了", source="SoM#1")
+    assert len(marked_img) > 100
+
+    # Mock VLM returning structured JSON selecting element #1
+    async def _fake_post(client, endpoint, headers, payload):
+        req = httpx.Request("POST", endpoint)
+        return httpx.Response(
+            200,
+            request=req,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"page_type":"popup_overlay","on_target":false,"action":"tap","element_id":1,"reason":"关闭青少年模式弹窗"}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(som_mod, "_post_chat_completions", _fake_post)
+    setting = AppSetting(
+        id=1, ai_enabled=True, ai_use_vision=True, ai_base_url="https://api.openai.com/v1", ai_api_key="sk-test", ai_model="gpt-4o"
+    )
+    decision = await consult_som_vlm(
+        setting=setting,
+        shot_bytes=jpg_bytes,
+        elements=elements,
+        goal="回到小红书首页发现页",
+        current_scene="OTHER",
+    )
+    assert decision is not None
+    assert decision["action"] == "tap"
+    assert decision["element_id"] == 1
+    assert decision["target_label"] == "我知道了"
+
+    # End-to-end _try_som_self_heal taps the resolved element #1 and records som_vlm_heal event
+    class _HealDriver:
+        def __init__(self) -> None:
+            self.taps: list[tuple[float, float]] = []
+
+        async def tap_norm(self, nx: float, ny: float) -> None:
+            self.taps.append((nx, ny))
+
+    h_drv = _HealDriver()
+    now_dt = datetime.now(timezone.utc)
+    h_state = BrowseSessionState(
+        udid="som-udid",
+        duration_seconds=30,
+        keyword="",
+        min_stay_sec=5,
+        max_stay_sec=10,
+        visit_creator_profiles=False,
+        switch_content_modes=False,
+        auto_resume_worker=False,
+        started_at=now_dt,
+        ends_at=now_dt + timedelta(seconds=30),
+        rule_mode="discover_category",
+        content_category="穿搭",
+        running=True,
+        deadline_monotonic=1e12,
+        setting_ref=setting,
+    )
+
+    async def _fake_after_heal(driver):
+        return ScreenPerception(scene="XHS_HOME_FEED", blocks=[], full_text="发现", source_xml=home_xml), jpg_bytes
+
+    monkeypatch.setattr(sim_mod, "check_screen_safe", _fake_after_heal)
+    healed, new_perc, _ = await sim._try_som_self_heal(
+        h_drv,
+        h_state,
+        ScreenPerception(scene="OTHER", blocks=[], full_text="青少年模式提醒", source_xml=popup_xml),
+        jpg_bytes,
+        "关闭弹窗回到首页",
+        is_virtual=False,
+    )
+    assert healed is True
+    assert new_perc.scene == "XHS_HOME_FEED"
+    assert len(h_drv.taps) == 1
+    assert h_state.som_calls_count == 1
+    assert any(ev["kind"] == "som_vlm_heal" for ev in h_state.audit_timeline)
+
+
 

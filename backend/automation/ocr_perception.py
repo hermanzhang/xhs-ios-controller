@@ -34,11 +34,12 @@ class OCRBlock:
 
 @dataclass
 class ScreenPerception:
-    scene: str  # XHS_CAPTCHA_BLOCK | XHS_LOGIN_EXPIRED | XHS_MESSAGES_LIST | XHS_COMMENT_NOTIFICATIONS | XHS_NOTE_DETAIL | XHS_DM_CHAT | XHS_HOME_FEED | XHS_SEARCH_RESULTS | XHS_PROFILE | XHS_SUBPAGE | OTHER
+    scene: str  # XHS_CAPTCHA_BLOCK | XHS_LOGIN_EXPIRED | XHS_MESSAGES_LIST | XHS_COMMENT_NOTIFICATIONS | XHS_NOTE_DETAIL | XHS_DM_CHAT | XHS_HOME_FEED | XHS_SEARCH_RESULTS | XHS_PROFILE | XHS_SUBPAGE | IOS_HOME | OTHER
     blocks: list[OCRBlock]
     full_text: str
     is_risk_blocked: bool = False
     risk_reason: str = ""
+    source_xml: str = ""
 
 
 SCENE_LABELS: dict[str, str] = {
@@ -51,6 +52,7 @@ SCENE_LABELS: dict[str, str] = {
     "XHS_NOTE_DETAIL": "笔记详情页",
     "XHS_DM_CHAT": "私信对话",
     "XHS_SUBPAGE": "小红书二级页面",
+    "IOS_HOME": "iPhone 桌面",
     "XHS_CAPTCHA_BLOCK": "风控验证码拦截",
     "XHS_LOGIN_EXPIRED": "登录失效拦截",
     "OTHER": "未知页面/桌面",
@@ -529,7 +531,16 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
                 risk_reason=f"检测到登录状态异常：{cue}",
             )
 
+    xml_feed = parse_xml_feed_ui(source_xml) if source_xml else {}
+    xml_tabs = xml_feed.get("tab_bar") or {}
+    xml_top_channels = xml_feed.get("top_channels") or {}
+    xml_app_name = str(xml_feed.get("app_name") or "").lower()
+
     top_joined = " | ".join(b.text for b in blocks if b.cy <= 0.22)
+    xml_search = parse_xml_search_ui(source_xml) if source_xml else {}
+    xml_has_search_query = bool(
+        xml_search.get("search_input") and (xml_search["search_input"][2] or "").strip()
+    )
     is_search_results = (
         'scene="XHS_SEARCH_RESULTS"' in source_xml
         or ("取消" in joined and ("全部" in joined or "最新" in joined or "猜你想搜" in joined))
@@ -538,9 +549,21 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
             and "全部" in top_joined
             and any(k in top_joined for k in ("用户", "商品", "图片", "视频", "图文", "综合", "最新"))
         )
+        or (
+            xml_has_search_query
+            and not xml_tabs
+            and any(
+                c.get("label") in ("全部", "图文", "视频", "综合", "最新", "最热", "用户", "商品")
+                for c in (xml_feed.get("category_chips") or [])
+            )
+        )
     )
 
-    if (
+    if xml_app_name in ("springboard", "com.apple.springboard") or (
+        {"App Store", "设置", "Safari 浏览器"} <= {b.text.strip() for b in blocks}
+    ):
+        scene = "IOS_HOME"
+    elif (
         'scene="XHS_COMMENT_NOTIFICATIONS"' in source_xml
         or (("收到的评论" in joined or "评论和" in joined or "评论了你的笔记" in joined) and "赞和收藏" not in joined)
     ):
@@ -584,6 +607,13 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
     elif (
         'scene="XHS_HOME_FEED"' in source_xml
         or (
+            bool(xml_tabs.get("首页"))
+            and (bool(xml_top_channels) or bool(xml_feed.get("feed_cards")))
+            and "获赞与收藏" not in joined
+            and "赞和收藏" not in joined
+            and "编辑主页" not in joined
+        )
+        or (
             "关注" in joined
             and "发现" in joined
             and "相关搜索" not in joined
@@ -594,12 +624,15 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         or ("首页" in joined and "消息" in joined and "赞和收藏" not in joined and "获赞与收藏" not in joined)
     ):
         scene = "XHS_HOME_FEED"
-    elif any(b.cy < 0.14 and b.cx < 0.22 and b.text.strip() in {"<", "〈", "返回"} for b in blocks):
+    elif (
+        xml_feed.get("back_btn") is not None
+        or any(b.cy < 0.14 and b.cx < 0.22 and b.text.strip() in {"<", "〈", "返回"} for b in blocks)
+    ):
         scene = "XHS_SUBPAGE"
     else:
         scene = "OTHER"
 
-    return ScreenPerception(scene=scene, blocks=blocks, full_text=joined)
+    return ScreenPerception(scene=scene, blocks=blocks, full_text=joined, source_xml=source_xml)
 
 
 def find_block(blocks: list[OCRBlock], keywords: tuple[str, ...] | list[str]) -> OCRBlock | None:
@@ -1245,3 +1278,269 @@ def find_xml_editor_body_xy(source_xml: str) -> tuple[float, float] | None:
             safe_cy = min(bot_y - 0.03, top_y + min((bot_y - top_y) * 0.40, 80.0 / app_h))
             return (max(0.25, min(0.65, cx)), safe_cy)
     return None
+
+
+_XML_POPUP_DISMISS_EXACT = frozenset(
+    {
+        "我知道了", "以后再说", "暂不", "暂不开启", "暂时不了", "跳过", "关闭",
+        "不再提示", "稍后再说", "不允许", "以后", "知道了", "close", "dismiss",
+        "skip", "not now", "don't allow",
+    }
+)
+_XML_FEED_AD_CUES = ("广告", "赞助", "直播中", "去看看", "领券", "立即购买", "热卖", "商品")
+_XML_CARD_NUM_RE = re.compile(r"^[\d.,+\-\s万千wWkK]+$")
+_XML_CARD_TIME_RE = re.compile(r"^(?:\d+\s*(?:秒|分钟|小时|天|周|月)前|刚刚|昨天|前天)$")
+
+
+def _el_norm_rect(el: ET.Element, app_w: float, app_h: float) -> tuple[float, float, float, float] | None:
+    """Return normalized (x, y, w, h) rect for a visible element."""
+    try:
+        x = float(el.attrib.get("x", 0))
+        y = float(el.attrib.get("y", 0))
+        w = float(el.attrib.get("width", 0))
+        h = float(el.attrib.get("height", 0))
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0 or app_w <= 0 or app_h <= 0:
+        return None
+    return x / app_w, y / app_h, w / app_w, h / app_h
+
+
+def _el_primary_text(el: ET.Element) -> str:
+    for attr in ("label", "value", "name"):
+        v = (el.attrib.get(attr) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
+    """
+    Parse native WDA iOS Accessibility XML for Xiaohongshu feed/navigation chrome, popups, and feed cards.
+    Immune to dark mode and OCR contrast drops.
+    """
+    result: dict[str, Any] = {
+        "app_name": "",
+        "tab_bar": {},
+        "back_btn": None,
+        "search_btn": None,
+        "top_channels": {},
+        "category_chips": [],
+        "category_expand_btn": None,
+        "popup_dismiss_btn": None,
+        "feed_cards": [],
+    }
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
+        return result
+    root, app_w, app_h = parsed
+
+    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
+    if app is not None:
+        result["app_name"] = (app.attrib.get("name") or app.attrib.get("bundleId") or "").strip()
+
+    result["tab_bar"] = parse_xml_tab_bar(source_xml)
+
+    # Track alert/sheet subtrees for safe popup dismissal
+    alert_nodes: set[ET.Element] = set()
+    for el in root.iter():
+        if el.tag in ("XCUIElementTypeAlert", "XCUIElementTypeSheet"):
+            for child in el.iter():
+                alert_nodes.add(child)
+
+    seen_chips: set[str] = set()
+    seen_cards: set[tuple[int, int, str]] = set()
+    for el in root.iter():
+        if el.attrib.get("visible", "true") != "true":
+            continue
+        rect = _el_norm_rect(el, app_w, app_h)
+        if not rect:
+            continue
+        nx, ny, nw, nh = rect
+        cx, cy = nx + nw / 2.0, ny + nh / 2.0
+        txt = _el_primary_text(el)
+        low = txt.lower()
+        name_low = (el.attrib.get("name") or "").strip().lower()
+        is_selected = (
+            el.attrib.get("selected", "false") == "true"
+            or el.attrib.get("value") == "1"
+        )
+
+        # 1. Popup / Alert / Dialog dismiss buttons
+        if el.tag in ("XCUIElementTypeButton", "XCUIElementTypeStaticText"):
+            in_alert = el in alert_nodes
+            is_dismiss_label = low in _XML_POPUP_DISMISS_EXACT or (
+                in_alert and low in {"取消", "cancel", "好", "ok", "允许"}
+            )
+            is_modal_close_icon = (
+                el.tag == "XCUIElementTypeButton"
+                and (0.14 <= cy <= 0.86)
+                and nw <= 0.14
+                and nh <= 0.08
+                and any(k in name_low for k in ("close", "dismiss", "popup_close", "dialog_close", "关闭"))
+            )
+            if (is_dismiss_label or is_modal_close_icon) and result["popup_dismiss_btn"] is None:
+                # Never confuse top search bar '取消' with a popup dismiss
+                if not (cy <= 0.18 and low in {"取消", "cancel"}):
+                    result["popup_dismiss_btn"] = {"label": txt or name_low or "关闭", "cx": cx, "cy": cy}
+
+        # 2. Top-left back button & top-right search magnifying glass
+        if el.tag == "XCUIElementTypeButton" and cy <= 0.14:
+            if cx <= 0.22 and result["back_btn"] is None:
+                if any(k in low for k in ("navi back", "back", "返回", "<", "〈")) or any(
+                    k in name_low for k in ("navi back", "back", "返回")
+                ):
+                    result["back_btn"] = (cx, cy)
+            elif cx >= 0.80 and result["search_btn"] is None:
+                if "搜索" in txt or "search" in low or "search" in name_low:
+                    result["search_btn"] = (cx, cy)
+
+        # 3. Top primary channels ('关注' / '发现' / '附近')
+        if el.tag in ("XCUIElementTypeButton", "XCUIElementTypeStaticText", "XCUIElementTypeOther") and 0.04 <= cy <= 0.13:
+            if txt in ("关注", "发现", "附近") and txt not in result["top_channels"]:
+                result["top_channels"][txt] = {"cx": cx, "cy": cy, "selected": is_selected}
+
+        # 4. Discover/Search horizontal category/tab strip (0.09 <= cy <= 0.23)
+        if 0.09 <= cy <= 0.23 and el.tag in ("XCUIElementTypeButton", "XCUIElementTypeStaticText", "XCUIElementTypeCell"):
+            if cx >= 0.86 and nw <= 0.14 and result["category_expand_btn"] is None:
+                if any(k in low or k in name_low for k in ("频道", "展开", "更多", "all_channel", "channel_more", "arrow")):
+                    result["category_expand_btn"] = (cx, cy)
+            elif 1 <= len(txt) <= 8 and txt not in ("关注", "发现", "附近", "搜索", "取消") and txt not in seen_chips:
+                if not _XML_CARD_NUM_RE.match(txt):
+                    seen_chips.add(txt)
+                    result["category_chips"].append(
+                        {"label": txt, "cx": cx, "cy": cy, "selected": is_selected}
+                    )
+
+        # 5. Two-column feed note cards (XCUIElementTypeCell)
+        if el.tag == "XCUIElementTypeCell" and 0.14 <= ny <= 0.82 and 0.34 <= nw <= 0.56 and nh >= 0.14:
+            texts: list[str] = []
+            for child in el.iter():
+                if child.attrib.get("visible", "true") != "true":
+                    continue
+                if child.tag in ("XCUIElementTypeStaticText", "XCUIElementTypeTextView"):
+                    ct = _el_primary_text(child)
+                    if ct:
+                        texts.append(ct)
+            cell_label = (el.attrib.get("label") or el.attrib.get("name") or "").strip()
+            if cell_label and cell_label not in ("笔记", "cell") and cell_label not in texts:
+                texts.insert(0, cell_label)
+
+            joined_cell = " ".join(texts)
+            is_ad = any(cue in joined_cell for cue in _XML_FEED_AD_CUES)
+            title_cands = [
+                t
+                for t in texts
+                if len(re.sub(r"[\W_]+", "", t)) >= 3
+                and not _XML_CARD_NUM_RE.match(t)
+                and not _XML_CARD_TIME_RE.match(t)
+            ]
+            if not title_cands:
+                continue
+            best_title = max(title_cands, key=len)[:60]
+            ckey = (round(cx * 20), round(cy * 20), best_title[:12])
+            if ckey in seen_cards:
+                continue
+            seen_cards.add(ckey)
+            # Tap upper cover/title region (38% down from cell top) to avoid bottom author/like-heart bar
+            safe_cy = min(0.84, max(0.18, ny + nh * 0.38))
+            result["feed_cards"].append(
+                {
+                    "title": best_title,
+                    "all_text": joined_cell[:160],
+                    "cx": cx,
+                    "cy": safe_cy,
+                    "box": (nx, ny, nw, nh),
+                    "is_ad": is_ad,
+                }
+            )
+
+    return result
+
+
+def extract_xml_interactive_elements(
+    source_xml: str,
+    blocks: list[OCRBlock] | None = None,
+    *,
+    max_items: int = 24,
+) -> list[dict[str, Any]]:
+    """
+    Extract numbered interactive UI elements (Set-of-Mark candidates) from WDA XML, falling back to OCR blocks.
+    Each item has: id (1..N), role, label, cx, cy, box=(x, y, w, h).
+    """
+    elements: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+
+    parsed = _parse_xml_root(source_xml)
+    if parsed is not None:
+        root, app_w, app_h = parsed
+        interactive_tags = {
+            "XCUIElementTypeButton": "Button",
+            "XCUIElementTypeCell": "Cell",
+            "XCUIElementTypeSearchField": "SearchField",
+            "XCUIElementTypeTextField": "TextField",
+            "XCUIElementTypeLink": "Link",
+        }
+        for el in root.iter():
+            if len(elements) >= max_items:
+                break
+            role = interactive_tags.get(el.tag)
+            if not role or el.attrib.get("visible", "true") != "true" or el.attrib.get("enabled", "true") == "false":
+                continue
+            rect = _el_norm_rect(el, app_w, app_h)
+            if not rect:
+                continue
+            nx, ny, nw, nh = rect
+            if nw < 0.03 or nh < 0.02 or (nw > 0.96 and nh > 0.85):
+                continue
+            cx, cy = nx + nw / 2.0, ny + nh / 2.0
+            # For feed cells, place tap marker in upper cover region
+            if role == "Cell" and nh >= 0.14:
+                cy = min(0.86, ny + nh * 0.38)
+            bucket = (round(cx * 18), round(cy * 18))
+            if bucket in seen:
+                continue
+            label = _el_primary_text(el)
+            if not label and role == "Cell":
+                sub_texts = [
+                    _el_primary_text(c)
+                    for c in el.iter()
+                    if c.tag in ("XCUIElementTypeStaticText", "XCUIElementTypeTextView") and _el_primary_text(c)
+                ]
+                label = " ".join(sub_texts[:2])
+            if not label:
+                label = (el.attrib.get("name") or role).strip()
+            seen.add(bucket)
+            elements.append(
+                {
+                    "id": len(elements) + 1,
+                    "role": role,
+                    "label": label[:36],
+                    "cx": cx,
+                    "cy": cy,
+                    "box": (nx, ny, nw, nh),
+                }
+            )
+
+    if len(elements) < 4 and blocks:
+        for b in blocks:
+            if len(elements) >= max_items:
+                break
+            txt = b.text.strip()
+            if not txt:
+                continue
+            bucket = (round(b.cx * 18), round(b.cy * 18))
+            if bucket in seen:
+                continue
+            seen.add(bucket)
+            elements.append(
+                {
+                    "id": len(elements) + 1,
+                    "role": "Text",
+                    "label": txt[:36],
+                    "cx": b.cx,
+                    "cy": b.cy,
+                    "box": (b.x, b.y, b.w, b.h),
+                }
+            )
+    return elements
