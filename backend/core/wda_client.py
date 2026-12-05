@@ -383,14 +383,21 @@ class WDAClient:
 
     async def active_app_bundle_id(self) -> str:
         """Lightweight WDA query for the current foreground app bundleId (no screenshot/XML overhead)."""
-        try:
-            resp = await self._request("GET", "/wda/activeAppInfo", retries=0, timeout=5.0)
-            if resp.status_code != 200:
-                return ""
-            val = resp.json().get("value") or {}
-            return str(val.get("bundleId") or "").strip()
-        except Exception:
-            return ""
+        for use_session in (False, True):
+            try:
+                if use_session:
+                    resp = await self._session_request("GET", "/wda/activeAppInfo", timeout=5.0)
+                else:
+                    resp = await self._request("GET", "/wda/activeAppInfo", retries=0, timeout=5.0)
+                if resp.status_code != 200:
+                    continue
+                val = resp.json().get("value") or {}
+                bid = str(val.get("bundleId") or "").strip()
+                if bid:
+                    return bid
+            except Exception:
+                continue
+        return ""
 
     async def save_media_to_photos(
         self, media_bytes: bytes, *, media_type: str = "auto", filename: str = ""

@@ -5316,5 +5316,60 @@ async def test_user_simulator_blocks_blind_taps_numeric_noise_and_non_feed_scene
     assert drv.launches == 1
     assert any(ev["kind"] == "scene_skip" for ev in state.audit_timeline)
 
+    # 4. _apply_home_channel_and_category on XHS_COMMENT_NOTIFICATIONS must tap top-left back (<)
+    #    and MUST NOT horizontally swipe at y=0.155 (which would swipe open '不再通知 / 删除')!
+    class _SubpageDriver:
+        def __init__(self) -> None:
+            self.taps: list[tuple[float, float]] = []
+            self.swipes: list[tuple[float, float, float, float]] = []
+
+        async def active_app_bundle_id(self) -> str:
+            return XHS_BUNDLE_ID
+
+        async def tap_norm(self, nx: float, ny: float) -> None:
+            self.taps.append((nx, ny))
+
+        async def swipe_norm(self, fx: float, fy: float, tx: float, ty: float, **kwargs) -> None:
+            self.swipes.append((fx, fy, tx, ty))
+
+    sub_drv = _SubpageDriver()
+    sub_state = BrowseSessionState(
+        udid="subpage-udid",
+        duration_seconds=30,
+        keyword="",
+        min_stay_sec=5,
+        max_stay_sec=10,
+        visit_creator_profiles=False,
+        switch_content_modes=False,
+        auto_resume_worker=False,
+        started_at=now_dt,
+        ends_at=now_dt + timedelta(seconds=30),
+        rule_mode="discover_category",
+        content_category="穿搭",
+        running=True,
+        deadline_monotonic=1e12,
+    )
+
+    async def _fake_check_noti(driver):
+        return (
+            ScreenPerception(
+                scene="XHS_COMMENT_NOTIFICATIONS",
+                blocks=[
+                    OCRBlock(text="<", x=0.05, y=0.06, w=0.05, h=0.03),
+                    OCRBlock(text="收到的评论和@", x=0.35, y=0.06, w=0.30, h=0.03),
+                ],
+                full_text="收到的评论和@",
+            ),
+            b"",
+        )
+
+    monkeypatch.setattr(sim_mod, "check_screen_safe", _fake_check_noti)
+    ok_home, _, _ = await sim._apply_home_channel_and_category(sub_drv, sub_state, is_virtual=False)
+    assert ok_home is False
+    # Every tap must be top-left back (<), NEVER bottom-left (0.10, 0.95) or top-center (0.45, 0.075)
+    assert sub_drv.taps and all(nx < 0.15 and ny < 0.15 for nx, ny in sub_drv.taps)
+    # Zero horizontal swipes that would expose '不再通知 / 删除'
+    assert sub_drv.swipes == []
+
 
 

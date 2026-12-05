@@ -520,16 +520,32 @@ class FreeBrowseSimulator:
         self, driver: Any, state: BrowseSessionState, is_virtual: bool
     ) -> tuple[bool, Any, bytes]:
         state.active_search_keyword = ""
+        await self._ensure_xhs_foreground(driver, state, is_virtual)
         perc, shot = await check_screen_safe(driver)
-        for _ in range(2):
+        for _ in range(5):
             if perc.scene == "XHS_HOME_FEED":
                 break
             home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
-            await driver.tap_norm(home_tab.cx if home_tab else 0.10, home_tab.cy if home_tab else 0.95)
+            if home_tab:
+                await driver.tap_norm(home_tab.cx, home_tab.cy)
+            else:
+                # On sub-pages (e.g. 收到的评论和@, 笔记详情) there is no bottom tab bar: tap top-left back first
+                back_btn = find_block([b for b in perc.blocks if b.cy < 0.14 and b.cx < 0.22], ("返回", "<", "〈"))
+                await driver.tap_norm(back_btn.cx if back_btn else 0.065, back_btn.cy if back_btn else 0.075)
             await self._sleep_cancellable(state, 0.2 if is_virtual else 1.0)
             perc, shot = await check_screen_safe(driver)
 
         home_ok = perc.scene == "XHS_HOME_FEED"
+        if not home_ok:
+            # Never tap top tabs or horizontally swipe category bars when not on XHS_HOME_FEED
+            # (prevents left-swiping notification rows into '不再通知 / 删除')
+            state.target_verified = False
+            state.current_channel_label = f"未回到首页({perc.scene})"
+            state.verification_note = f"⚠️ 未能回到首页发现页(当前场景:{perc.scene})，已中止分类切换避免误触"
+            self._record_event(state, "target_warn", state.verification_note)
+            self._save_audit_screenshot(state, shot, "target")
+            return False, perc, shot
+
         desired_ch = "发现" if state.rule_mode == "discover_category" else (state.target_channel or "发现")
         ch_fallbacks = {"关注": (0.24, 0.075), "发现": (0.45, 0.075), "附近": (0.66, 0.075)}
         ch_btn = find_block([b for b in perc.blocks if b.cy <= 0.14], (desired_ch,))
@@ -541,11 +557,13 @@ class FreeBrowseSimulator:
         cat_ok = True
         if state.rule_mode == "discover_category" and state.content_category and state.content_category != "不限":
             cat_btn = find_block([b for b in perc.blocks if 0.10 <= b.cy <= 0.23], (state.content_category,))
-            if not cat_btn:
+            if not cat_btn and perc.scene == "XHS_HOME_FEED":
                 for _swipe_idx in range(2):
                     await driver.swipe_norm(0.84, 0.155, 0.22, 0.155, duration_ms=300, bezier=True)
                     await self._sleep_cancellable(state, 0.15 if is_virtual else 0.7)
                     perc, shot = await check_screen_safe(driver)
+                    if perc.scene != "XHS_HOME_FEED":
+                        break
                     cat_btn = find_block([b for b in perc.blocks if 0.10 <= b.cy <= 0.23], (state.content_category,))
                     if cat_btn:
                         self._record_event(state, "category_scroll_found", f"横向滑动发现分类条定位[{state.content_category}]")
@@ -1050,27 +1068,31 @@ class FreeBrowseSimulator:
                         and (state.rule_mode in ("search", "discover_category") or bool(state.match_pool) or (rem_sec < 2.5))
                     )
                     if should_pre_swipe:
-                        initial_perc = None
-                        swipes = 1 if (state.notes_viewed == 0 and is_virtual) else random.randint(1, 4)
-                        for idx in range(swipes):
-                            if self._is_expired(state):
-                                break
-                            rx = random.uniform(0.42, 0.58)
-                            if idx == swipes - 1 and swipes >= 2 and random.random() < 0.24:
-                                await rt.driver.swipe_norm(rx, 0.40, rx, 0.59, duration_ms=random.randint(260, 380), bezier=True)
-                            else:
-                                fy_start = random.uniform(0.64, 0.79)
-                                ty_end = random.uniform(0.22, 0.48)
-                                await rt.driver.swipe_norm(
-                                    rx,
-                                    fy_start,
-                                    rx + random.uniform(-0.05, 0.05),
-                                    ty_end,
-                                    duration_ms=random.randint(240, 520),
-                                    bezier=True,
-                                )
-                            if not await self._sleep_cancellable(state, 0.15 if is_virtual else random.uniform(0.7, 2.1)):
-                                break
+                        pre_swipe_perc, _ = await self._ensure_expected_scene(state, rt.driver, is_virtual)
+                        if pre_swipe_perc.scene not in VALID_FEED_SCENES:
+                            initial_perc = pre_swipe_perc
+                        else:
+                            initial_perc = None
+                            swipes = 1 if (state.notes_viewed == 0 and is_virtual) else random.randint(1, 4)
+                            for idx in range(swipes):
+                                if self._is_expired(state):
+                                    break
+                                rx = random.uniform(0.42, 0.58)
+                                if idx == swipes - 1 and swipes >= 2 and random.random() < 0.24:
+                                    await rt.driver.swipe_norm(rx, 0.40, rx, 0.59, duration_ms=random.randint(260, 380), bezier=True)
+                                else:
+                                    fy_start = random.uniform(0.64, 0.79)
+                                    ty_end = random.uniform(0.22, 0.48)
+                                    await rt.driver.swipe_norm(
+                                        rx,
+                                        fy_start,
+                                        rx + random.uniform(-0.05, 0.05),
+                                        ty_end,
+                                        duration_ms=random.randint(240, 520),
+                                        bezier=True,
+                                    )
+                                if not await self._sleep_cancellable(state, 0.15 if is_virtual else random.uniform(0.7, 2.1)):
+                                    break
 
                     if self._is_expired(state):
                         break
@@ -1093,11 +1115,13 @@ class FreeBrowseSimulator:
                     if not await self._sleep_cancellable(state, 0.2 if is_virtual else random.uniform(1.1, 1.9)):
                         break
 
+                    if not await self._ensure_xhs_foreground(rt.driver, state, is_virtual):
+                        self._record_event(state, "abort_app_lost", "点击后切出小红书且拉回失败，中止本轮避免误触桌面")
+                        break
+
                     det_perc, det_shot = await check_screen_safe(rt.driver)
-                    bottom_nav = {b.text.strip() for b in det_perc.blocks if b.cy > 0.86}
-                    entered_detail = det_perc.scene == "XHS_NOTE_DETAIL" or not (
-                        {"首页", "发现", "消息", "我"} & bottom_nav
-                    )
+                    # Strictly require XHS_NOTE_DETAIL (never treat SpringBoard/OTHER/notification subpages as note detail!)
+                    entered_detail = det_perc.scene == "XHS_NOTE_DETAIL"
 
                     if entered_detail:
                         consecutive_no_entry = 0
