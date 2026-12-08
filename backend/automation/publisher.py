@@ -7,6 +7,7 @@ import json
 import random
 import re
 import shutil
+import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -232,10 +233,11 @@ async def _probe_video_codec(path: Path) -> str:
 
 
 async def _extract_video_cover_and_dhash(video_path: Path, cover_path: Path) -> str:
+    """Extract frame 0 (matching iOS Photos kCMTimeZero thumbnail) as primary cover, plus 0.3s fallback."""
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not Path(ffmpeg_bin).exists():
         return ""
-    for ss in ("0.3", "0"):
+    for ss in ("0", "0.3"):
         rc, _, _ = await _run_proc(
             ffmpeg_bin,
             "-y",
@@ -252,6 +254,23 @@ async def _extract_video_cover_and_dhash(video_path: Path, cover_path: Path) -> 
         )
         if rc == 0 and cover_path.exists() and cover_path.stat().st_size > 0:
             break
+    # Also capture an alternate 0.3s frame so visual matching tolerates keyframe-seek differences
+    alt_path = cover_path.with_name(f"{video_path.stem}_cover_alt.jpg")
+    if cover_path.exists() and not alt_path.exists():
+        await _run_proc(
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            "0.3",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(alt_path),
+            timeout=15.0,
+        )
     if not cover_path.exists() or cover_path.stat().st_size == 0:
         return ""
     try:
@@ -466,22 +485,107 @@ XHS_BOTTOM_TAB_LABELS = frozenset({"首页", "市集", "购物", "消息", "我"
 XHS_POPUP_DISMISS_CUES = ("允许完全访问", "允许访问所有照片", "允许所有照片", "允许", "以后再说", "我知道了", "跳过", "暂不更新")
 
 
-def _load_target_vectors(media_paths: list[Path] | None) -> list[list[float]]:
+def _probe_video_duration_sync(video_path: Path) -> float | None:
+    ffprobe_bin = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    if not Path(ffprobe_bin).exists():
+        return None
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            val = float(res.stdout.strip().splitlines()[0])
+            return val if val > 0 else None
+    except Exception:
+        return None
+    return None
+
+
+def _ensure_video_frame0_sync(video_path: Path) -> Path | None:
+    """Ensure an exact t=0.0s frame exists for matching iOS Photos video thumbnails (even for older queued tasks)."""
+    frame0 = video_path.with_name(f"{video_path.stem}_frame0.jpg")
+    if frame0.exists() and frame0.stat().st_size > 0:
+        return frame0
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        return None
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                "0",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(frame0),
+            ],
+            capture_output=True,
+            timeout=15.0,
+            check=False,
+        )
+        if res.returncode == 0 and frame0.exists() and frame0.stat().st_size > 0:
+            return frame0
+    except Exception:
+        return None
+    return None
+
+
+def _load_target_durations(media_paths: list[Path] | None) -> list[float | None]:
     if not media_paths:
         return []
-    vecs: list[list[float]] = []
+    return [_probe_video_duration_sync(p) if (p.exists() and is_video_path(p)) else None for p in media_paths[:9]]
+
+
+def _load_target_vectors(media_paths: list[Path] | None) -> list[Any]:
+    if not media_paths:
+        return []
+    vecs: list[Any] = []
     for p in media_paths[:9]:
         if not p.exists() or not p.is_file():
             return []
         if is_video_path(p):
+            cand_imgs: list[Path] = []
+            f0 = _ensure_video_frame0_sync(p)
+            if f0 is not None:
+                cand_imgs.append(f0)
             cover = p.with_name(f"{p.stem}_cover.jpg")
-            if not cover.exists():
+            if cover.exists():
+                cand_imgs.append(cover)
+            alt = p.with_name(f"{p.stem}_cover_alt.jpg")
+            if alt.exists():
+                cand_imgs.append(alt)
+            if not cand_imgs:
                 return []
-            try:
-                with Image.open(cover) as im:
-                    vecs.append(compute_thumb_vector(im, crop_square=True, mask_video_duration=True))
-            except Exception:
+            sub_vecs: list[list[float]] = []
+            for img_p in cand_imgs:
+                try:
+                    with Image.open(img_p) as im:
+                        sub_vecs.append(compute_thumb_vector(im, crop_square=True, mask_video_duration=True))
+                except Exception:
+                    continue
+            if not sub_vecs:
                 return []
+            vecs.append(sub_vecs if len(sub_vecs) > 1 else sub_vecs[0])
         else:
             try:
                 with Image.open(p) as im:
@@ -494,6 +598,7 @@ def _load_target_vectors(media_paths: list[Path] | None) -> list[list[float]]:
 def _picker_layout_signature(layout: PickerLayout) -> tuple[Any, ...]:
     return (
         layout.photos_tab_selected,
+        layout.videos_tab_selected,
         layout.selected_count,
         tuple(
             (round(c.x, 1), round(c.y, 1), round(c.w, 1), round(c.h, 1), c.is_selected, c.is_video)
@@ -1528,17 +1633,23 @@ class PublishManager:
     async def _locate_target_with_nudges(
         self,
         driver: Any,
-        target_vecs: list[list[float]],
+        target_vecs: list[Any],
         target_idx: int,
         perc: Any,
         layout: PickerLayout,
         screen_img: Image.Image,
         *,
         media_kind: str = "image",
+        expected_durations: list[float | None] | None = None,
     ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
         for _ in range(3):
             tappable, clipped, clip_dir, _ = find_matching_cell(
-                target_vecs, target_idx, layout, screen_img, media_kind=media_kind
+                target_vecs,
+                target_idx,
+                layout,
+                screen_img,
+                media_kind=media_kind,
+                expected_durations=expected_durations,
             )
             if tappable is not None:
                 return perc, layout, screen_img, tappable
@@ -1556,7 +1667,12 @@ class PublishManager:
             layout, screen_img = new_layout, new_img
             if _picker_layout_signature(layout) == prev_sig:
                 tappable2, _, _, _ = find_matching_cell(
-                    target_vecs, target_idx, layout, screen_img, media_kind=media_kind
+                    target_vecs,
+                    target_idx,
+                    layout,
+                    screen_img,
+                    media_kind=media_kind,
+                    expected_durations=expected_durations,
                 )
                 return perc, layout, screen_img, tappable2
         return perc, layout, screen_img, None
@@ -1564,7 +1680,7 @@ class PublishManager:
     async def _sweep_for_target(
         self,
         driver: Any,
-        target_vecs: list[list[float]],
+        target_vecs: list[Any],
         target_idx: int,
         perc: Any,
         layout: PickerLayout,
@@ -1573,6 +1689,7 @@ class PublishManager:
         swipe_args: tuple[float, float, float, float],
         max_swipes: int,
         media_kind: str = "image",
+        expected_durations: list[float | None] | None = None,
     ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
         fx, fy, tx, ty = swipe_args
         for _ in range(max_swipes):
@@ -1584,7 +1701,14 @@ class PublishManager:
                 return perc, new_layout, new_img, None
             layout, screen_img = new_layout, new_img
             perc, layout2, img2, found = await self._locate_target_with_nudges(
-                driver, target_vecs, target_idx, perc, layout, screen_img, media_kind=media_kind
+                driver,
+                target_vecs,
+                target_idx,
+                perc,
+                layout,
+                screen_img,
+                media_kind=media_kind,
+                expected_durations=expected_durations,
             )
             if layout2 is None or img2 is None:
                 return perc, layout2, img2, None
@@ -1599,12 +1723,13 @@ class PublishManager:
         self,
         task_id: int,
         driver: Any,
-        target_vecs: list[list[float]],
+        target_vecs: list[Any],
         perc: Any,
         layout: PickerLayout,
         screen_img: Image.Image,
         *,
         media_kind: str = "image",
+        expected_durations: list[float | None] | None = None,
     ) -> tuple[Any, PickerLayout | None]:
         total = len(target_vecs)
         unit_label = "个待发布视频" if media_kind == "video" else "张待发布图片"
@@ -1613,63 +1738,126 @@ class PublishManager:
                 task_id, progress=f"正在视觉匹配并勾选第 {target_idx + 1}/{total} {unit_label}..."
             )
             perc, layout2, img2, found = await self._locate_target_with_nudges(
-                driver, target_vecs, target_idx, perc, layout, screen_img, media_kind=media_kind
+                driver,
+                target_vecs,
+                target_idx,
+                perc,
+                layout,
+                screen_img,
+                media_kind=media_kind,
+                expected_durations=expected_durations,
             )
             if layout2 is None or img2 is None:
                 return perc, layout2
             layout, screen_img = layout2, img2
 
-            if found is None:
-                # Tray popup covers bottom row (or multi-row sets need scroll down toward newest items first)
-                perc, layout2, img2, found = await self._sweep_for_target(
-                    driver, target_vecs, target_idx, perc, layout, screen_img,
-                    swipe_args=(0.50, 0.62, 0.50, 0.28), max_swipes=4, media_kind=media_kind,
-                )
-                if layout2 is None or img2 is None:
-                    return perc, layout2
-                layout, screen_img = layout2, img2
-
-            if found is None:
-                # Scan upward toward earlier items (multi-screen batches or newest-at-top sorting)
-                perc, layout2, img2, found = await self._sweep_for_target(
-                    driver, target_vecs, target_idx, perc, layout, screen_img,
-                    swipe_args=(0.50, 0.30, 0.50, 0.72), max_swipes=8, media_kind=media_kind,
-                )
-                if layout2 is None or img2 is None:
-                    return perc, layout2
-                layout, screen_img = layout2, img2
-
-            tab_xy = (
-                layout.videos_tab_center
-                if (media_kind == "video" and not layout.videos_tab_selected)
-                else (layout.photos_tab_center if (media_kind != "video" and not layout.photos_tab_selected) else None)
-            )
-            if found is None and tab_xy:
-                # Switch to '视频' tab for videos or '照片' tab for images and rescan
-                await driver.tap_norm(*tab_xy, jitter=False)
+            # For videos, immediately switch to the '视频' tab BEFORE sweeping through hundreds of photos!
+            if found is None and media_kind == "video" and layout.videos_tab_center and not layout.videos_tab_selected:
+                await driver.tap_norm(*layout.videos_tab_center, jitter=False)
                 await asyncio.sleep(1.0)
                 perc, layout2, img2 = await self._capture_picker_state(driver)
                 if layout2 is None or img2 is None:
                     return perc, layout2
                 layout, screen_img = layout2, img2
                 perc, layout2, img2, found = await self._locate_target_with_nudges(
-                    driver, target_vecs, target_idx, perc, layout, screen_img, media_kind=media_kind
+                    driver,
+                    target_vecs,
+                    target_idx,
+                    perc,
+                    layout,
+                    screen_img,
+                    media_kind=media_kind,
+                    expected_durations=expected_durations,
+                )
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+
+            if found is None:
+                # Bounded downward sweep toward newest items
+                perc, layout2, img2, found = await self._sweep_for_target(
+                    driver,
+                    target_vecs,
+                    target_idx,
+                    perc,
+                    layout,
+                    screen_img,
+                    swipe_args=(0.50, 0.62, 0.50, 0.28),
+                    max_swipes=3 if media_kind == "video" else 4,
+                    media_kind=media_kind,
+                    expected_durations=expected_durations,
+                )
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+
+            if found is None:
+                # Bounded upward sweep (capped tightly for videos so picker never scrolls wildly)
+                perc, layout2, img2, found = await self._sweep_for_target(
+                    driver,
+                    target_vecs,
+                    target_idx,
+                    perc,
+                    layout,
+                    screen_img,
+                    swipe_args=(0.50, 0.30, 0.50, 0.72),
+                    max_swipes=4 if media_kind == "video" else 6,
+                    media_kind=media_kind,
+                    expected_durations=expected_durations,
+                )
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+
+            if found is None and media_kind != "video" and layout.photos_tab_center and not layout.photos_tab_selected:
+                # Switch to '照片' tab for images and do a bounded rescan
+                await driver.tap_norm(*layout.photos_tab_center, jitter=False)
+                await asyncio.sleep(1.0)
+                perc, layout2, img2 = await self._capture_picker_state(driver)
+                if layout2 is None or img2 is None:
+                    return perc, layout2
+                layout, screen_img = layout2, img2
+                perc, layout2, img2, found = await self._locate_target_with_nudges(
+                    driver,
+                    target_vecs,
+                    target_idx,
+                    perc,
+                    layout,
+                    screen_img,
+                    media_kind=media_kind,
+                    expected_durations=expected_durations,
                 )
                 if layout2 is None or img2 is None:
                     return perc, layout2
                 layout, screen_img = layout2, img2
                 if found is None:
                     perc, layout2, img2, found = await self._sweep_for_target(
-                        driver, target_vecs, target_idx, perc, layout, screen_img,
-                        swipe_args=(0.50, 0.70, 0.50, 0.24), max_swipes=10, media_kind=media_kind,
+                        driver,
+                        target_vecs,
+                        target_idx,
+                        perc,
+                        layout,
+                        screen_img,
+                        swipe_args=(0.50, 0.70, 0.50, 0.24),
+                        max_swipes=4,
+                        media_kind=media_kind,
+                        expected_durations=expected_durations,
                     )
                     if layout2 is None or img2 is None:
                         return perc, layout2
                     layout, screen_img = layout2, img2
                 if found is None:
                     perc, layout2, img2, found = await self._sweep_for_target(
-                        driver, target_vecs, target_idx, perc, layout, screen_img,
-                        swipe_args=(0.50, 0.30, 0.50, 0.74), max_swipes=10, media_kind=media_kind,
+                        driver,
+                        target_vecs,
+                        target_idx,
+                        perc,
+                        layout,
+                        screen_img,
+                        swipe_args=(0.50, 0.30, 0.50, 0.74),
+                        max_swipes=4,
+                        media_kind=media_kind,
+                        expected_durations=expected_durations,
                     )
                     if layout2 is None or img2 is None:
                         return perc, layout2
@@ -1726,11 +1914,19 @@ class PublishManager:
         )
         pick_total = 1 if media_kind == "video" else min(9, max(1, image_count))
         target_vecs = _load_target_vectors(media_paths)
+        target_durs = _load_target_durations(media_paths) if media_kind == "video" else None
         perc, layout, screen_img = await self._capture_picker_state(driver)
 
         if target_vecs and layout is not None and screen_img is not None:
             perc, layout = await self._pick_visual_media_cells(
-                task_id, driver, target_vecs, perc, layout, screen_img, media_kind=media_kind
+                task_id,
+                driver,
+                target_vecs,
+                perc,
+                layout,
+                screen_img,
+                media_kind=media_kind,
+                expected_durations=target_durs,
             )
         elif not any(k in perc.full_text for k in XHS_EDITOR_CUES):
             # Fallback 3-column checkbox grid (used only when XML / image bytes are unavailable, e.g. mock drivers)

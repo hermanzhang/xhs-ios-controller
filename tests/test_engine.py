@@ -5541,4 +5541,149 @@ async def test_hybrid_xml_feed_parser_popup_dismiss_and_som_vlm_self_heal(isolat
     assert any(ev["kind"] == "som_vlm_heal" for ev in h_state.audit_timeline)
 
 
+@pytest.mark.asyncio
+async def test_video_picker_frame0_matching_duration_filter_and_video_tab_first(isolated_db, monkeypatch, tmp_path) -> None:
+    import io
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    import backend.automation.publisher as pub_mod
+    from backend.automation.ocr_perception import ScreenPerception
+    from backend.automation.photo_picker import find_matching_cell, parse_picker_xml
+    from backend.main import publish_manager
+
+    # 1. Create a real 2-second test MP4 whose frame 0 (blue top / black bottom) differs completely from t=0.3s (orange)
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not available")
+    f0_img = Image.new("RGB", (320, 320), (160, 170, 180))
+    ImageDraw.Draw(f0_img).rectangle([0, 180, 320, 320], fill=(15, 10, 12))
+    f1_img = Image.new("RGB", (320, 320), (235, 150, 90))
+    f0_p = tmp_path / "src_f0.png"
+    f1_p = tmp_path / "src_f1.png"
+    f0_img.save(f0_p)
+    f1_img.save(f1_p)
+    vid_p = tmp_path / "01.mp4"
+    # Concatenate 0.2s of f0 + 1.8s of f1 -> total 2.0s video with distinct t=0.0s vs t=0.3s frames
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-loop", "1", "-t", "0.2", "-i", str(f0_p),
+            "-loop", "1", "-t", "1.8", "-i", str(f1_p),
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]",
+            "-map", "[v]",
+            "-c:v", "libx264",
+            "-r", "10",
+            str(vid_p),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    # Simulate an older task whose 01_cover.jpg was extracted at 0.3s (orange), while iOS Photos displays frame 0!
+    f1_img.save(tmp_path / "01_cover.jpg")
+
+    vecs = pub_mod._load_target_vectors([vid_p])
+    durs = pub_mod._load_target_durations([vid_p])
+    assert len(vecs) == 1 and isinstance(vecs[0], list) and isinstance(vecs[0][0], list)
+    assert durs[0] is not None and 1.5 <= durs[0] <= 2.6
+
+    # Build picker screenshot with cell[0]=wrong duration (0:15) same f0 look, cell[1]=right duration (0:02) f0 look
+    picker_im = Image.new("RGB", (414, 896), (255, 255, 255))
+    picker_im.paste(f0_img.resize((134, 134)), (2, 130))
+    picker_im.paste(f0_img.resize((134, 134)), (140, 130))
+    xml_videos_tab = (
+        '<XCUIElementTypeApplication width="414" height="896">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="全部" value="0" visible="true" x="30" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="视频" value="1" visible="true" x="100" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" visible="true" x="0" y="124" width="414" height="650">'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" index="0" label="视频 0:15" visible="true" x="2" y="130" width="134" height="134">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="" value="" visible="true" x="106" y="135" width="25" height="25"/>'
+        "</XCUIElementTypeCell>"
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" index="1" label="视频 0:02" visible="true" x="140" y="130" width="134" height="134">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="" value="" visible="true" x="244" y="135" width="25" height="25"/>'
+        "</XCUIElementTypeCell>"
+        "</XCUIElementTypeCollectionView>"
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="下一步" visible="true" x="290" y="820" width="90" height="40"/>'
+        "</XCUIElementTypeApplication>"
+    )
+    layout_v = parse_picker_xml(xml_videos_tab, 414, 896)
+    assert layout_v is not None and layout_v.videos_tab_selected is True
+    assert layout_v.cells[0].duration_sec == 15 and layout_v.cells[1].duration_sec == 2
+    matched, _, _, _ = find_matching_cell(
+        vecs, 0, layout_v, picker_im, media_kind="video", expected_durations=durs
+    )
+    assert matched is not None and matched.index == 1
+
+    # 2. _pick_visual_media_cells switches to '视频' tab IMMEDIATELY (0 swipes before tab switch!)
+    xml_all_tab_photos_only = (
+        '<XCUIElementTypeApplication width="414" height="896">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="全部" value="1" visible="true" x="30" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="视频" value="0" visible="true" x="100" y="92" width="48" height="24"/>'
+        '<XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" visible="true" x="0" y="124" width="414" height="650">'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" index="0" visible="true" x="2" y="130" width="134" height="134">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="" value="" visible="true" x="106" y="135" width="25" height="25"/>'
+        "</XCUIElementTypeCell>"
+        "</XCUIElementTypeCollectionView>"
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="下一步" visible="true" x="290" y="820" width="90" height="40"/>'
+        "</XCUIElementTypeApplication>"
+    )
+    buf_p = io.BytesIO()
+    picker_im.save(buf_p, format="JPEG")
+    shot_p = buf_p.getvalue()
+
+    class _PickerTabDriver:
+        def __init__(self) -> None:
+            self.on_video_tab = False
+            self.selected = False
+            self.swipes = 0
+            self.taps: list[tuple[float, float]] = []
+
+        async def screenshot_bytes(self) -> bytes:
+            return shot_p
+
+        async def window_size(self) -> tuple[int, int]:
+            return (414, 896)
+
+        async def source_xml(self) -> str:
+            if not self.on_video_tab:
+                return xml_all_tab_photos_only
+            if self.selected:
+                return xml_videos_tab.replace('x="244" y="135" width="25" height="25"', 'x="244" y="135" width="25" height="25" value="1"')
+            return xml_videos_tab
+
+        async def tap_norm(self, nx: float, ny: float, **kwargs) -> None:
+            self.taps.append((nx, ny))
+            if not self.on_video_tab and ny < 0.14:
+                self.on_video_tab = True
+            elif self.on_video_tab:
+                self.selected = True
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            self.swipes += 1
+
+    async def _fake_analyze(shot: bytes, xml: str = ""):
+        return ScreenPerception(scene="OTHER", blocks=[], full_text="全部 视频 照片 下一步")
+
+    monkeypatch.setattr(pub_mod, "analyze_screen", _fake_analyze)
+    p_drv = _PickerTabDriver()
+    init_layout = parse_picker_xml(xml_all_tab_photos_only, 414, 896)
+    assert init_layout is not None
+    await publish_manager._pick_visual_media_cells(
+        0,
+        p_drv,
+        vecs,
+        ScreenPerception(scene="OTHER", blocks=[], full_text="全部 视频 照片 下一步"),
+        init_layout,
+        picker_im,
+        media_kind="video",
+        expected_durations=durs,
+    )
+    # Switched straight to '视频' tab and selected the video with ZERO album swipes!
+    assert p_drv.on_video_tab is True
+    assert p_drv.selected is True
+    assert p_drv.swipes == 0
+
+
 

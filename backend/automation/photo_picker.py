@@ -9,8 +9,17 @@ from PIL import Image
 
 
 PICKER_TAB_NAMES = frozenset({"全部", "视频", "照片", "实况图", "全屏图"})
-_DURATION_RE = re.compile(r"^\d+:\d{2}$")
+_DURATION_RE = re.compile(r"(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s|$)")
 _NEXT_COUNT_RE = re.compile(r"下一步\s*\((\d+)\)")
+
+
+def _parse_duration_seconds(text: str) -> int | None:
+    m = _DURATION_RE.search(text or "")
+    if not m:
+        return None
+    if m.group(3) is not None:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    return int(m.group(1)) * 60 + int(m.group(2))
 
 
 @dataclass(slots=True)
@@ -27,6 +36,7 @@ class PickerCell:
     btn_visible: bool
     is_selected: bool
     is_video: bool
+    duration_sec: int | None = None
 
     @property
     def btn_cx(self) -> float:
@@ -101,16 +111,20 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
         w = _fattr(el, "width")
         h = _fattr(el, "height")
 
+        if etype in ("XCUIElementTypeButton", "XCUIElementTypeStaticText", "XCUIElementTypeCell"):
+            btn_name = name or label or val
+            if btn_name in PICKER_TAB_NAMES and w > 20 and h > 16 and y < win_h * 0.22:
+                tab_bottoms.append(y + h)
+                tab_sel = val == "1" or "Selected" in traits or _is_true(el.attrib.get("selected"))
+                if btn_name == "照片" and (photos_tab_center is None or etype == "XCUIElementTypeButton"):
+                    photos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
+                    photos_tab_selected = tab_sel
+                elif btn_name == "视频" and (videos_tab_center is None or etype == "XCUIElementTypeButton"):
+                    videos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
+                    videos_tab_selected = tab_sel
+
         if etype == "XCUIElementTypeButton":
             btn_name = name or label
-            if btn_name in PICKER_TAB_NAMES and w > 20 and h > 16:
-                tab_bottoms.append(y + h)
-                if btn_name == "照片":
-                    photos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
-                    photos_tab_selected = val == "1" or "Selected" in traits
-                elif btn_name == "视频":
-                    videos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
-                    videos_tab_selected = val == "1" or "Selected" in traits
             if btn_name == "下一步" and w > 40 and h > 20:
                 next_btn_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
                 next_btn_visible = vis
@@ -168,13 +182,21 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
 
         btn_el: ET.Element | None = None
         is_video = False
+        duration_sec: int | None = None
         for child in el.iter():
             ctype = child.attrib.get("type", "")
             if ctype == "XCUIElementTypeButton" and btn_el is None:
                 btn_el = child
-            elif ctype == "XCUIElementTypeStaticText":
-                txt = (child.attrib.get("name") or child.attrib.get("label") or child.attrib.get("value") or "").strip()
-                if txt and _DURATION_RE.match(txt):
+            for attr_k in ("name", "label", "value"):
+                txt = (child.attrib.get(attr_k) or "").strip()
+                if not txt:
+                    continue
+                parsed_dur = _parse_duration_seconds(txt)
+                if parsed_dur is not None:
+                    is_video = True
+                    if duration_sec is None:
+                        duration_sec = parsed_dur
+                elif "视频" in txt or "video" in txt.lower():
                     is_video = True
 
         if btn_el is not None:
@@ -214,6 +236,7 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
                 btn_visible=btn_vis,
                 is_selected=is_selected,
                 is_video=is_video,
+                duration_sec=duration_sec,
             )
         )
 
@@ -323,15 +346,32 @@ def _crop_cell_from_screenshot(
     return screen_img.crop((x1, y1, x2, y2))
 
 
+def _score_candidate_group(
+    vec_or_group: list[float] | list[list[float]], cvec: list[float]
+) -> tuple[float, float]:
+    """Score a cell vector against either a single target vector or a list of candidate video-frame vectors."""
+    if not vec_or_group:
+        return 0.0, 255.0
+    if isinstance(vec_or_group[0], list):
+        best_corr, best_mae = -1.0, 255.0
+        for sub in vec_or_group:  # type: ignore[union-attr]
+            corr, mae = score_thumb_vectors(sub, cvec)
+            if corr > best_corr or (abs(corr - best_corr) < 1e-6 and mae < best_mae):
+                best_corr, best_mae = corr, mae
+        return best_corr, best_mae
+    return score_thumb_vectors(vec_or_group, cvec)  # type: ignore[arg-type]
+
+
 def find_matching_cell(
-    target_vecs: list[list[float]],
+    target_vecs: list[list[float]] | list[list[float] | list[list[float]]],
     target_idx: int,
     layout: PickerLayout,
     screen_img: Image.Image,
     *,
-    min_corr: float = 0.84,
-    max_mae: float = 34.0,
+    min_corr: float | None = None,
+    max_mae: float | None = None,
     media_kind: str = "image",
+    expected_durations: list[float | None] | None = None,
 ) -> tuple[PickerCell | None, PickerCell | None, str | None, float]:
     """Find the best matching unselected photo/video cell for target_vecs[target_idx].
 
@@ -342,6 +382,13 @@ def find_matching_cell(
     cur_vec = target_vecs[target_idx]
     other_vecs = [v for k, v in enumerate(target_vecs) if k > target_idx]
     want_video = media_kind == "video"
+    eff_min_corr = (0.80 if want_video else 0.84) if min_corr is None else min_corr
+    eff_max_mae = (38.0 if want_video else 34.0) if max_mae is None else max_mae
+    exp_dur = (
+        expected_durations[target_idx]
+        if (expected_durations and target_idx < len(expected_durations))
+        else None
+    )
 
     for cell in layout.cells:
         if cell.is_selected:
@@ -350,6 +397,9 @@ def find_matching_cell(
             continue
         if want_video and not cell.is_video and not layout.videos_tab_selected:
             continue
+        if want_video and exp_dur is not None and cell.duration_sec is not None:
+            if abs(cell.duration_sec - exp_dur) > 2.5:
+                continue
         vis_ratio, status = cell_viewport_status(cell, layout)
         if vis_ratio < 0.72:
             continue
@@ -359,13 +409,13 @@ def find_matching_cell(
         # Only crop square cleanly if cell itself is close to full height; otherwise crop_square
         # on a heavily clipped cell would distort vertical alignment.
         cvec = compute_thumb_vector(crop, crop_square=False, mask_video_duration=want_video)
-        corr, mae = score_thumb_vectors(cur_vec, cvec)
-        if corr < min_corr or mae > max_mae:
+        corr, mae = _score_candidate_group(cur_vec, cvec)
+        if corr < eff_min_corr or mae > eff_max_mae:
             continue
 
         # Anti-steal guard: do not match a cell that strongly belongs to a subsequent image
         if other_vecs:
-            other_best = max(score_thumb_vectors(ov, cvec)[0] for ov in other_vecs)
+            other_best = max(_score_candidate_group(ov, cvec)[0] for ov in other_vecs)
             if other_best >= 0.90 and other_best > corr + 0.04:
                 continue
 
