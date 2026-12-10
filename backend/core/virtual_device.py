@@ -271,7 +271,7 @@ class VirtualDeviceSession:
                 self.unread_dm = 0
 
     async def swipe_norm(
-        self, fx: float, fy: float, tx: float, ty: float, duration_ms: int = 380, bezier: bool = True
+        self, fx: float, fy: float, tx: float, ty: float, duration_ms: int | float = 380, bezier: bool = True
     ) -> None:
         if self.scene == "XHS_CAPTCHA_BLOCK" and abs(tx - fx) > 0.2:
             self.scene = "XHS_MESSAGES_LIST"

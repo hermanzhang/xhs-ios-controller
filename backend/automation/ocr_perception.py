@@ -109,7 +109,7 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
             ch = float(cell.attrib.get("height", 0))
         except (TypeError, ValueError):
             continue
-        if ch < 70 or cy_top < 40 or cy_top >= app_h - 45:
+        if ch < max(60.0, app_h * 0.075) or cy_top < app_h * 0.04 or cy_top >= app_h * 0.95:
             continue
 
         statics: list[tuple[float, float, float, float, str, bool]] = []
@@ -129,24 +129,25 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
             if ew <= 0 or eh <= 0:
                 continue
 
+            is_img_btn = t == "XCUIElementTypeButton" and el.attrib.get("isImage") == "true"
             if t == "XCUIElementTypeStaticText":
                 txt = (el.attrib.get("value") or el.attrib.get("label") or el.attrib.get("name") or "").strip()
                 if txt:
                     statics.append((ex, ey, ew, eh, txt, vis))
-            elif t == "XCUIElementTypeButton":
+            elif t == "XCUIElementTypeButton" and not is_img_btn:
                 txt = (el.attrib.get("label") or el.attrib.get("name") or "").strip()
                 if not txt:
                     raw_v = (el.attrib.get("value") or "").strip()
                     if raw_v not in ("0", "1"):
                         txt = raw_v
-                if txt:
+                if txt and not txt.endswith("头像"):
                     statics.append((ex, ey, ew, eh, txt, vis))
             elif t == "XCUIElementTypeTextView":
                 txt = (el.attrib.get("value") or el.attrib.get("label") or "").replace("\ufffc", " ").strip()
                 txt = re.sub(r"\s+", " ", txt)
                 if txt:
                     textviews.append((ex, ey, ew, eh, txt))
-            elif t in ("XCUIElementTypeImage", "XCUIElementTypeOther") and vis:
+            elif (t in ("XCUIElementTypeImage", "XCUIElementTypeOther") or is_img_btn) and vis:
                 if (
                     ex >= 0.76 * app_w
                     and (0.05 * app_w <= ew <= 0.24 * app_w)
@@ -160,6 +161,7 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
         )
         if anchor is None:
             continue
+        anchor_x = anchor[0]
         anchor_y = anchor[1]
         anchor_cy = (anchor[1] + anchor[3] / 2.0) / app_h
         if not (0.08 <= anchor_cy <= 0.90):
@@ -174,9 +176,10 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
             (
                 s
                 for s in statics
-                if s[0] < 0.72 * app_w
+                if 0.10 * app_w <= s[0] < 0.72 * app_w
                 and cy_top <= s[1] < anchor_y - 2
                 and s[4].strip() not in badge_noise
+                and not s[4].strip().endswith("头像")
                 and "收到的评论" not in s[4]
             ),
             key=lambda s: s[0],
@@ -211,17 +214,26 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
             if len(textviews) > 1:
                 quoted_text = textviews[1][4]
         else:
-            body_lines = [
-                s[4]
+            body_items = [
+                s
                 for s in sorted(statics, key=lambda item: item[1])
-                if s[1] > anchor_y + 8
-                and (reply_el is None or s[1] < reply_el[1] - 8)
+                if s[1] > anchor_y + max(4.0, app_h * 0.005)
+                and (reply_el is None or s[1] < reply_el[1] - max(4.0, app_h * 0.005))
                 and s[0] < 0.75 * app_w
                 and s[4] not in ("回复", "赞")
                 and not _is_replied_cell_cue(s[4])
                 and not _NOTIF_META_RE.match(s[4].strip())
             ]
-            comment_text = " ".join(body_lines).strip()
+            # Separate indented quoted parent comment lines on Android ("回复了你的评论") from fan's own comment
+            primary_lines: list[str] = []
+            quote_lines: list[str] = []
+            for idx_b, item_b in enumerate(body_items):
+                if idx_b > 0 and (item_b[0] >= anchor_x + app_w * 0.025 or item_b[4].startswith(("原评论", "我的评论"))):
+                    quote_lines.append(item_b[4])
+                else:
+                    primary_lines.append(item_b[4])
+            comment_text = " ".join(primary_lines).strip()
+            quoted_text = " ".join(quote_lines).strip()
         if not comment_text:
             continue
 
@@ -364,13 +376,26 @@ def extract_profile_note_cards(image_bytes: bytes, source_xml: str) -> list[dict
     for cell in root.iter("XCUIElementTypeCell"):
         if cell.attrib.get("visible", "true") != "true":
             continue
+        try:
+            cy_top = float(cell.attrib.get("y", 0))
+            cw = float(cell.attrib.get("width", 0))
+            ch = float(cell.attrib.get("height", 0))
+        except (TypeError, ValueError):
+            continue
         lbl = (cell.attrib.get("label") or cell.attrib.get("name") or "").strip()
-        if lbl not in ("笔记", "视频") and "来自" not in lbl:
+        is_ios_note_cell = lbl in ("笔记", "视频") or "来自" in lbl
+        is_geo_note_cell = (0.34 * aw <= cw <= 0.58 * aw) and (ch >= 0.14 * ah) and (cy_top >= 0.22 * ah)
+        if not (is_ios_note_cell or is_geo_note_cell):
             continue
         imgs = [
-            ch
-            for ch in cell.iter("XCUIElementTypeImage")
-            if float(ch.attrib.get("width", 0) or 0) >= 120 and float(ch.attrib.get("height", 0) or 0) >= 120
+            ch_el
+            for ch_el in cell.iter()
+            if (
+                ch_el.tag == "XCUIElementTypeImage"
+                or (ch_el.tag == "XCUIElementTypeButton" and ch_el.attrib.get("isImage") == "true")
+            )
+            and float(ch_el.attrib.get("width", 0) or 0) >= max(100.0, aw * 0.28)
+            and float(ch_el.attrib.get("height", 0) or 0) >= max(100.0, ah * 0.10)
         ]
         if not imgs:
             continue
@@ -384,17 +409,27 @@ def extract_profile_note_cards(image_bytes: bytes, source_xml: str) -> list[dict
             continue
         img_bottom = iy + ih
         # Title sits just below the cover image inside the cell (above author/time row)
+        has_draft_cue = False
         title_candidates: list[tuple[float, str]] = []
-        for st in cell.iter("XCUIElementTypeStaticText"):
-            txt = (st.attrib.get("value") or st.attrib.get("label") or "").strip()
-            if not txt or txt in skip_texts or "草稿箱" in txt or txt.isdigit():
+        for st in cell.iter():
+            if st.tag != "XCUIElementTypeStaticText" and not (
+                st.tag == "XCUIElementTypeButton" and st.attrib.get("isText") == "true"
+            ):
+                continue
+            txt = (st.attrib.get("value") or st.attrib.get("label") or st.attrib.get("name") or "").strip()
+            if "草稿箱" in txt or txt == "草稿":
+                has_draft_cue = True
+                break
+            if not txt or txt in skip_texts or txt.isdigit():
                 continue
             try:
                 sy = float(st.attrib.get("y", 0))
             except (TypeError, ValueError):
                 continue
-            if sy >= img_bottom - 6:
+            if sy >= img_bottom - max(6.0, ah * 0.012):
                 title_candidates.append((sy, txt))
+        if has_draft_cue:
+            continue
         title_candidates.sort(key=lambda item: item[0])
         if not title_candidates:
             continue
@@ -554,17 +589,21 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         )
     )
 
-    if (
-        is_home_launcher_app_id(xml_app_name)
-        or is_home_launcher_app_id(xml_bundle_id)
-        or ({"App Store", "设置", "Safari 浏览器"} <= {b.text.strip() for b in blocks})
-    ):
+    ocr_text_set = {b.text.strip() for b in blocks}
+    is_desktop_ocr = (
+        {"App Store", "设置", "Safari 浏览器"} <= ocr_text_set
+        or {"设置", "相机", "相册"} <= ocr_text_set
+        or {"应用商店", "设置", "时钟"} <= ocr_text_set
+    )
+    if is_home_launcher_app_id(xml_app_name) or is_home_launcher_app_id(xml_bundle_id) or is_desktop_ocr:
         scene = "IOS_HOME"
     elif (
         'scene="XHS_COMMENT_NOTIFICATIONS"' in source_xml
         or (("收到的评论" in joined or "评论和" in joined or "评论了你的笔记" in joined) and "赞和收藏" not in joined)
     ):
         scene = "XHS_COMMENT_NOTIFICATIONS"
+    elif is_search_results:
+        scene = "XHS_SEARCH_RESULTS"
     elif (
         'scene="XHS_NOTE_DETAIL"' in source_xml
         or ("说点什么" in joined)
@@ -572,6 +611,7 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         or ("有话要说" in joined)
         or ("快来评论" in joined)
         or ("爱评论的人" in joined)
+        or ("善语结善缘" in joined)
         or ("相关搜索" in joined)
         or (
             ("评论区" in joined or bool(re.search(r"评论\s*\d+", joined)))
@@ -589,8 +629,6 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         or ("消息" in joined and "评论和" in joined and "评论了你的笔记" not in joined)
     ):
         scene = "XHS_MESSAGES_LIST"
-    elif is_search_results:
-        scene = "XHS_SEARCH_RESULTS"
     elif 'scene="XHS_CREATOR_PROFILE"' in source_xml or (
         "获赞与收藏" in joined and ("发私信" in joined or "TA的" in joined or ("粉丝" in joined and "编辑资料" not in joined and "我" not in joined))
     ):
@@ -997,20 +1035,34 @@ def extract_profile_account_name(blocks: list[OCRBlock], source_xml: str = "") -
 
 
 _REPLY_TARGET_PLACEHOLDER_RE = re.compile(
-    r"^\s*回复\s*(?:@([^\s:：][^:：]*)|([^\s:：][^:：]{0,40})\s*[:：])\s*$"
+    r"^\s*回复\s*(?:@([^\s:：][^:：]*)|([^\s:：][^:：]{0,40})\s*[:：]|([^\s@:：]{1,32}))\s*$"
 )
-_STATIC_INPUT_PLACEHOLDERS = ("回复 @", "回复@", "说点什么", "爱评论的人", "让大家听到你的声音", "发消息")
+_REPLY_TARGET_NON_USER = frozenset({"评论", "消息", "一下", "内容", "私信", "作者", "ta", "TA"})
+_STATIC_INPUT_PLACEHOLDERS = (
+    "回复 @",
+    "回复@",
+    "说点什么",
+    "爱评论的人",
+    "让大家听到你的声音",
+    "发消息",
+    "善语结善缘",
+    "友善评论",
+    "发条评论",
+)
 
 
 def extract_reply_target_placeholder(text: str) -> str:
-    """Return the recipient name when text is an XHS reply placeholder ('回复 @xxx' or '回复 xxx:')."""
+    """Return the recipient name when text is an XHS reply placeholder ('回复 @xxx', '回复 xxx:', or Android '回复 xxx')."""
     clean = (text or "").strip()
     if not clean:
         return ""
     m = _REPLY_TARGET_PLACEHOLDER_RE.match(clean)
     if not m:
         return ""
-    return (m.group(1) or m.group(2) or "").strip()
+    candidate = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    if candidate in _REPLY_TARGET_NON_USER:
+        return ""
+    return candidate
 
 
 def _is_input_placeholder(text: str) -> bool:
@@ -1069,6 +1121,8 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
 
     kbd_top: float | None = result["keyboard_top"]
     max_input_cy = kbd_top if kbd_top is not None else 0.96
+    app_el = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
+    is_android_xml = bool(app_el is not None and (app_el.attrib.get("bundleId") == "com.xingin.xhs" or app_w >= 700))
 
     for el in root.iter():
         if el in keyboard_nodes or el.attrib.get("visible", "true") != "true":
@@ -1116,15 +1170,20 @@ def parse_xml_reply_ui(source_xml: str) -> dict[str, Any]:
                 or el.attrib.get("accessibilityIdentifier")
                 or ""
             ).strip()
+            aid_low = (el.attrib.get("accessibilityIdentifier") or "").strip().lower()
             # Match "发送" or accessibility id variants like "send", "SendButton"
-            is_send = "发送" in btn_text or btn_text.lower() in ("send", "sendbutton", "send_btn")
-            # Lower threshold to 0.60: XHS note-detail reply bar places the send pill at cx≈0.63–0.68
+            is_send = (
+                "发送" in btn_text
+                or btn_text.lower() in ("send", "sendbutton", "send_btn")
+                or aid_low in ("send", "sendbutton", "send_btn", "tv_send", "btn_send")
+            )
+            # On Android FastInputIME (0px height), the bottom reply send button sits at cy~0.85-0.96
             if is_send and cx >= 0.60:
-                max_cy = kbd_top if kbd_top is not None else 0.78
+                max_cy = kbd_top if kbd_top is not None else (0.97 if is_android_xml else 0.78)
                 if 0.30 <= cy < max_cy:
                     result["send_btn"] = (cx, cy)
             elif cy < 0.14 and cx < 0.22:
-                low_name = btn_text.lower()
+                low_name = f"{btn_text.lower()} {aid_low}"
                 if any(k in low_name for k in ("navi back", "back", "返回", "<", "〈")):
                     result["back_btn"] = (cx, cy)
 
@@ -1139,7 +1198,7 @@ def parse_xml_tab_bar(source_xml: str) -> dict[str, tuple[float, float]]:
         return tabs
     root, app_w, app_h = parsed
 
-    known = ("首页", "市集", "发布标签", "消息", "我")
+    known = ("首页", "市集", "购物", "发布标签", "发布", "消息", "我")
     for tabbar in root.iter("XCUIElementTypeTabBar"):
         if tabbar.attrib.get("visible", "true") != "true":
             continue
@@ -1147,7 +1206,7 @@ def parse_xml_tab_bar(source_xml: str) -> dict[str, tuple[float, float]]:
             if el.attrib.get("visible", "true") != "true":
                 continue
             box = _el_norm_box(el, app_w, app_h)
-            if not box or box[1] < 0.85:
+            if not box or box[1] < 0.80:
                 continue
             name = (el.attrib.get("name") or "").strip()
             label = (el.attrib.get("label") or "").strip()
@@ -1270,9 +1329,9 @@ def find_xml_editor_body_xy(source_xml: str) -> tuple[float, float] | None:
             continue
         cx, _, top_y, bot_y = box
         name = (el.attrib.get("name") or el.attrib.get("label") or "").strip()
-        px_h = (bot_y - top_y) * app_h
-        if px_h >= 75 and 0.22 <= top_y <= 0.48 and ("正文" in name or px_h >= 120):
-            safe_cy = min(bot_y - 0.03, top_y + min((bot_y - top_y) * 0.40, 80.0 / app_h))
+        nh = bot_y - top_y
+        if nh >= 0.06 and 0.20 <= top_y <= 0.50 and ("正文" in name or nh >= 0.11):
+            safe_cy = min(bot_y - 0.03, top_y + min(nh * 0.40, 0.09))
             return (max(0.25, min(0.65, cx)), safe_cy)
     return None
 
@@ -1360,9 +1419,11 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
         txt = _el_primary_text(el)
         low = txt.lower()
         name_low = (el.attrib.get("name") or "").strip().lower()
+        aid_low = (el.attrib.get("accessibilityIdentifier") or "").strip().lower()
         is_selected = (
             el.attrib.get("selected", "false") == "true"
-            or el.attrib.get("value") == "1"
+            or "Selected" in (el.attrib.get("traits") or "")
+            or (el.tag in ("XCUIElementTypeSwitch", "XCUIElementTypeButton") and el.attrib.get("value") == "1")
         )
 
         # 1. Popup / Alert / Dialog dismiss buttons
@@ -1372,11 +1433,12 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
                 in_alert and low in {"取消", "cancel", "好", "ok", "允许"}
             )
             is_modal_close_icon = (
-                el.tag == "XCUIElementTypeButton"
+                in_alert
+                and el.tag == "XCUIElementTypeButton"
                 and (0.14 <= cy <= 0.86)
                 and nw <= 0.14
                 and nh <= 0.08
-                and any(k in name_low for k in ("close", "dismiss", "popup_close", "dialog_close", "关闭"))
+                and any(k in f"{name_low} {aid_low}" for k in ("close", "dismiss", "popup_close", "dialog_close", "关闭"))
             )
             if (is_dismiss_label or is_modal_close_icon) and result["popup_dismiss_btn"] is None:
                 # Never confuse top search bar '取消' with a popup dismiss
@@ -1385,13 +1447,12 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
 
         # 2. Top-left back button & top-right search magnifying glass
         if el.tag == "XCUIElementTypeButton" and cy <= 0.14:
+            id_text = f"{low} {name_low} {aid_low}"
             if cx <= 0.22 and result["back_btn"] is None:
-                if any(k in low for k in ("navi back", "back", "返回", "<", "〈")) or any(
-                    k in name_low for k in ("navi back", "back", "返回")
-                ):
+                if any(k in id_text for k in ("navi back", "back", "返回", "<", "〈")):
                     result["back_btn"] = (cx, cy)
             elif cx >= 0.80 and result["search_btn"] is None:
-                if "搜索" in txt or "search" in low or "search" in name_low:
+                if "搜索" in txt or "search" in id_text:
                     result["search_btn"] = (cx, cy)
 
         # 3. Top primary channels ('关注' / '发现' / '附近')
@@ -1402,7 +1463,7 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
         # 4. Discover/Search horizontal category/tab strip (0.09 <= cy <= 0.23)
         if 0.09 <= cy <= 0.23 and el.tag in ("XCUIElementTypeButton", "XCUIElementTypeStaticText", "XCUIElementTypeCell"):
             if cx >= 0.86 and nw <= 0.14 and result["category_expand_btn"] is None:
-                if any(k in low or k in name_low for k in ("频道", "展开", "更多", "all_channel", "channel_more", "arrow")):
+                if any(k in f"{low} {name_low} {aid_low}" for k in ("频道", "展开", "更多", "all_channel", "channel_more", "arrow")):
                     result["category_expand_btn"] = (cx, cy)
             elif 1 <= len(txt) <= 8 and txt not in ("关注", "发现", "附近", "搜索", "取消") and txt not in seen_chips:
                 if not _XML_CARD_NUM_RE.match(txt):
@@ -1417,7 +1478,9 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
             for child in el.iter():
                 if child.attrib.get("visible", "true") != "true":
                     continue
-                if child.tag in ("XCUIElementTypeStaticText", "XCUIElementTypeTextView"):
+                if child.tag in ("XCUIElementTypeStaticText", "XCUIElementTypeTextView") or (
+                    child.tag == "XCUIElementTypeButton" and child.attrib.get("isText") == "true"
+                ):
                     ct = _el_primary_text(child)
                     if ct:
                         texts.append(ct)

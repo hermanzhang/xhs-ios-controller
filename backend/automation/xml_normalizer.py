@@ -5,7 +5,17 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
-_TAB_BAR_CUES = frozenset({"首页", "市集", "消息", "我", "发布"})
+_TAB_BAR_CUES = frozenset({"首页", "市集", "购物", "消息", "我", "发布"})
+_LAYOUT_BUTTON_CLASSES = frozenset({"linearlayout", "framelayout", "relativelayout", "constraintlayout"})
+_ALERT_ID_CUES = (
+    "parentpanel",
+    "dialog_root",
+    "dialog_container",
+    "modal_container",
+    "design_bottom_sheet",
+    "custompanel",
+    "buttonpanel",
+)
 
 
 @dataclass
@@ -54,6 +64,26 @@ def _android_res_tail(res_id: str) -> str:
     return clean
 
 
+def _has_nested_scroll_container(node: ET.Element) -> bool:
+    for ch in node.iter("node"):
+        if ch is node:
+            continue
+        low = (ch.attrib.get("class") or "").lower()
+        if any(k in low for k in ("recyclerview", "viewpager", "listview", "gridview", "scrollview")):
+            return True
+    return False
+
+
+def _first_child_label(node: ET.Element) -> str:
+    for ch in node.iter("node"):
+        if ch is node:
+            continue
+        t = (ch.attrib.get("text") or ch.attrib.get("content-desc") or "").strip()
+        if t:
+            return t
+    return ""
+
+
 def _map_android_class_to_xcui(
     cls: str,
     *,
@@ -70,35 +100,98 @@ def _map_android_class_to_xcui(
     parent_is_collection: bool,
     is_tabbar_container: bool,
     is_alert_container: bool,
-) -> str:
+    node: ET.Element,
+) -> tuple[str, bool, bool]:
+    """Return (xcui_tag, is_text_widget, is_image_widget)."""
     low_cls = (cls or "").lower()
+    simple_cls = low_cls.rsplit(".", 1)[-1] if low_cls else ""
     low_id = res_tail.lower()
     cy = (y + h / 2.0) / max(1, app_h)
 
     if is_alert_container:
-        return "XCUIElementTypeAlert"
+        return "XCUIElementTypeAlert", False, False
     if is_tabbar_container:
-        return "XCUIElementTypeTabBar"
+        return "XCUIElementTypeTabBar", False, False
 
-    if any(k in low_cls for k in ("recyclerview", "gridview", "listview", "abslistview")):
-        return "XCUIElementTypeCollectionView"
-    if parent_is_collection and w >= 60 and h >= 60:
-        return "XCUIElementTypeCell"
-    if "edittext" in low_cls or "autocompletetextview" in low_cls:
+    if "viewpager" not in low_cls and any(
+        k in simple_cls for k in ("recyclerview", "gridview", "listview", "abslistview")
+    ):
+        return "XCUIElementTypeCollectionView", False, False
+    if parent_is_collection and w >= max(48, int(app_w * 0.14)) and h >= max(48, int(app_h * 0.04)):
+        return "XCUIElementTypeCell", False, False
+    if "edittext" in simple_cls or "autocompletetextview" in simple_cls:
         if cy <= 0.22 and (any(k in low_id for k in ("search", "query", "keyword")) or "搜" in text or "搜" in desc):
-            return "XCUIElementTypeSearchField"
-        if h >= max(75, int(app_h * 0.085)):
-            return "XCUIElementTypeTextView"
-        return "XCUIElementTypeTextField"
-    if any(k in low_cls for k in ("switch", "checkbox", "togglebutton", "radiobutton")):
-        return "XCUIElementTypeSwitch"
-    if "button" in low_cls or (clickable and any(k in low_cls for k in ("textview", "imageview", "view"))):
-        return "XCUIElementTypeButton"
-    if "textview" in low_cls:
-        return "XCUIElementTypeStaticText"
-    if "imageview" in low_cls:
-        return "XCUIElementTypeImage"
-    return "XCUIElementTypeOther"
+            return "XCUIElementTypeSearchField", True, False
+        if "正文" in (text + desc + low_id) or h >= max(64, int(app_h * 0.06)):
+            return "XCUIElementTypeTextView", True, False
+        return "XCUIElementTypeTextField", True, False
+    if any(k in simple_cls for k in ("switch", "checkbox", "togglebutton", "radiobutton")):
+        return "XCUIElementTypeSwitch", False, False
+    if simple_cls.endswith("button"):
+        return "XCUIElementTypeButton", True, "image" in simple_cls
+    if "textview" in simple_cls:
+        return ("XCUIElementTypeButton" if clickable else "XCUIElementTypeStaticText"), True, False
+    if "imageview" in simple_cls:
+        return ("XCUIElementTypeButton" if clickable else "XCUIElementTypeImage"), False, True
+    if simple_cls == "view" and clickable and w <= int(app_w * 0.80) and h <= int(app_h * 0.14):
+        return "XCUIElementTypeButton", False, False
+    if (
+        simple_cls in _LAYOUT_BUTTON_CLASSES
+        and clickable
+        and w <= int(app_w * 0.90)
+        and h <= int(app_h * 0.14)
+        and not _has_nested_scroll_container(node)
+    ):
+        return "XCUIElementTypeButton", False, False
+    return "XCUIElementTypeOther", False, False
+
+
+def _infer_android_screen_size(
+    src_root: ET.Element,
+    fallback_w: float,
+    fallback_h: float,
+) -> tuple[int, int]:
+    """
+    Determine authoritative Android viewport dimensions without letting off-screen ViewPager2
+    children inflate width or dialogs/IME shrink height.
+    """
+    # 1. Explicit authoritative screen_w / screen_h embedded by AndroidDriver.source_xml()
+    try:
+        attr_w = int(float(src_root.attrib.get("screen_w", "0") or 0))
+        attr_h = int(float(src_root.attrib.get("screen_h", "0") or 0))
+        if attr_w > 0 and attr_h > 0:
+            return attr_w, attr_h
+    except ValueError:
+        pass
+
+    # 2. Caller-provided window_size() fallback (e.g. parse_picker_xml / find_xml_action_button)
+    if fallback_w > 0 and fallback_h > 0:
+        return int(round(fallback_w)), int(round(fallback_h))
+
+    # 3. Infer from top-level root nodes near (0, 0) (avoiding off-screen ViewPager2 children at x >= app_w)
+    root_w = 0
+    root_h = 0
+    for ch in src_root:
+        if ch.tag != "node":
+            continue
+        b = _parse_bounds(ch.attrib.get("bounds", ""))
+        if b and b[0] <= 12 and b[1] <= 12:
+            root_w = max(root_w, b[0] + b[2])
+            root_h = max(root_h, b[1] + b[3])
+    if root_w >= 320 and root_h >= 480:
+        return root_w, root_h
+
+    # 4. Last resort: bounded scan of visible nodes starting inside positive quadrant
+    max_r = 0
+    max_b = 0
+    for el in src_root.iter("node"):
+        if el.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        b = _parse_bounds(el.attrib.get("bounds", ""))
+        if b and b[0] >= 0 and b[1] >= 0:
+            max_r = max(max_r, b[0] + b[2])
+            max_b = max(max_b, b[1] + b[3])
+    return (max_r if max_r >= 320 else 1080), (max_b if max_b >= 480 else 2400)
 
 
 def android_hierarchy_to_wda_xml(
@@ -118,21 +211,23 @@ def android_hierarchy_to_wda_xml(
     except ET.ParseError:
         return raw_xml
 
-    max_r = int(fallback_w) if fallback_w > 0 else 0
-    max_b = int(fallback_h) if fallback_h > 0 else 0
+    app_w, app_h = _infer_android_screen_size(src_root, fallback_w, fallback_h)
+
     pkg_counts: dict[str, int] = {}
+    all_pkg_counts: dict[str, int] = {}
     for el in src_root.iter("node"):
-        b = _parse_bounds(el.attrib.get("bounds", ""))
-        if b:
-            max_r = max(max_r, b[0] + b[2])
-            max_b = max(max_b, b[1] + b[3])
         pkg = (el.attrib.get("package") or "").strip()
-        if pkg and pkg != "com.android.systemui":
+        if not pkg:
+            continue
+        all_pkg_counts[pkg] = all_pkg_counts.get(pkg, 0) + 1
+        if pkg != "com.android.systemui":
             pkg_counts[pkg] = pkg_counts.get(pkg, 0) + 1
 
-    app_w = max(max_r, 1080)
-    app_h = max(max_b, 1920)
-    primary_pkg = max(pkg_counts.items(), key=lambda kv: kv[1])[0] if pkg_counts else ""
+    primary_pkg = (
+        max(pkg_counts.items(), key=lambda kv: kv[1])[0]
+        if pkg_counts
+        else (max(all_pkg_counts.items(), key=lambda kv: kv[1])[0] if all_pkg_counts else "")
+    )
     app_name = "小红书" if primary_pkg == "com.xingin.xhs" else (primary_pkg or "AndroidApp")
 
     out_app = ET.Element(
@@ -150,17 +245,29 @@ def android_hierarchy_to_wda_xml(
         },
     )
 
-    def _convert(node: ET.Element, parent_out: ET.Element, *, parent_is_collection: bool = False) -> None:
+    def _convert(
+        node: ET.Element,
+        parent_out: ET.Element,
+        *,
+        parent_is_collection: bool = False,
+        parent_visible: bool = True,
+    ) -> None:
         b = _parse_bounds(node.attrib.get("bounds", ""))
         if not b:
             for ch in node:
                 if ch.tag == "node":
-                    _convert(ch, parent_out, parent_is_collection=parent_is_collection)
+                    _convert(
+                        ch,
+                        parent_out,
+                        parent_is_collection=parent_is_collection,
+                        parent_visible=parent_visible,
+                    )
             return
         x, y, w, h = b
         cls = (node.attrib.get("class") or "").strip()
         text = (node.attrib.get("text") or "").strip()
         desc = (node.attrib.get("content-desc") or "").strip()
+        hint = (node.attrib.get("hint") or "").strip()
         res_id = (node.attrib.get("resource-id") or "").strip()
         res_tail = _android_res_tail(res_id)
         enabled = node.attrib.get("enabled", "true").lower() == "true"
@@ -168,9 +275,13 @@ def android_hierarchy_to_wda_xml(
         checked = node.attrib.get("checked", "false").lower() == "true"
         clickable = node.attrib.get("clickable", "false").lower() == "true"
 
-        # Detect bottom tab bar container (holds 首页 / 消息 / 我 near bottom edge)
+        vis_attr = node.attrib.get("visible-to-user", "true").lower() != "false"
+        in_viewport = (x + w > 0) and (y + h > 0) and (x < app_w) and (y < app_h)
+        is_visible = parent_visible and vis_attr and in_viewport
+
+        # Detect bottom tab bar container (supports 3-button nav bars starting around y=0.80)
         is_tabbar = False
-        if y >= int(app_h * 0.84) and w >= int(app_w * 0.70):
+        if is_visible and y >= int(app_h * 0.80) and w >= int(app_w * 0.70):
             desc_texts = {
                 (c.attrib.get("text") or c.attrib.get("content-desc") or "").strip()
                 for c in node.iter("node")
@@ -178,11 +289,11 @@ def android_hierarchy_to_wda_xml(
             if len(desc_texts & _TAB_BAR_CUES) >= 2:
                 is_tabbar = True
 
-        # Detect Android AlertDialog / Dialog container
+        # Detect Android AlertDialog / BottomSheet container (excluding leaf alertTitle)
         low_id = res_tail.lower()
-        is_alert = any(k in low_id for k in ("alerttitle", "parentpanel", "dialog_root", "modal_container"))
+        is_alert = any(k in low_id for k in _ALERT_ID_CUES)
 
-        tag = _map_android_class_to_xcui(
+        tag, is_text_widget, is_image_widget = _map_android_class_to_xcui(
             cls,
             x=x,
             y=y,
@@ -197,13 +308,19 @@ def android_hierarchy_to_wda_xml(
             parent_is_collection=parent_is_collection,
             is_tabbar_container=is_tabbar,
             is_alert_container=is_alert,
+            node=node,
         )
 
-        # Pick canonical name / label / value attributes expected by downstream parsers
+        # Lift child label onto clickable layout-wrapper buttons when container has no own text/desc
+        lifted_text = ""
+        if tag == "XCUIElementTypeButton" and not text and not desc and not is_image_widget:
+            lifted_text = _first_child_label(node)
+
+        # NEVER fall back `name` to obfuscated `res_tail` (keeps ProGuard/avatar IDs strictly in accessibilityIdentifier)
         is_on = selected or checked
-        name_val = text or desc or res_tail
-        label_val = desc or text
-        val_attr = "1" if (tag in ("XCUIElementTypeSwitch", "XCUIElementTypeButton") and is_on) else text
+        name_val = text or desc or lifted_text
+        label_val = desc or text or lifted_text
+        val_attr = ("1" if is_on else "0") if tag == "XCUIElementTypeSwitch" else (text or lifted_text)
 
         attrs = {
             "type": tag,
@@ -215,22 +332,34 @@ def android_hierarchy_to_wda_xml(
             "y": str(y),
             "width": str(w),
             "height": str(h),
-            "visible": "true",
-            "accessible": "true" if (clickable or bool(text) or bool(desc)) else "false",
+            "visible": "true" if is_visible else "false",
+            "accessible": "true" if (clickable or bool(name_val) or bool(label_val)) else "false",
             "enabled": "true" if enabled else "false",
             "selected": "true" if is_on else "false",
             "traits": "Selected" if is_on else "",
             "index": node.attrib.get("index", "0"),
         }
+        if hint:
+            attrs["placeholderValue"] = hint
+        if is_text_widget:
+            attrs["isText"] = "true"
+        if is_image_widget:
+            attrs["isImage"] = "true"
+
         el_out = ET.SubElement(parent_out, tag, attrs)
         next_parent_is_col = tag == "XCUIElementTypeCollectionView"
         for ch in node:
             if ch.tag == "node":
-                _convert(ch, el_out, parent_is_collection=next_parent_is_col)
+                _convert(
+                    ch,
+                    el_out,
+                    parent_is_collection=next_parent_is_col,
+                    parent_visible=is_visible,
+                )
 
     for child in src_root:
         if child.tag == "node":
-            _convert(child, out_app, parent_is_collection=False)
+            _convert(child, out_app, parent_is_collection=False, parent_visible=True)
 
     return ET.tostring(out_app, encoding="unicode")
 
@@ -249,9 +378,14 @@ def normalize_ui_xml(
     return raw_xml
 
 
-def parse_unified_ui_nodes(raw_xml: str) -> list[UINode]:
+def parse_unified_ui_nodes(
+    raw_xml: str,
+    *,
+    fallback_w: float = 0.0,
+    fallback_h: float = 0.0,
+) -> list[UINode]:
     """Parse either iOS WDA XML or Android UIAutomator XML into flat normalized UINode list (0..1 coords)."""
-    norm = normalize_ui_xml(raw_xml)
+    norm = normalize_ui_xml(raw_xml, fallback_w=fallback_w, fallback_h=fallback_h)
     if not norm:
         return []
     try:
@@ -287,7 +421,7 @@ def parse_unified_ui_nodes(raw_xml: str) -> list[UINode]:
                 visible=el.attrib.get("visible", "true") == "true",
                 enabled=el.attrib.get("enabled", "true") == "true",
                 selected=el.attrib.get("selected", "false") == "true" or "Selected" in (el.attrib.get("traits") or ""),
-                checked=el.attrib.get("value") == "1",
+                checked=(el.tag == "XCUIElementTypeSwitch" and el.attrib.get("value") == "1"),
                 clickable=el.tag in ("XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeSwitch"),
             )
         )

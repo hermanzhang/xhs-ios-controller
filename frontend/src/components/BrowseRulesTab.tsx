@@ -261,9 +261,11 @@ export const BrowseRulesTab: React.FC<Props> = ({ devices, notify, onChanged }) 
               onChange={(e) => setTargetUdid(e.target.value)}
               style={{ minBlockSize: '36px', borderRadius: '8px', border: '1px solid var(--border)', paddingInline: '0.55rem', background: 'var(--bg-page)', color: 'var(--text-main)' }}
             >
-              <option value="">全部在线 WDA 就绪设备</option>
+              <option value="">全部在线就绪设备 (iOS / Android)</option>
               {devices.map((d) => (
-                <option key={d.udid} value={d.udid}>{d.alias || d.name}</option>
+                <option key={d.udid} value={d.udid}>
+                  [{d.platform === 'android' ? 'Android' : 'iOS'}] {d.alias || d.name}
+                </option>
               ))}
             </select>
             <button type="button" className="btn btn-sm" onClick={() => void Promise.all([loadRules(), loadRuntimeState()])}>

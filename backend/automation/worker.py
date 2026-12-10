@@ -51,8 +51,9 @@ from backend.automation.reply_engine import (
     records_refer_same_comment,
     reply_matches_self_text,
 )
+from backend.automation.xml_normalizer import is_android_hierarchy_xml
 from backend.config import SCREENSHOT_DIR
-from backend.core.mobile_driver import driver_xhs_app_id
+from backend.core.mobile_driver import driver_xhs_app_id, is_android_driver
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import format_exc_reason
@@ -167,7 +168,8 @@ def _find_send_button(blocks: list[OCRBlock], source_xml: str = "") -> OCRBlock 
     """Locate Xiaohongshu's send pill strictly above the open keyboard (excluding the iOS keyboard Return key)."""
     xml_ui = parse_xml_reply_ui(source_xml)
     kbd_top = xml_ui.get("keyboard_top")
-    max_cy = float(kbd_top) if kbd_top is not None else 0.78
+    is_and = bool(source_xml and (is_android_hierarchy_xml(source_xml) or "com.xingin.xhs" in source_xml))
+    max_cy = float(kbd_top) if kbd_top is not None else (0.97 if is_and else 0.78)
     above_kbd = [b for b in blocks if 0.35 <= b.cy < max_cy and b.cx >= 0.70 and "发送" in b.text]
     if above_kbd:
         return above_kbd[0]
@@ -216,7 +218,8 @@ def _reply_text_entered(reply_text: str, blocks: list[OCRBlock], source_xml: str
     if input_box is None and kbd_top is None and send_btn is None:
         return False
 
-    max_cy = float(kbd_top) if kbd_top is not None else 0.78
+    is_and = bool(source_xml and (is_android_hierarchy_xml(source_xml) or "com.xingin.xhs" in source_xml))
+    max_cy = float(kbd_top) if kbd_top is not None else (0.97 if is_and else 0.78)
     if input_box is not None and input_box[1] >= 0.25:
         val = (input_box[2] or "").strip()
         if val:
@@ -1406,15 +1409,22 @@ class DeviceWorker:
             if perc.is_risk_blocked:
                 return False, perc.risk_reason, shot
             xml_ui = parse_xml_reply_ui(xml)
+            is_and_drv = is_android_driver(driver)
             has_send = _find_send_button_xy(perc.blocks, xml) is not None
             has_kbd = xml_ui.get("keyboard_top") is not None
             input_box = xml_ui.get("input_box")
+            ocr_max_cy = 0.96 if is_and_drv else 0.78
             has_ocr_box = any(
-                0.34 <= b.cy <= 0.78
-                and (bool(extract_reply_target_placeholder(b.text)) or "说点什么" in b.text or "发送" in b.text)
+                0.34 <= b.cy <= ocr_max_cy
+                and (
+                    bool(extract_reply_target_placeholder(b.text))
+                    or "说点什么" in b.text
+                    or "善语结善缘" in b.text
+                    or "发送" in b.text
+                )
                 for b in perc.blocks
             )
-            if has_kbd or has_send or has_ocr_box:
+            if has_kbd or has_send or has_ocr_box or (is_and_drv and input_box is not None):
                 input_ready = True
                 break
             if attempt == 0 and input_box is not None and input_box[1] >= 0.30:
@@ -1510,7 +1520,7 @@ class DeviceWorker:
         # reply-box band.  This covers XHS note-detail view where the send pill sits at ~cx=0.63–0.68.
         if send_xy is None:
             xml_kbd = parse_xml_reply_ui(send_xml).get("keyboard_top")
-            max_cy = float(xml_kbd) if xml_kbd is not None else 0.78
+            max_cy = float(xml_kbd) if xml_kbd is not None else (0.97 if is_android_driver(driver) else 0.78)
             wide_send = [b for b in send_perc.blocks if 0.35 <= b.cy < max_cy and b.cx >= 0.60 and "发送" in b.text]
             if wide_send:
                 send_xy = (wide_send[0].cx, wide_send[0].cy)
@@ -1532,9 +1542,13 @@ class DeviceWorker:
 
         still_send = _find_send_button_xy(perc_after.blocks, xml_after)
         xml_after_ui = parse_xml_reply_ui(xml_after)
+        is_and_post = is_android_driver(driver)
         still_typing = (
             still_send is not None
-            or (xml_after_ui.get("keyboard_top") is not None and _reply_text_entered(reply_text, perc_after.blocks, xml_after))
+            or (
+                (xml_after_ui.get("keyboard_top") is not None or (is_and_post and xml_after_ui.get("input_box") is not None))
+                and _reply_text_entered(reply_text, perc_after.blocks, xml_after)
+            )
         )
         if still_typing:
             retry_xy = still_send or send_xy
@@ -1549,7 +1563,8 @@ class DeviceWorker:
             still_send2 = _find_send_button_xy(perc_after2.blocks, xml_after2)
             xml_after2_ui = parse_xml_reply_ui(xml_after2)
             if still_send2 is not None or (
-                xml_after2_ui.get("keyboard_top") is not None and _reply_text_entered(reply_text, perc_after2.blocks, xml_after2)
+                (xml_after2_ui.get("keyboard_top") is not None or (is_and_post and xml_after2_ui.get("input_box") is not None))
+                and _reply_text_entered(reply_text, perc_after2.blocks, xml_after2)
             ):
                 return False, "点击发送后输入框仍未收起，未能确认发出", shot_after2
 
@@ -2351,7 +2366,7 @@ class DeviceWorker:
             return False
 
         # Autonomous navigation from any other screen (首页发现 / 个人主页 / 搜索 / 子页面 / 桌面) toward 收到的评论和@
-        await self._navigate_toward_inbox(driver, scene, blocks, for_sync=False)
+        await self._navigate_toward_inbox(driver, scene, blocks, for_sync=False, source_xml=source_xml)
         return False
 
     async def _set_runtime_replying(self, user_name: str) -> None:

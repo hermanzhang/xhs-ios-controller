@@ -126,19 +126,40 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
     onRefresh();
   };
 
-  const handlePointerDownScreen = (e: React.PointerEvent<HTMLImageElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    dragStartRef.current = {
-      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+  const getRenderedImageNormPoint = (
+    img: HTMLImageElement,
+    clientX: number,
+    clientY: number,
+  ): { x: number; y: number } => {
+    const rect = img.getBoundingClientRect();
+    const nw = img.naturalWidth || rect.width;
+    const nh = img.naturalHeight || rect.height;
+    const boxRatio = rect.width / Math.max(1, rect.height);
+    const imgRatio = nw / Math.max(1, nh);
+    let drawW = rect.width;
+    let drawH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (imgRatio > boxRatio) {
+      drawH = rect.width / imgRatio;
+      offsetY = (rect.height - drawH) / 2;
+    } else {
+      drawW = rect.height * imgRatio;
+      offsetX = (rect.width - drawW) / 2;
+    }
+    return {
+      x: Math.max(0, Math.min(1, (clientX - rect.left - offsetX) / Math.max(1, drawW))),
+      y: Math.max(0, Math.min(1, (clientY - rect.top - offsetY) / Math.max(1, drawH))),
     };
+  };
+
+  const handlePointerDownScreen = (e: React.PointerEvent<HTMLImageElement>) => {
+    dragStartRef.current = getRenderedImageNormPoint(e.currentTarget, e.clientX, e.clientY);
   };
 
   const handlePointerUpScreen = async (e: React.PointerEvent<HTMLImageElement>) => {
     if (!currentModalDevice || !dragStartRef.current) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const endX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const endY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const { x: endX, y: endY } = getRenderedImageNormPoint(e.currentTarget, e.clientX, e.clientY);
     const start = dragStartRef.current;
     dragStartRef.current = null;
 
@@ -624,11 +645,20 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
 
                 <div
                   className="device-screen-box"
-                  onClick={() => dev.status !== 'offline' && setActiveDevice(dev)}
-                  title="点击放大并鼠标直接操作此手机"
+                  onClick={() => dev.status !== 'offline' && dev.wda_ready && setActiveDevice(dev)}
+                  title={dev.wda_ready ? '点击放大并鼠标直接操作此手机' : '请先连接设备控制通道'}
                 >
                   {dev.status !== 'offline' && dev.wda_ready ? (
-                    <img src={`/api/devices/${dev.udid}/stream.mjpeg?fps=6`} alt={`${dev.alias} 实时画面`} />
+                    currentModalDevice ? (
+                      <div style={{ color: '#9ba3b8', display: 'grid', placeItems: 'center', height: '100%', fontSize: '0.78rem' }}>
+                        放大控屏中（已暂停缩略流）
+                      </div>
+                    ) : (
+                      <img
+                        src={`/api/devices/${dev.udid}/stream.mjpeg?fps=${isAndroid ? 3 : 6}`}
+                        alt={`${dev.alias} 实时画面`}
+                      />
+                    )
                   ) : (
                     <div style={{ color: '#9ba3b8', display: 'grid', placeItems: 'center', height: '100%', padding: '1rem', textAlign: 'center', fontSize: '0.8rem' }}>
                       {dev.status === 'offline'
@@ -719,7 +749,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={dev.status === 'offline'}
+                      disabled={dev.status === 'offline' || !dev.wda_ready}
                       onClick={() => setActiveDevice(dev)}
                     >
                       <Maximize2 size={13} /> 放大控屏
@@ -764,7 +794,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                 }}
               >
                 <img
-                  src={`/api/devices/${currentModalDevice.udid}/stream.mjpeg?fps=20`}
+                  src={`/api/devices/${currentModalDevice.udid}/stream.mjpeg?fps=${currentModalDevice.platform === 'android' ? 6 : 20}`}
                   alt="单机高清控制画面"
                   style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', cursor: 'crosshair', userSelect: 'none' }}
                   draggable={false}
@@ -828,6 +858,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
+                    disabled={currentModalDevice.status === 'offline' || !currentModalDevice.wda_ready}
                     onClick={async () => {
                       await apiFetch(`/api/devices/${currentModalDevice.udid}/worker/start`, { method: 'POST' });
                       onRefresh();

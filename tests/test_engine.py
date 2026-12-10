@@ -5913,10 +5913,16 @@ async def test_android_driver_dual_stack_discovery_media_push_and_rhythm(isolate
     swipe_cmd = next(c for c in adb_calls if c[:3] == ["shell", "input", "swipe"])
     assert swipe_cmd[-1] == "400"
 
-    # Video media push triggers mkdir + push + MEDIA_SCANNER_SCAN_FILE + MediaStore scan_file
+    # Video media push triggers mkdir + push to stealth Camera dir + MediaStore scan_file + legacy broadcast
     fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
     await drv.save_media_to_photos(fake_mp4, media_type="auto", filename="demo.mp4")
-    assert any(c[0] == "push" and c[2].startswith("/sdcard/DCIM/XHSController/") and c[2].endswith(".mp4") for c in adb_calls)
+    assert any(
+        c[0] == "push"
+        and c[2].startswith("/storage/emulated/0/DCIM/Camera/VID_")
+        and c[2].endswith(".mp4")
+        for c in adb_calls
+    )
+    assert not any("XHSController" in " ".join(c) for c in adb_calls)
     assert any("MEDIA_SCANNER_SCAN_FILE" in " ".join(c) for c in adb_calls)
     assert any("scan_file" in " ".join(c) for c in adb_calls)
 
@@ -5986,4 +5992,280 @@ async def test_android_driver_dual_stack_discovery_media_push_and_rhythm(isolate
     )
     assert recovered is True
     assert ["shell", "input", "keyevent", "3"] in adb_calls
+    await dm.stop()
+
+
+@pytest.mark.asyncio
+async def test_android_adversarial_redteam_regressions(isolated_db, monkeypatch) -> None:
+    """Adversarial regression suite verifying every P0/P1 finding caught during red-team review."""
+    import backend.core.android_client as ac_mod
+    import backend.core.device_manager as dm_mod
+    import pymobiledevice3.usbmux as usbmux_mod
+    from backend.automation.ocr_perception import (
+        extract_profile_note_cards,
+        parse_comment_notifications,
+        parse_xml_feed_ui,
+        parse_xml_reply_ui,
+    )
+    from backend.automation.photo_picker import find_xml_row_switch_state, parse_picker_xml
+    from backend.core.android_client import (
+        AndroidDriver,
+        _png_to_jpeg,
+        parse_android_foreground_package,
+    )
+    from backend.core.device_manager import DeviceManager
+    from backend.models.orm import Device
+
+    # 1. Pure-ADB input_text: zero shell injection, #hashtag safe, \n -> keyevent 66, and NO ADB_INPUT_B64 false positive!
+    calls: list[list[str]] = []
+    ime_setting = b"com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n"
+    lock_policy = b"isStatusBarKeyguard=false\nmShowingLockscreen=false\n"
+
+    async def _mock_adb(_path: str, args: list[str], *, serial: str | None = None, timeout: float = 12.0):
+        calls.append(args)
+        if args == ["get-state"]:
+            return 0, b"device\n", b""
+        if args == ["shell", "wm", "size"]:
+            return 0, b"Physical size: 720x1600\n", b""
+        if args == ["shell", "settings", "get", "secure", "default_input_method"]:
+            return 0, ime_setting, b""
+        if args == ["shell", "dumpsys", "power"]:
+            return 0, b"mWakefulness=Awake\n", b""
+        if args == ["shell", "dumpsys", "window", "policy"]:
+            return 0, lock_policy, b""
+        if args[:4] == ["shell", "cmd", "package", "resolve-activity"]:
+            return 0, b"priority=0 preferredOrder=0\ncom.xingin.xhs/.index.v2.IndexActivityV2\n", b""
+        if args[:3] == ["shell", "uiautomator", "dump"]:
+            return 1, b"ERROR: could not get idle state.\n", b""
+        return 0, b"Broadcast completed: result=0\n", b""
+
+    monkeypatch.setattr(ac_mod, "_run_adb", _mock_adb)
+    drv = AndroidDriver(serial="REDTEAM-01", adb_path="/usr/local/bin/adb", use_u2=False)
+
+    # 1a. ASCII with shell metacharacters, #hashtag, and newline
+    await drv.input_text("a;id $(rm -rf) #OOTD (M)\nLine2", humanize=False)
+    text_cmds = [c[1] for c in calls if len(c) >= 2 and c[0] == "shell" and c[1].startswith("input text ")]
+    assert len(text_cmds) == 2
+    assert text_cmds[0].startswith("input text '") and "#OOTD" in text_cmds[0] and ";id" in text_cmds[0]
+    assert ["shell", "input", "keyevent", "66"] in calls
+
+    # 1b. Chinese without u2/ADBKeyboard MUST raise loudly (never silently accept result=0!)
+    with pytest.raises(RuntimeError, match="uiautomator2|ADBKeyboard"):
+        await drv.input_text("你好小红书")
+
+    # 1c. Chinese WITH ADBKeyboard actively selected succeeds cleanly
+    ime_setting = b"com.android.adbkeyboard/.AdbIME\n"
+    calls.clear()
+    await drv.input_text("早秋穿搭", humanize=False)
+    assert any("ADB_INPUT_B64" in " ".join(c) for c in calls)
+
+    # 2. launch_app uses am start (NEVER monkey!) and blocks on locked screen
+    calls.clear()
+    await drv.launch_app("com.xingin.xhs")
+    assert any(c[:3] == ["shell", "am", "start"] and "com.xingin.xhs/.index.v2.IndexActivityV2" in c for c in calls)
+    assert not any("monkey" in " ".join(c) for c in calls)
+
+    lock_policy = b"isStatusBarKeyguard=true\nmShowingLockscreen=true\n"
+    with pytest.raises(RuntimeError, match="锁屏"):
+        await drv.launch_app("com.xingin.xhs")
+
+    # 3. source_xml bails immediately on "could not get idle state" without stalling on second dump
+    calls.clear()
+    assert await drv.source_xml() == ""
+    assert sum(1 for c in calls if c[:3] == ["shell", "uiautomator", "dump"]) == 1
+
+    # 4. _png_to_jpeg rejects FLAG_SECURE / text error output instead of caching garbage as JPEG
+    with pytest.raises(RuntimeError, match="无效图像|FLAG_SECURE"):
+        _png_to_jpeg(b"Status: -1\n")
+
+    # 5. NotificationShade / Keyguard focus is NOT bypassed by mFocusedApp
+    shade_dump = (
+        "  mCurrentFocus=Window{1234 u0 NotificationShade}\n"
+        "  mFocusedApp=ActivityRecord{999 u0 com.xingin.xhs/.MainActivity}\n"
+    )
+    assert parse_android_foreground_package(shade_dump) == "com.android.systemui"
+
+    # 6. XML normalizer: 720p + off-screen ViewPager2 + visible-to-user="false" + avatar resource-id hijack
+    tricky_feed_xml = (
+        '<hierarchy rotation="0" screen_w="720" screen_h="1600">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][720,1600]">'
+        '  <node class="androidx.viewpager2.widget.ViewPager2$RecyclerViewImpl" package="com.xingin.xhs" bounds="[0,240][720,1420]">'
+        '    <node class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,240][720,1420]">'
+        '      <node class="android.widget.LinearLayout" package="com.xingin.xhs" bounds="[10,250][350,740]">'
+        '        <node text="可见穿搭标题测试" class="android.widget.TextView" clickable="true" package="com.xingin.xhs" bounds="[20,620][340,700]" />'
+        '      </node>'
+        '      <node class="android.widget.LinearLayout" package="com.xingin.xhs" visible-to-user="false" bounds="[370,250][710,740]">'
+        '        <node text="隐藏卡片不可见标题" class="android.widget.TextView" package="com.xingin.xhs" bounds="[380,620][700,700]" />'
+        '      </node>'
+        '    </node>'
+        '    <node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[720,240][1440,1420]">'
+        '      <node text="离屏预加载页" class="android.widget.TextView" package="com.xingin.xhs" bounds="[740,400][1400,500]" />'
+        '    </node>'
+        '  </node>'
+        '</node>'
+        '</hierarchy>'
+    )
+    feed = parse_xml_feed_ui(tricky_feed_xml)
+    assert len(feed["feed_cards"]) == 1
+    assert feed["feed_cards"][0]["title"] == "可见穿搭标题测试"
+    assert abs(feed["feed_cards"][0]["cx"] - (180.0 / 720.0)) < 0.02
+
+    # 6b. Avatar ImageView resource-id ("a3f") MUST NOT hijack fan user_name!
+    avatar_noti_xml = (
+        '<hierarchy rotation="0" screen_w="1080" screen_h="2400">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,220][1080,2320]">'
+        '    <node class="android.widget.RelativeLayout" package="com.xingin.xhs" bounds="[0,240][1080,680]">'
+        '      <node resource-id="com.xingin.xhs:id/a3f" class="android.widget.ImageView" clickable="true" package="com.xingin.xhs" bounds="[36,280][144,388]" />'
+        '      <node text="真实粉丝小丸子" class="android.widget.TextView" clickable="true" package="com.xingin.xhs" bounds="[180,280][480,340]" />'
+        '      <node text="评论了你的笔记 1分钟前" class="android.widget.TextView" package="com.xingin.xhs" bounds="[180,350][560,400]" />'
+        '      <node text="求同款链接！" class="android.widget.TextView" package="com.xingin.xhs" bounds="[180,420][680,490]" />'
+        '      <node text="回复" class="android.widget.TextView" clickable="true" package="com.xingin.xhs" bounds="[180,530][310,600]" />'
+        '    </node>'
+        '  </node>'
+        '</node>'
+        '</hierarchy>'
+    )
+    noti_cards = parse_comment_notifications([], source_xml=avatar_noti_xml)
+    assert len(noti_cards) == 1 and noti_cards[0].user_name == "真实粉丝小丸子"
+
+    # 6c. Picker: outer ViewPager2 + full-cell clickable thumbnail ImageView + corner CheckBox + 下一步(1)
+    tricky_picker_xml = (
+        '<hierarchy rotation="0" screen_w="1080" screen_h="2400">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node text="图片" class="android.widget.TextView" clickable="true" selected="true" package="com.xingin.xhs" bounds="[260,210][400,290]" />'
+        '  <node class="androidx.viewpager2.widget.ViewPager2$RecyclerViewImpl" package="com.xingin.xhs" bounds="[0,320][1080,2060]">'
+        '    <node class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,320][1080,2060]">'
+        '      <node index="0" class="android.widget.RelativeLayout" package="com.xingin.xhs" bounds="[4,330][356,682]">'
+        '        <node class="android.widget.ImageView" clickable="true" package="com.xingin.xhs" bounds="[4,330][356,682]" />'
+        '        <node class="android.widget.CheckBox" checked="false" clickable="true" package="com.xingin.xhs" bounds="[282,340][346,404]" />'
+        '      </node>'
+        '    </node>'
+        '  </node>'
+        '  <node text="下一步(1)" class="android.widget.Button" clickable="true" package="com.xingin.xhs" bounds="[760,2140][1040,2260]" />'
+        '</node>'
+        '</hierarchy>'
+    )
+    lay = parse_picker_xml(tricky_picker_xml, 1080, 2400)
+    assert lay is not None and lay.photos_tab_selected is True
+    assert lay.next_btn_center is not None and lay.selected_count == 1
+    assert len(lay.cells) == 1
+    # Corner checkbox chosen (cx ~ 314), NOT full-cell thumbnail center (cx ~ 180)!
+    assert lay.cells[0].btn_cx >= 280.0 and lay.cells[0].btn_cy <= 420.0
+
+    # 6d. Android Profile note card extraction (no iOS label="笔记") + native Switch state on declaration sheet
+    android_prof_xml = (
+        '<hierarchy rotation="0" screen_w="1080" screen_h="2400">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,760][1080,2220]">'
+        '    <node class="android.widget.LinearLayout" package="com.xingin.xhs" bounds="[16,780][528,1500]">'
+        '      <node class="android.widget.ImageView" clickable="true" package="com.xingin.xhs" bounds="[16,780][528,1360]" />'
+        '      <node text="安卓实测风衣叠穿笔记" class="android.widget.TextView" clickable="true" package="com.xingin.xhs" bounds="[28,1380][510,1450]" />'
+        '    </node>'
+        '  </node>'
+        '</node>'
+        '</hierarchy>'
+    )
+    prof_cards = extract_profile_note_cards(b"", android_prof_xml)
+    assert len(prof_cards) == 1 and prof_cards[0]["title"] == "安卓实测风衣叠穿笔记"
+
+    decl_xml = (
+        '<hierarchy rotation="0" screen_w="1080" screen_h="2400">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node text="原创声明" class="android.widget.TextView" package="com.xingin.xhs" bounds="[40,1180][300,1260]" />'
+        '  <node class="android.widget.Switch" checked="true" package="com.xingin.xhs" bounds="[900,1180][1030,1260]" />'
+        '  <node text="含 AI 合成内容" class="android.widget.CheckBox" checked="false" package="com.xingin.xhs" bounds="[40,1360][1020,1460]" />'
+        '</node>'
+        '</hierarchy>'
+    )
+    sw_orig = find_xml_row_switch_state(decl_xml, 1080, 2400, ("原创声明",))
+    sw_ai = find_xml_row_switch_state(decl_xml, 1080, 2400, ("含AI合成内容",))
+    assert sw_orig is not None and sw_orig[0] is True
+    assert sw_ai is not None and sw_ai[0] is False
+
+    # 6e. Android reply UI: "回复 奶油泡芙" (no @/:) + FastInputIME low send button at cy=0.92
+    and_reply_xml = (
+        '<hierarchy rotation="0" screen_w="1080" screen_h="2400">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node text="回复 奶油泡芙" class="android.widget.EditText" enabled="true" package="com.xingin.xhs" bounds="[40,2140][840,2260]" />'
+        '  <node text="发送" class="android.widget.Button" clickable="true" package="com.xingin.xhs" bounds="[860,2150][1040,2250]" />'
+        '</node>'
+        '</hierarchy>'
+    )
+    rui = parse_xml_reply_ui(and_reply_xml)
+    assert rui["reply_target"] == "奶油泡芙"
+    assert rui["input_box"] is not None
+    assert rui["send_btn"] is not None and rui["send_btn"][1] > 0.85
+
+    # 7. DeviceManager lifecycle: unauthorized -> device refreshes DB; transient None does NOT disconnect; device -> offline marks unready; virtual UDID collision prevented
+    dm = DeviceManager()
+    async def _empty_mux():
+        return []
+    monkeypatch.setattr(usbmux_mod, "list_devices", _empty_mux)
+
+    adb_state_box: dict[str, Any] = {
+        "result": [
+            {
+                "udid": "RT-AND-01",
+                "serial": "RT-AND-01",
+                "state": "unauthorized",
+                "name": "Android",
+                "model": "Android",
+                "ios_version": "Android",
+                "platform": "android",
+            }
+        ]
+    }
+    async def _dyn_adb(**_kw):
+        return adb_state_box["result"]
+    monkeypatch.setattr(dm_mod, "list_adb_devices", _dyn_adb)
+
+    await dm.scan_usb_devices()
+    rt1 = dm.get_runtime("RT-AND-01")
+    assert rt1 is not None and rt1.wda_ready is False
+
+    # User taps Allow USB Debugging -> metadata refreshes in DB!
+    adb_state_box["result"] = [
+        {
+            "udid": "RT-AND-01",
+            "serial": "RT-AND-01",
+            "state": "device",
+            "name": "Xiaomi 14",
+            "model": "23127PN0CC",
+            "ios_version": "Android 14",
+            "platform": "android",
+        }
+    ]
+    await dm.scan_usb_devices()
+    assert rt1.wda_ready is True
+    async with isolated_db() as db:
+        row = await db.get(Device, "RT-AND-01")
+        assert row is not None and row.name == "Xiaomi 14" and row.ios_version == "Android 14"
+
+    # Transient ADB timeout (returns None) MUST NOT tear down live Android runtime!
+    adb_state_box["result"] = None
+    await dm.scan_usb_devices()
+    assert dm.get_runtime("RT-AND-01") is not None and dm.get_runtime("RT-AND-01").wda_ready is True
+
+    # ADB state flips to offline -> runtime flips wda_ready=False
+    adb_state_box["result"] = [
+        {
+            "udid": "RT-AND-01",
+            "serial": "RT-AND-01",
+            "state": "offline",
+            "name": "Android",
+            "model": "Android",
+            "ios_version": "Android",
+            "platform": "android",
+        }
+    ]
+    await dm.scan_usb_devices()
+    assert dm.get_runtime("RT-AND-01").wda_ready is False
+
+    # Virtual device UDID collision test after deleting an earlier virtual device
+    v1 = await dm.spawn_virtual_device(platform="ios")
+    v2 = await dm.spawn_virtual_device(platform="android")
+    await dm.remove_virtual_device(v1)
+    v3 = await dm.spawn_virtual_device(platform="android")
+    assert v2 != v3 and v2 in dm.runtimes and v3 in dm.runtimes
     await dm.stop()

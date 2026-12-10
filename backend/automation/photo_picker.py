@@ -10,7 +10,7 @@ from PIL import Image
 from backend.automation.xml_normalizer import normalize_ui_xml
 
 
-PICKER_TAB_NAMES = frozenset({"全部", "视频", "照片", "实况图", "全屏图"})
+PICKER_TAB_NAMES = frozenset({"全部", "视频", "照片", "图片", "实况图", "全屏图"})
 _DURATION_RE = re.compile(r"(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s|$)")
 _NEXT_COUNT_RE = re.compile(r"下一步\s*\((\d+)\)")
 
@@ -119,21 +119,22 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
             if btn_name in PICKER_TAB_NAMES and w > 20 and h > 16 and y < win_h * 0.22:
                 tab_bottoms.append(y + h)
                 tab_sel = val == "1" or "Selected" in traits or _is_true(el.attrib.get("selected"))
-                if btn_name == "照片" and (photos_tab_center is None or etype == "XCUIElementTypeButton"):
+                if btn_name in ("照片", "图片") and (photos_tab_center is None or etype == "XCUIElementTypeButton"):
                     photos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
                     photos_tab_selected = tab_sel
                 elif btn_name == "视频" and (videos_tab_center is None or etype == "XCUIElementTypeButton"):
                     videos_tab_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
                     videos_tab_selected = tab_sel
 
-        if etype == "XCUIElementTypeButton":
-            btn_name = name or label
-            if btn_name == "下一步" and w > 40 and h > 20:
+        if etype in ("XCUIElementTypeButton", "XCUIElementTypeStaticText"):
+            btn_name = name or label or val
+            is_next_btn = btn_name == "下一步" or btn_name.startswith("下一步(") or btn_name.startswith("下一步 (")
+            if is_next_btn and w > 40 and h > 20 and (next_btn_center is None or etype == "XCUIElementTypeButton"):
                 next_btn_center = ((x + w / 2.0) / win_w, (y + h / 2.0) / win_h)
                 next_btn_visible = vis
                 if vis and y > win_h * 0.65:
                     tray_tops.append(y)
-            elif vis and y > win_h * 0.60 and (
+            elif etype == "XCUIElementTypeButton" and vis and y > win_h * 0.60 and (
                 btn_name.startswith("已选中")
                 or btn_name in {"一键成片", "删除"}
             ):
@@ -146,9 +147,11 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
                     next_count = int(m.group(1))
                     break
 
-    # Locate the primary grid CollectionView (distinguish from the small ~82pt bottom selection tray)
+    # Locate the primary grid CollectionView (prefer innermost CollectionView holding square photo cells, avoiding outer ViewPager2/bottom tray)
     grid_cv: ET.Element | None = None
-    grid_area = -1.0
+    grid_score = (-1, -1.0)
+    min_cell_dim = max(60.0, win_w * 0.16)
+    max_cell_dim = win_w * 0.45
     for el in root.iter():
         if el.attrib.get("type") != "XCUIElementTypeCollectionView":
             continue
@@ -156,9 +159,16 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
         h = _fattr(el, "height")
         y = _fattr(el, "y")
         if w >= win_w * 0.70 and h >= win_h * 0.28 and y < win_h * 0.45:
-            area = w * h
-            if area > grid_area:
-                grid_area = area
+            direct_grid_cells = sum(
+                1
+                for ch in el
+                if ch.attrib.get("type") == "XCUIElementTypeCell"
+                and min_cell_dim <= _fattr(ch, "width") <= max_cell_dim
+                and min_cell_dim <= _fattr(ch, "height") <= max_cell_dim
+            )
+            score = (direct_grid_cells, w * h)
+            if score > grid_score:
+                grid_score = score
                 grid_cv = el
         elif _is_true(el.attrib.get("visible")) and min(40.0, win_h * 0.045) <= h <= max(140.0, win_h * 0.16) and y > win_h * 0.60:
             tray_tops.append(y)
@@ -170,7 +180,7 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
     header_bottom = max(tab_bottoms) if tab_bottoms else grid_y
     if header_bottom <= 0:
         header_bottom = win_h * 0.145
-    tray_top = min(tray_tops) if tray_tops else (win_h - 24.0)
+    tray_top = min(tray_tops) if tray_tops else (win_h * 0.90)
 
     cells: list[PickerCell] = []
     for idx, el in enumerate(grid_cv.iter()):
@@ -180,7 +190,7 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
         cy = _fattr(el, "y")
         cw = _fattr(el, "width")
         ch = _fattr(el, "height")
-        if cw < 60 or ch < 60:
+        if cw < min_cell_dim or ch < min_cell_dim or cw > win_w * 0.55:
             continue
 
         btn_el: ET.Element | None = None
@@ -188,8 +198,25 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
         duration_sec: int | None = None
         for child in el.iter():
             ctype = child.attrib.get("type", "")
-            if ctype == "XCUIElementTypeButton" and btn_el is None:
-                btn_el = child
+            # Pick only small upper-right corner checkbox candidates (never a full-cell clickable thumbnail ImageView!)
+            if child is not el and btn_el is None and ctype in ("XCUIElementTypeButton", "XCUIElementTypeSwitch", "XCUIElementTypeOther"):
+                cbx = _fattr(child, "x")
+                cby = _fattr(child, "y")
+                cbw = _fattr(child, "width")
+                cbh = _fattr(child, "height")
+                is_corner_sized = (
+                    cbw >= 14.0
+                    and cbh >= 14.0
+                    and cbw <= cw * 0.48
+                    and cbh <= ch * 0.48
+                    and cbx >= cx + cw * 0.42
+                    and cby <= cy + ch * 0.48
+                )
+                if is_corner_sized and (
+                    ctype in ("XCUIElementTypeButton", "XCUIElementTypeSwitch")
+                    or _is_true(child.attrib.get("accessible"))
+                ):
+                    btn_el = child
             for attr_k in ("name", "label", "value"):
                 txt = (child.attrib.get(attr_k) or "").strip()
                 if not txt:
@@ -211,7 +238,12 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
             bname = (btn_el.attrib.get("name") or "").strip()
             btraits = btn_el.attrib.get("traits") or ""
             bval = (btn_el.attrib.get("value") or "").strip()
-            is_selected = ("Selected" in btraits) or (bval == "1") or bname.isdigit()
+            bsel = _is_true(btn_el.attrib.get("selected"))
+            child_num = any(
+                (c.attrib.get("value") or c.attrib.get("name") or "").strip().isdigit()
+                for c in btn_el.iter()
+            )
+            is_selected = bsel or ("Selected" in btraits) or (bval == "1") or bname.isdigit() or child_num
         else:
             pad = max(25.0, cw * 0.24)
             bx = cx + cw - pad - max(5.0, cw * 0.04)
@@ -376,6 +408,7 @@ def find_matching_cell(
     max_mae: float | None = None,
     media_kind: str = "image",
     expected_durations: list[float | None] | None = None,
+    newest_first: bool = False,
 ) -> tuple[PickerCell | None, PickerCell | None, str | None, float]:
     """Find the best matching unselected photo/video cell for target_vecs[target_idx].
 
@@ -431,15 +464,21 @@ def find_matching_cell(
     if tappable:
         max_corr = max(c[0] for c in tappable)
         near_best = [c for c in tappable if c[0] >= max_corr - 0.025]
-        # Prefer bottom-most, right-most among near-tied matches (newest item in Xiaohongshu '最近项目')
-        near_best.sort(key=lambda item: (round(item[2].y / 24.0), item[2].x, item[0]), reverse=True)
+        # iOS sorts newest at bottom-right (reverse=True); Android sorts newest at top-left (newest_first=True)
+        if newest_first:
+            near_best.sort(key=lambda item: (round(item[2].y / 24.0), item[2].x, -item[0]))
+        else:
+            near_best.sort(key=lambda item: (round(item[2].y / 24.0), item[2].x, item[0]), reverse=True)
         chosen = near_best[0]
         return chosen[2], None, None, chosen[0]
 
     if clipped:
         max_corr = max(c[0] for c in clipped)
         near_best = [c for c in clipped if c[0] >= max_corr - 0.025]
-        near_best.sort(key=lambda item: (round(item[3].y / 24.0), item[3].x, item[0]), reverse=True)
+        if newest_first:
+            near_best.sort(key=lambda item: (round(item[3].y / 24.0), item[3].x, -item[0]))
+        else:
+            near_best.sort(key=lambda item: (round(item[3].y / 24.0), item[3].x, item[0]), reverse=True)
         chosen_c = near_best[0]
         return None, chosen_c[3], chosen_c[2], chosen_c[0]
 
@@ -521,3 +560,64 @@ def find_xml_action_button(
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     _, _, _, cx, cy = candidates[0]
     return (cx, cy)
+
+
+def find_xml_row_switch_state(
+    xml_text: str,
+    win_w: float,
+    win_h: float,
+    cues: tuple[str, ...],
+) -> tuple[bool, float, float] | None:
+    """
+    Find a Switch / CheckBox / RadioButton matching or aligned horizontally with a declaration row cue
+    (e.g. '含 AI 合成内容', '原创声明') and return `(is_checked, cx_norm, cy_norm)`.
+    """
+    if not xml_text or not xml_text.strip():
+        return None
+    norm_xml = normalize_ui_xml(xml_text, fallback_w=win_w, fallback_h=win_h)
+    try:
+        root = ET.fromstring(norm_xml)
+    except ET.ParseError:
+        return None
+
+    win_w = max(1.0, float(win_w))
+    win_h = max(1.0, float(win_h))
+    norm_cues = tuple(_compact_ws(c) for c in cues if _compact_ws(c))
+    if not norm_cues:
+        return None
+
+    switches: list[tuple[bool, float, float, str]] = []
+    cue_rows_y: list[float] = []
+    for el in root.iter():
+        if not _is_true(el.attrib.get("visible")):
+            continue
+        w = _fattr(el, "width")
+        h = _fattr(el, "height")
+        if w <= 8 or h <= 8:
+            continue
+        x = _fattr(el, "x")
+        y = _fattr(el, "y")
+        cx = (x + w / 2.0) / win_w
+        cy = (y + h / 2.0) / win_h
+        etype = el.attrib.get("type", "")
+        texts = " ".join(
+            _compact_ws(el.attrib.get(k) or "") for k in ("name", "label", "value")
+        )
+        if etype == "XCUIElementTypeSwitch":
+            checked = _is_true(el.attrib.get("selected")) or el.attrib.get("value") == "1"
+            switches.append((checked, cx, cy, texts))
+        if any(cue in texts for cue in norm_cues):
+            cue_rows_y.append(cy)
+
+    # 1. Direct cue match on the Switch/CheckBox/RadioButton itself
+    for checked, cx, cy, texts in switches:
+        if any(cue in texts for cue in norm_cues):
+            return (checked, cx, cy)
+
+    # 2. Switch horizontally aligned on the same row as the text label
+    for row_y in cue_rows_y:
+        aligned = [s for s in switches if abs(s[2] - row_y) <= 0.045]
+        if aligned:
+            aligned.sort(key=lambda s: abs(s[2] - row_y))
+            return (aligned[0][0], aligned[0][1], aligned[0][2])
+    return None

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -160,6 +160,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         if not dev:
             raise HTTPException(status_code=404, detail="设备不存在")
         await workers.stop_device(udid)
+        await manager._teardown_runtime(udid)
         await db.delete(dev)
         await db.commit()
         return ApiStatusResponse(ok=True, message="设备记录已删除")
@@ -207,6 +208,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备未在线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
         await rt.driver.tap_norm(body.x, body.y, jitter=False)
         return ApiStatusResponse(ok=True)
 
@@ -215,6 +218,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备未在线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
         await rt.driver.swipe_norm(body.from_x, body.from_y, body.to_x, body.to_y, duration_ms=body.duration_ms)
         return ApiStatusResponse(ok=True)
 
@@ -223,6 +228,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备未在线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
         await rt.driver.input_text(body.text, submit=body.submit)
         return ApiStatusResponse(ok=True)
 
@@ -231,6 +238,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备未在线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
         await rt.driver.launch_app(driver_xhs_app_id(rt.driver))
         return ApiStatusResponse(ok=True, message="已拉起小红书")
 
@@ -239,6 +248,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备未在线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
         await rt.driver.press_home()
         return ApiStatusResponse(ok=True)
 
@@ -270,17 +281,27 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             raise HTTPException(status_code=503, detail=f"截图失败: {exc}") from exc
 
     @router.get("/devices/{udid}/stream.mjpeg")
-    async def device_stream(udid: str, fps: int = Query(default=6, ge=1, le=30)) -> StreamingResponse:
+    async def device_stream(
+        udid: str,
+        request: Request,
+        fps: int = Query(default=6, ge=1, le=30),
+    ) -> StreamingResponse:
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备离线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=503, detail="设备控制通道尚未就绪")
 
-        interval = 1.0 / max(1, fps)
+        # Cap Android ADB screencap FPS server-side to protect USB bandwidth and automation latency
+        effective_fps = min(fps, 3) if rt.platform == "android" else fps
+        interval = 1.0 / max(1, effective_fps)
 
         async def _frame_gen():
             while True:
+                if await request.is_disconnected():
+                    break
                 current_rt = manager.get_runtime(udid)
-                if not current_rt:
+                if not current_rt or (current_rt.connection_type == "usb" and not current_rt.wda_ready):
                     break
                 try:
                     frame = await current_rt.driver.screenshot_bytes()
@@ -297,10 +318,13 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
     @router.post("/group/command")
     async def group_command(body: GroupCommandRequest) -> ApiStatusResponse:
         if body.action == "start_worker":
+            started = 0
             for udid in body.udids:
-                if manager.get_runtime(udid):
+                rt = manager.get_runtime(udid)
+                if rt and rt.wda_ready:
                     await workers.start_device(udid)
-            return ApiStatusResponse(ok=True, message=f"已批量启动 {len(body.udids)} 台设备")
+                    started += 1
+            return ApiStatusResponse(ok=True, message=f"已批量启动 {started} 台就绪设备")
         if body.action == "stop_worker":
             for udid in body.udids:
                 await workers.stop_device(udid)
@@ -838,10 +862,10 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                 if not target_udids and usb_unready:
                     raise HTTPException(
                         status_code=400,
-                        detail="检测到 USB 手机但 WDA 尚未启动，请解锁 iPhone 后点「启动 WDA」（首次需 Xcode Cmd+U 安装）",
+                        detail="检测到 USB 手机但通道尚未就绪：iPhone 请解锁并点「启动 WDA」，Android 请允许 USB 调试并点「连接 ADB」",
                     )
         if not target_udids:
-            raise HTTPException(status_code=400, detail="当前没有在线且 WDA 就绪的设备")
+            raise HTTPException(status_code=400, detail="当前没有在线且通道就绪的设备")
 
         mode = body.mode if body else "quick"
         clean_dirty = body.clean_dirty if body else True

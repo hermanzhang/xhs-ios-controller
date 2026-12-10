@@ -12,11 +12,15 @@ import httpx
 from backend.config import XHS_BUNDLE_ID, XHS_IOS_BUNDLE_ID
 
 
-def format_exc_reason(exc: BaseException) -> str:
+def format_exc_reason(exc: BaseException, *, platform: str = "ios") -> str:
     msg = str(exc).strip()
     name = type(exc).__name__
     if msg:
         return f"{name}: {msg}"
+    if platform == "android":
+        if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+            return f"{name}: Android ADB 响应超时（请检查手机是否亮屏解锁且 USB 调试连接正常）"
+        return f"{name}: Android ADB 连接异常或手机端未响应"
     if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
         return f"{name}: WDA 响应超时（请检查手机是否亮屏解锁且 WDA 服务正常）"
     return f"{name}: WDA 连接异常或手机端未响应"

@@ -28,7 +28,13 @@ from backend.automation.daily_rhythm import (
     is_in_time_window,
     to_local,
 )
-from backend.automation.ocr_perception import analyze_screen, find_block, find_xml_editor_body_xy, parse_xml_reply_ui
+from backend.automation.ocr_perception import (
+    analyze_screen,
+    find_block,
+    find_xml_editor_body_xy,
+    parse_xml_reply_ui,
+    parse_xml_tab_bar,
+)
 from backend.automation.photo_picker import (
     PickerCell,
     PickerLayout,
@@ -36,13 +42,14 @@ from backend.automation.photo_picker import (
     compute_thumb_vector,
     find_matching_cell,
     find_xml_action_button,
+    find_xml_row_switch_state,
     parse_picker_xml,
 )
 from backend.automation.recent_browser import RecentPublishBrowser
 from backend.automation.user_simulator import FreeBrowseSimulator
 from backend.automation.worker import WorkerRegistry
 from backend.config import PUBLISH_MEDIA_DIR
-from backend.core.mobile_driver import driver_xhs_app_id, is_xhs_app_id
+from backend.core.mobile_driver import driver_xhs_app_id, is_android_driver, is_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import format_exc_reason
@@ -1212,12 +1219,27 @@ class PublishManager:
             elif "rt" in locals() and rt is not None:
                 await exit_xhs_to_home_safe(rt.driver, setting=setting if "setting" in locals() else None)
 
+    async def _analyze_shot(self, shot: bytes, xml: str = "") -> Any:
+        if xml:
+            try:
+                return await analyze_screen(shot, xml)
+            except TypeError:
+                pass
+        return await analyze_screen(shot)
+
     async def _dismiss_editor_keyboard(self, driver: Any) -> bool:
-        """Close the publish-editor soft keyboard reliably via XML/OCR '完成' before scrolling or declaring AI."""
+        """Close the publish-editor soft keyboard reliably on both iOS (XML/OCR '完成') and Android (dumpsys IME + KEYCODE_BACK)."""
+        if is_android_driver(driver) and hasattr(driver, "hide_keyboard"):
+            for _ in range(2):
+                if await driver.hide_keyboard():
+                    return True
+                await asyncio.sleep(random.uniform(0.35, 0.55))
+            return not (await driver.is_keyboard_visible() if hasattr(driver, "is_keyboard_visible") else False)
+
         for _ in range(3):
             shot = await driver.screenshot_bytes()
             xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
-            perc = await analyze_screen(shot)
+            perc = await self._analyze_shot(shot, xml)
             if perc.is_risk_blocked:
                 raise RuntimeError("CAPTCHA_BLOCK")
 
@@ -1254,7 +1276,11 @@ class PublishManager:
                 await self._dismiss_editor_keyboard(driver)
                 shot = await driver.screenshot_bytes()
                 xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
-            perc = await analyze_screen(shot)
+            elif is_android_driver(driver) and hasattr(driver, "is_keyboard_visible") and await driver.is_keyboard_visible():
+                await self._dismiss_editor_keyboard(driver)
+                shot = await driver.screenshot_bytes()
+                xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+            perc = await self._analyze_shot(shot, xml)
             if perc.is_risk_blocked:
                 raise RuntimeError("CAPTCHA_BLOCK")
 
@@ -1301,6 +1327,7 @@ class PublishManager:
                     )
 
             if ai_xy is not None:
+                win_w_d, win_h_d = await driver.window_size() if hasattr(driver, "window_size") else (414.0, 896.0)
                 pre_radio = _sample_radio_stats(shot, 0.898, ai_xy[1])
                 unneeded_xy = await self._resolve_button_xy(
                     driver, perc, ("无需声明",), include_accessible_rows=True, ignore_spaces=True
@@ -1308,7 +1335,8 @@ class PublishManager:
                 await driver.tap_norm(ai_xy[0], ai_xy[1])
                 await asyncio.sleep(random.uniform(0.60, 0.95))
                 shot2 = await driver.screenshot_bytes()
-                perc2 = await analyze_screen(shot2)
+                xml2 = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+                perc2 = await self._analyze_shot(shot2, xml2)
                 if perc2.is_risk_blocked:
                     raise RuntimeError("CAPTCHA_BLOCK")
 
@@ -1316,7 +1344,20 @@ class PublishManager:
                     k in _compact_ws(perc2.full_text) for k in ("无需声明", "原创声明", "内容为自行拍摄")
                 )
                 radio_verified = True
-                if decl_sheet_open and pre_radio is not None:
+                # Prefer native XML Switch/RadioButton checked state (immune to Light Mode vs Dark Mode luminance)
+                ai_xml_state = find_xml_row_switch_state(xml2, win_w_d, win_h_d, ai_cues) if xml2 else None
+                if ai_xml_state is not None:
+                    if not ai_xml_state[0]:
+                        await driver.tap_norm(ai_xml_state[1], ai_xml_state[2], jitter=False)
+                        await asyncio.sleep(random.uniform(0.55, 0.85))
+                        shot2 = await driver.screenshot_bytes()
+                        xml2 = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+                        perc2 = await self._analyze_shot(shot2, xml2)
+                        if perc2.is_risk_blocked:
+                            raise RuntimeError("CAPTCHA_BLOCK")
+                        ai_xml_state2 = find_xml_row_switch_state(xml2, win_w_d, win_h_d, ai_cues) if xml2 else None
+                        radio_verified = bool(ai_xml_state2 and ai_xml_state2[0])
+                elif decl_sheet_open and pre_radio is not None:
                     post_radio = _sample_radio_stats(shot2, 0.898, ai_xy[1])
                     changed = bool(
                         post_radio is not None
@@ -1327,7 +1368,8 @@ class PublishManager:
                         await driver.tap_norm(0.898, ai_xy[1], jitter=False)
                         await asyncio.sleep(random.uniform(0.60, 0.90))
                         shot2 = await driver.screenshot_bytes()
-                        perc2 = await analyze_screen(shot2)
+                        xml2 = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+                        perc2 = await self._analyze_shot(shot2, xml2)
                         if perc2.is_risk_blocked:
                             raise RuntimeError("CAPTCHA_BLOCK")
                         post_radio2 = _sample_radio_stats(shot2, 0.898, ai_xy[1])
@@ -1343,32 +1385,37 @@ class PublishManager:
                         if unneeded_stats is not None and unneeded_stats[1] >= 0.30:
                             radio_verified = False
 
-                # Also enable 原创声明 switch if it is currently OFF.
-                # The switch sits at the top of the declaration sheet (cy≈0.51); its thumb is on the
-                # right when ON (high brightness at cx≈0.898) and on the left when OFF (low brightness).
+                # Also enable 原创声明 switch if it is currently OFF (XML native Switch state first, luma fallback for iOS).
                 if decl_sheet_open:
-                    yuanc_xy = await self._resolve_button_xy(
-                        driver, perc2, ("原创声明",), include_accessible_rows=True, ignore_spaces=True
-                    )
-                    if yuanc_xy is not None:
-                        # Sample the right-hand side of the switch row (thumb position when ON)
-                        pre_switch = _sample_radio_stats(shot2, 0.898, yuanc_xy[1])
-                        # Luma < 180: thumb is on left side → switch is OFF → need to enable
-                        if pre_switch is not None and pre_switch[0] < 180.0:
-                            await driver.tap_norm(0.898, yuanc_xy[1], jitter=False)
+                    yuanc_xml_state = find_xml_row_switch_state(xml2, win_w_d, win_h_d, ("原创声明", "原创")) if xml2 else None
+                    if yuanc_xml_state is not None:
+                        if not yuanc_xml_state[0]:
+                            await driver.tap_norm(yuanc_xml_state[1], yuanc_xml_state[2], jitter=False)
                             await asyncio.sleep(random.uniform(0.40, 0.65))
                             shot2 = await driver.screenshot_bytes()
-                            perc2 = await analyze_screen(shot2)
+                            xml2 = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+                            perc2 = await self._analyze_shot(shot2, xml2)
                             if perc2.is_risk_blocked:
                                 raise RuntimeError("CAPTCHA_BLOCK")
-                            # Verify switch flipped to ON
-                            post_switch = _sample_radio_stats(shot2, 0.898, yuanc_xy[1])
-                            if post_switch is not None and post_switch[0] < 180.0:
-                                # Retry once: direct tap on switch thumb area
+                    else:
+                        yuanc_xy = await self._resolve_button_xy(
+                            driver, perc2, ("原创声明",), include_accessible_rows=True, ignore_spaces=True
+                        )
+                        if yuanc_xy is not None:
+                            pre_switch = _sample_radio_stats(shot2, 0.898, yuanc_xy[1])
+                            if pre_switch is not None and pre_switch[0] < 180.0:
                                 await driver.tap_norm(0.898, yuanc_xy[1], jitter=False)
                                 await asyncio.sleep(random.uniform(0.40, 0.65))
                                 shot2 = await driver.screenshot_bytes()
                                 perc2 = await analyze_screen(shot2)
+                                if perc2.is_risk_blocked:
+                                    raise RuntimeError("CAPTCHA_BLOCK")
+                                post_switch = _sample_radio_stats(shot2, 0.898, yuanc_xy[1])
+                                if post_switch is not None and post_switch[0] < 180.0:
+                                    await driver.tap_norm(0.898, yuanc_xy[1], jitter=False)
+                                    await asyncio.sleep(random.uniform(0.40, 0.65))
+                                    shot2 = await driver.screenshot_bytes()
+                                    perc2 = await analyze_screen(shot2)
 
                 confirm_btn = find_block(perc2.blocks, ("确定", "完成", "保存"))
                 if confirm_btn:
@@ -1536,11 +1583,20 @@ class PublishManager:
             if not _is_plus_action_sheet(perc):
                 # Re-verify we haven't drifted off main tabs before pressing '+'
                 if not _has_main_tab_bar(perc):
-                    home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
+                    home_tab = find_block([b for b in perc.blocks if b.cy > 0.82 and b.cx < 0.25], ("首页",))
                     if home_tab:
                         await driver.tap_norm(home_tab.cx, home_tab.cy)
                         await asyncio.sleep(1.0)
-                await driver.tap_norm(0.50, 0.94)
+                # Resolve '+' via XML TabBar first (avoids pressing Android 3-button Home bar at y=0.94!)
+                xml_tabs = parse_xml_tab_bar(getattr(perc, "source_xml", ""))
+                plus_xy = xml_tabs.get("发布") or xml_tabs.get("发布标签")
+                if plus_xy is None and xml_tabs:
+                    tab_ys = [pt[1] for pt in xml_tabs.values()]
+                    plus_xy = (0.50, sum(tab_ys) / len(tab_ys))
+                if plus_xy is None:
+                    bottom_ocr_ys = [b.cy for b in perc.blocks if b.cy > 0.82 and b.text.strip() in XHS_BOTTOM_TAB_LABELS]
+                    plus_xy = (0.50, (sum(bottom_ocr_ys) / len(bottom_ocr_ys)) if bottom_ocr_ys else 0.94)
+                await driver.tap_norm(plus_xy[0], plus_xy[1])
                 await asyncio.sleep(random.uniform(1.3, 2.1))
                 perc = await self._snap_and_check_risk(driver)
                 perc = await self._dismiss_common_alerts(driver, perc)
@@ -1559,7 +1615,7 @@ class PublishManager:
                     perc = await self._snap_and_check_risk(driver)
 
             fg_now = await driver.active_app_bundle_id() if hasattr(driver, "active_app_bundle_id") else ""
-            is_ios_photos = "图库" in perc.full_text and "下一步" not in perc.full_text
+            is_ios_photos = (not is_android_driver(driver)) and ("图库" in perc.full_text and "下一步" not in perc.full_text)
             in_xhs_picker = (
                 not _is_plus_action_sheet(perc)
                 and (
@@ -1567,7 +1623,7 @@ class PublishManager:
                     or "最近项目" in perc.full_text
                     or "所有照片" in perc.full_text
                     or ("相册" in perc.full_text and not is_ios_photos)
-                    or ("全部" in perc.full_text and ("视频" in perc.full_text or "照片" in perc.full_text or "实况" in perc.full_text))
+                    or ("全部" in perc.full_text and ("视频" in perc.full_text or "照片" in perc.full_text or "图片" in perc.full_text or "实况" in perc.full_text))
                 )
             )
             if (not fg_now or is_xhs_app_id(fg_now)) and not is_ios_photos and (
@@ -1644,6 +1700,7 @@ class PublishManager:
         media_kind: str = "image",
         expected_durations: list[float | None] | None = None,
     ) -> tuple[Any, PickerLayout | None, Image.Image | None, PickerCell | None]:
+        newest_first = is_android_driver(driver)
         for _ in range(3):
             tappable, clipped, clip_dir, _ = find_matching_cell(
                 target_vecs,
@@ -1652,6 +1709,7 @@ class PublishManager:
                 screen_img,
                 media_kind=media_kind,
                 expected_durations=expected_durations,
+                newest_first=newest_first,
             )
             if tappable is not None:
                 return perc, layout, screen_img, tappable
@@ -2067,10 +2125,11 @@ class PublishManager:
                 return False, "未在发布页识别到「发笔记 / 发布笔记」按钮"
             await driver.tap_norm(pub_xy[0], pub_xy[1])
 
-        # Post-publish OCR outcome verification to catch silent rejections or captchas
+        # Post-publish OCR outcome verification to catch silent rejections, keyboard occlusion, or captchas
         await asyncio.sleep(random.uniform(3.0, 4.8))
         post_shot = await driver.screenshot_bytes()
-        post_perc = await analyze_screen(post_shot)
+        post_xml = await driver.source_xml() if hasattr(driver, "source_xml") else ""
+        post_perc = await self._analyze_shot(post_shot, post_xml)
         if post_perc.is_risk_blocked:
             return False, "CAPTCHA_BLOCK"
         if mode == "draft" and any(k in _compact_ws(post_perc.full_text) for k in ("确认保存", "保存笔记至草稿箱")):
@@ -2078,4 +2137,11 @@ class PublishManager:
         for err_cue in ("包含敏感", "违规", "无法发布", "请修改", "发布失败", "网络异常", "审核不通过", "操作过于频繁"):
             if err_cue in post_perc.full_text:
                 return False, f"发布页提示：{err_cue}"
+        if mode != "draft":
+            compact_post = _compact_ws(post_perc.full_text)
+            still_on_editor = ("发笔记" in compact_post or "发布笔记" in compact_post) and any(
+                k in compact_post for k in ("添加正文", "填写标题", "存草稿", "笔记内容声明")
+            )
+            if still_on_editor:
+                return False, "点击「发笔记」后仍停留在发布编辑页（可能被键盘遮挡或表单未通过），未能确认发布成功"
         return True, ""

@@ -6,6 +6,7 @@ import json
 import random
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,9 @@ class DeviceManager:
         self._scan_task: asyncio.Task[Any] | None = None
         self._running = False
         self._auto_wda_attempted: set[str] = set()
+        self._scan_lock = asyncio.Lock()
+        self._android_meta_cache: dict[str, dict[str, str]] = {}
+        self._diag_cache: tuple[float, dict[str, Any]] | None = None
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
@@ -135,13 +139,20 @@ class DeviceManager:
         return tasks
 
     async def scan_usb_devices(self) -> list[str]:
+        async with self._scan_lock:
+            return await self._scan_usb_devices_locked()
+
+    async def _scan_usb_devices_locked(self) -> list[str]:
         usb_devices: list[dict[str, Any]] = []
+        ios_scan_ok = False
+        adb_scan_ok = False
 
         # 1. Discover iOS USB devices via pymobiledevice3/usbmux
         try:
             from pymobiledevice3 import lockdown, usbmux
 
             mux_list = await usbmux.list_devices()
+            ios_scan_ok = True
             for dev in mux_list:
                 if getattr(dev, "connection_type", "") != "USB":
                     continue
@@ -169,34 +180,53 @@ class DeviceManager:
                     }
                 )
         except Exception:
-            pass
+            ios_scan_ok = False
 
-        # 2. Discover Android USB/ADB devices via adb (gracefully skips if adb is not installed)
+        # 2. Discover Android USB/ADB devices via adb (returns None on transient ADB failure -> do not tear down!)
         try:
-            adb_list = await list_adb_devices()
-            seen_udids = {d["udid"] for d in usb_devices}
-            for adev in adb_list:
-                if adev["udid"] in seen_udids:
-                    continue
-                usb_devices.append(
-                    {
-                        "udid": adev["udid"],
-                        "name": adev["name"],
-                        "ios_version": adev["ios_version"],
-                        "model": adev["model"],
-                        "platform": "android",
-                        "state": adev.get("state", "device"),
-                        "developer_mode": True,
-                    }
-                )
+            try:
+                adb_list = await list_adb_devices(known_meta=self._android_meta_cache)
+            except TypeError:
+                adb_list = await list_adb_devices()
+            if adb_list is not None:
+                adb_scan_ok = True
+                seen_udids = {d["udid"] for d in usb_devices}
+                for adev in adb_list:
+                    if adev["udid"] in seen_udids:
+                        continue
+                    if adev.get("state") == "device" and adev.get("ios_version") not in ("", "Android"):
+                        self._android_meta_cache[adev["udid"]] = {
+                            "name": str(adev.get("name") or ""),
+                            "model": str(adev.get("model") or ""),
+                            "ios_version": str(adev.get("ios_version") or ""),
+                            "hw_serial": str(adev.get("hw_serial") or adev["udid"]),
+                        }
+                    usb_devices.append(
+                        {
+                            "udid": adev["udid"],
+                            "name": adev["name"],
+                            "ios_version": adev["ios_version"],
+                            "model": adev["model"],
+                            "platform": "android",
+                            "state": adev.get("state", "device"),
+                            "developer_mode": True,
+                        }
+                    )
         except Exception:
-            pass
+            adb_scan_ok = False
 
         online_usb_udids = {d["udid"] for d in usb_devices}
 
-        # Mark disconnected USB devices offline (both iOS & Android)
+        # Mark disconnected USB devices offline (only for platforms whose scan actually succeeded!)
         for udid, rt in list(self.runtimes.items()):
-            if rt.connection_type == "usb" and udid not in online_usb_udids:
+            if rt.connection_type != "usb":
+                continue
+            if rt.platform == "android" and not adb_scan_ok:
+                continue
+            if rt.platform == "ios" and not ios_scan_ok:
+                continue
+            if udid not in online_usb_udids:
+                self._android_meta_cache.pop(udid, None)
                 await self._teardown_runtime(udid)
                 async with get_session() as db:
                     dev_row = await db.get(Device, udid)
@@ -205,11 +235,60 @@ class DeviceManager:
                         await db.commit()
                 await self.broadcast("device_status", {"udid": udid, "status": "offline"})
 
-        # Register / attach newly discovered USB devices
+        # Register / attach newly discovered USB devices & sync live state transitions on existing Android runtimes
         for item in usb_devices:
             udid = item["udid"]
             platform = str(item.get("platform") or "ios").lower()
+            adb_state = str(item.get("state") or "device")
+
             if udid in self.runtimes:
+                rt_existing = self.runtimes[udid]
+                if platform == "android" and rt_existing.platform == "android":
+                    was_ready = rt_existing.wda_ready
+                    if adb_state != "device":
+                        rt_existing.wda_ready = False
+                        rt_existing.current_action = (
+                            "请在手机上点击「允许 USB 调试」"
+                            if adb_state == "unauthorized"
+                            else f"Android 设备状态异常 ({adb_state})"
+                        )
+                        if isinstance(rt_existing.driver, AndroidDriver):
+                            rt_existing.driver.reset_u2_connection()
+                        if adb_state in ("offline", "recovery", "sideload"):
+                            async with get_session() as db:
+                                row = await db.get(Device, udid)
+                                if row and row.status != "offline":
+                                    row.status = "offline"
+                                    await db.commit()
+                        if was_ready:
+                            await self.broadcast(
+                                "device_status",
+                                {"udid": udid, "platform": "android", "wda_ready": False},
+                            )
+                    else:
+                        # Refresh DB metadata when transitioning unauthorized/offline -> device!
+                        now_ready = was_ready or await rt_existing.driver.is_healthy()
+                        rt_existing.wda_ready = now_ready
+                        if now_ready and not was_ready:
+                            rt_existing.current_action = "ADB已就绪"
+                            async with get_session() as db:
+                                row = await db.get(Device, udid)
+                                if row:
+                                    if item["name"] and item["name"] != "Android":
+                                        row.name = item["name"]
+                                        if not row.alias or row.alias == "Android":
+                                            row.alias = item["name"]
+                                    if item["model"] and item["model"] != "Android":
+                                        row.model = item["model"]
+                                    if item["ios_version"] and item["ios_version"] != "Android":
+                                        row.ios_version = item["ios_version"]
+                                    if row.status == "offline":
+                                        row.status = "online"
+                                    await db.commit()
+                            await self.broadcast(
+                                "device_status",
+                                {"udid": udid, "platform": "android", "status": "online", "wda_ready": True},
+                            )
                 continue
 
             if platform == "android":
@@ -217,6 +296,7 @@ class DeviceManager:
             else:
                 wda_port, mjpeg_port = await self._allocate_ports(udid)
 
+            initial_db_status = "offline" if (platform == "android" and adb_state in ("offline", "recovery", "sideload")) else "online"
             async with get_session() as db:
                 row = await db.get(Device, udid)
                 if row is None:
@@ -230,20 +310,24 @@ class DeviceManager:
                         connection_type="usb",
                         wda_port=wda_port,
                         mjpeg_port=mjpeg_port,
-                        status="online",
+                        status=initial_db_status,
                         persona_prompt=DEFAULT_PERSONA_PROMPT,
                     )
                     db.add(row)
                 else:
-                    row.name = item["name"]
+                    # Never clobber real saved model/OS metadata with placeholder "Android" during unauthorized reconnects
+                    if platform != "android" or adb_state == "device":
+                        row.name = item["name"]
+                        row.ios_version = item["ios_version"]
+                        row.model = item["model"]
                     row.platform = platform
-                    row.ios_version = item["ios_version"]
-                    row.model = item["model"]
                     row.connection_type = "usb"
                     row.wda_port = wda_port
                     row.mjpeg_port = mjpeg_port
-                    if row.status == "offline":
+                    if row.status == "offline" and initial_db_status == "online":
                         row.status = "online"
+                    elif initial_db_status == "offline":
+                        row.status = "offline"
                 await db.commit()
 
             if platform == "android":
@@ -258,7 +342,6 @@ class DeviceManager:
                     developer_mode=True,
                 )
                 self.runtimes[udid] = rt
-                adb_state = item.get("state", "device")
                 if adb_state == "unauthorized":
                     rt.wda_ready = False
                     rt.current_action = "请在手机上点击「允许 USB 调试」"
@@ -270,7 +353,7 @@ class DeviceManager:
                     rt.current_action = "ADB已就绪" if rt.wda_ready else "Android设备待连接"
                 await self.broadcast(
                     "device_status",
-                    {"udid": udid, "platform": "android", "status": "online", "wda_ready": rt.wda_ready},
+                    {"udid": udid, "platform": "android", "status": initial_db_status, "wda_ready": rt.wda_ready},
                 )
                 continue
 
@@ -310,6 +393,10 @@ class DeviceManager:
             rt.wda_ready = True
             return True, "模拟设备无需启动 WDA"
         if rt.platform == "android":
+            if isinstance(rt.driver, AndroidDriver):
+                rt.driver.reset_u2_connection()
+                if not await rt.driver.is_healthy():
+                    await rt.driver.reconnect_adb()
             if await rt.driver.is_healthy():
                 rt.wda_ready = True
                 rt.current_action = "ADB已就绪"
@@ -397,9 +484,12 @@ class DeviceManager:
 
     async def spawn_virtual_device(self, alias: str = "演示虚拟机-AI穿搭", platform: str = "ios") -> str:
         norm_platform = "android" if str(platform or "").lower() == "android" else "ios"
-        existing_count = sum(1 for rt in self.runtimes.values() if rt.connection_type == "virtual")
-        udid = f"DEMO-{'ANDROID' if norm_platform == 'android' else 'IOS18'}-{existing_count + 1:02d}"
-        wda_port, mjpeg_port = await self._allocate_ports(udid)
+        prefix = "DEMO-ANDROID" if norm_platform == "android" else "DEMO-IOS18"
+        idx = 1
+        while f"{prefix}-{idx:02d}" in self.runtimes:
+            idx += 1
+        udid = f"{prefix}-{idx:02d}"
+        wda_port, mjpeg_port = (0, 0) if norm_platform == "android" else await self._allocate_ports(udid)
         session = VirtualDeviceSession(udid=udid, alias=alias, platform=norm_platform)
 
         async with get_session() as db:
@@ -408,7 +498,7 @@ class DeviceManager:
                 row = Device(
                     udid=udid,
                     name="Pixel 8 Pro (模拟演示)" if norm_platform == "android" else "iPhone 16 Pro (模拟演示)",
-                    alias=f"{alias}-{existing_count + 1}",
+                    alias=f"{alias}-{idx}",
                     xhs_account="AI穿搭灵感日记",
                     platform=norm_platform,
                     ios_version="Android 14" if norm_platform == "android" else "18.2",
@@ -559,6 +649,9 @@ class DeviceManager:
         return results
 
     def environment_diagnostics(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if self._diag_cache and (now - self._diag_cache[0]) <= 30.0:
+            return self._diag_cache[1]
         xcode_app = Path("/Applications/Xcode.app").exists()
         wda_dir = (BASE_DIR / "vendor" / "WebDriverAgent").exists()
         try:
@@ -572,7 +665,7 @@ class DeviceManager:
         except Exception:
             has_signing_identity = False
 
-        return {
+        data = {
             "xcode_installed": xcode_app,
             "wda_cloned": wda_dir,
             "has_signing_identity": has_signing_identity,
@@ -580,3 +673,5 @@ class DeviceManager:
             "adb_installed": find_adb_binary() is not None,
             "uiautomator2_installed": importlib.util.find_spec("uiautomator2") is not None,
         }
+        self._diag_cache = (now, data)
+        return data

@@ -117,7 +117,11 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
                     <div className="muted">{d.connection_type.toUpperCase()}</div>
                   </td>
                   <td data-label="端口">
-                    {isAndroid ? 'ADB USB 直连' : `WDA:${d.wda_port} / MJPEG:${d.mjpeg_port}`}
+                    {isAndroid
+                      ? d.connection_type === 'virtual'
+                        ? 'Android 模拟通道'
+                        : 'ADB 通道直连'
+                      : `WDA:${d.wda_port} / MJPEG:${d.mjpeg_port}`}
                   </td>
                   <td data-label="值守范围">
                     {d.worker_mode === 'both' ? '评论+私信' : d.worker_mode === 'comments' ? '仅评论区' : '仅私信'}
@@ -128,9 +132,13 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
                   </td>
                   <td data-label="开发者模式">
                     {isAndroid ? (
-                      <span className={`status-pill ${d.wda_ready ? 'running' : 'paused_captcha'}`}>
-                        {d.wda_ready ? 'ADB 已授权' : '待授权 USB 调试'}
-                      </span>
+                      d.status === 'offline' ? (
+                        <span className="status-pill offline">离线</span>
+                      ) : (
+                        <span className={`status-pill ${d.wda_ready ? 'running' : 'paused_captcha'}`}>
+                          {d.wda_ready ? 'ADB 已授权' : '待授权 USB 调试'}
+                        </span>
+                      )
                     ) : d.developer_mode ? (
                       <span className="status-pill running">已开启</span>
                     ) : (

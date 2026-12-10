@@ -35,6 +35,7 @@ ANDROID_LAUNCHER_PACKAGES = frozenset(
         "com.android.launcher",
         "com.android.launcher2",
         "com.android.launcher3",
+        "com.android.quickstep",
         "com.google.android.apps.nexuslauncher",
         "com.miui.home",
         "com.huawei.android.launcher",
@@ -42,8 +43,12 @@ ANDROID_LAUNCHER_PACKAGES = frozenset(
         "com.oppo.launcher",
         "com.coloros.launcher",
         "com.bbk.launcher2",
+        "com.vivo.launcher",
         "com.sec.android.app.launcher",
         "com.oneplus.launcher",
+        "net.oneplus.launcher",
+        "com.meizu.flyme.launcher",
+        "app.lawnchair",
     }
 )
 

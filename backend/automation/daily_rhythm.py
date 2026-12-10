@@ -660,12 +660,13 @@ class DailyRhythmCoordinator:
 
         targets = [force_udid] if force_udid else sorted(self.manager.runtimes.keys())
         await self._hydrate_plans_from_db(targets)
-        for idx, udid in enumerate(targets):
+
+        async def _tick_safe(idx: int, udid: str) -> None:
             rt = self.manager.get_runtime(udid)
             if not rt or not rt.wda_ready:
-                continue
+                return
             if status_map.get(udid) in ("offline", "paused_captcha", "error"):
-                continue
+                return
             await self._tick_device(
                 udid=udid,
                 rt=rt,
@@ -675,6 +676,8 @@ class DailyRhythmCoordinator:
                 log_rows=log_rows,
                 device_index=idx,
             )
+
+        await asyncio.gather(*(_tick_safe(idx, u) for idx, u in enumerate(targets)), return_exceptions=True)
 
     async def _pick_auto_browse_rule(self) -> BrowseRule | None:
         """Select an enabled BrowseRule weighted by rule.weight for scheduled daytime sessions."""

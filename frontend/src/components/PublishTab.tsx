@@ -646,7 +646,8 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                 <option value="">自动选择第一台在线就绪设备</option>
                 {devices.map((d) => (
                   <option key={d.udid} value={d.udid}>
-                    {d.alias || d.name} ({d.status === 'offline' ? '离线' : '在线'})
+                    [{d.platform === 'android' ? 'Android' : 'iOS'}] {d.alias || d.name} (
+                    {d.status === 'offline' ? '离线' : d.wda_ready ? '就绪' : '待连接'})
                   </option>
                 ))}
               </select>

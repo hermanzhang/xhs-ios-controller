@@ -46,11 +46,16 @@ class MobileDriver(Protocol):
     async def save_media_to_photos(
         self, media_bytes: bytes, *, media_type: str = "auto", filename: str = ""
     ) -> None: ...
+    async def close(self) -> None: ...
 
 
 def driver_platform(driver: Any) -> str:
     plat = str(getattr(driver, "platform", "ios") or "ios").strip().lower()
     return "android" if plat == "android" else "ios"
+
+
+def is_android_driver(driver: Any) -> bool:
+    return driver_platform(driver) == "android"
 
 
 def driver_xhs_app_id(driver: Any) -> str:

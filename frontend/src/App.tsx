@@ -95,8 +95,8 @@ export function App() {
         <div className="brand">
           <div className="brand-mark">红</div>
           <div>
-            <p className="brand-title">XHS iOS 群控中控台</p>
-            <p className="brand-sub">AI 穿搭自动互动值守</p>
+            <p className="brand-title">XHS 双端群控中控台</p>
+            <p className="brand-sub">iOS & Android 自动互动值守</p>
           </div>
         </div>
 
