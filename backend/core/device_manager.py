@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import random
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from sqlalchemy import func, select
 
@@ -16,32 +17,15 @@ from backend.config import (
     DEFAULT_PERSONA_PROMPT,
     MJPEG_PORT_BASE,
     WDA_PORT_BASE,
-    XHS_BUNDLE_ID,
 )
+from backend.core.android_client import AndroidDriver, find_adb_binary, list_adb_devices
+from backend.core.mobile_driver import MobileDriver, driver_xhs_app_id
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import WDAClient
 from backend.database import get_session
 from backend.models.orm import Device, RepliedRecord
 
-
-class DeviceDriver(Protocol):
-    async def is_healthy(self) -> bool: ...
-    async def window_size(self) -> tuple[int, int]: ...
-    async def screenshot_bytes(self) -> bytes: ...
-    async def source_xml(self) -> str: ...
-    async def tap_norm(self, nx: float, ny: float, jitter: bool = True) -> None: ...
-    async def swipe_norm(
-        self, fx: float, fy: float, tx: float, ty: float, duration_ms: int = 380, bezier: bool = True
-    ) -> None: ...
-    async def input_text(
-        self, text: str, submit: bool = False, *, humanize: bool = True, allow_pasteboard: bool = False
-    ) -> None: ...
-    async def launch_app(self, bundle_id: str = XHS_BUNDLE_ID) -> None: ...
-    async def terminate_app(self, bundle_id: str = XHS_BUNDLE_ID) -> None: ...
-    async def press_home(self) -> None: ...
-    async def save_media_to_photos(
-        self, media_bytes: bytes, *, media_type: str = "auto", filename: str = ""
-    ) -> None: ...
+DeviceDriver = MobileDriver
 
 
 @dataclass
@@ -51,6 +35,7 @@ class ManagedRuntime:
     connection_type: str
     wda_port: int
     mjpeg_port: int
+    platform: str = "ios"
     current_action: str = "待机"
     monitor_stage: str = "idle"
     current_scene: str = "待识别"
@@ -63,7 +48,7 @@ class ManagedRuntime:
 
 
 class DeviceManager:
-    """Discovers USB iOS devices via pymobiledevice3, manages dynamic port pools, and supports virtual demo devices."""
+    """Discovers USB iOS (pymobiledevice3) and Android (ADB) devices, manages port pools, and supports virtual demo devices."""
 
     def __init__(self) -> None:
         self.runtimes: dict[str, ManagedRuntime] = {}
@@ -112,7 +97,7 @@ class DeviceManager:
                     if rt.connection_type == "usb" and not rt.wda_ready:
                         if await rt.driver.is_healthy():
                             rt.wda_ready = True
-                            rt.current_action = "WDA已就绪"
+                            rt.current_action = "ADB已就绪" if rt.platform == "android" else "WDA已就绪"
                             await self.broadcast("device_status", {"udid": udid, "wda_ready": True})
             except asyncio.CancelledError:
                 break
@@ -150,10 +135,12 @@ class DeviceManager:
         return tasks
 
     async def scan_usb_devices(self) -> list[str]:
-        from pymobiledevice3 import lockdown, usbmux
-
         usb_devices: list[dict[str, Any]] = []
+
+        # 1. Discover iOS USB devices via pymobiledevice3/usbmux
         try:
+            from pymobiledevice3 import lockdown, usbmux
+
             mux_list = await usbmux.list_devices()
             for dev in mux_list:
                 if getattr(dev, "connection_type", "") != "USB":
@@ -176,15 +163,38 @@ class DeviceManager:
                         "name": str(info.get("DeviceName", f"iPhone-{udid[:6]}")),
                         "ios_version": str(info.get("ProductVersion", "18.x")),
                         "model": str(info.get("ProductType", "iPhone")),
+                        "platform": "ios",
+                        "state": "device",
                         "developer_mode": dev_mode,
                     }
                 )
         except Exception:
-            usb_devices = []
+            pass
+
+        # 2. Discover Android USB/ADB devices via adb (gracefully skips if adb is not installed)
+        try:
+            adb_list = await list_adb_devices()
+            seen_udids = {d["udid"] for d in usb_devices}
+            for adev in adb_list:
+                if adev["udid"] in seen_udids:
+                    continue
+                usb_devices.append(
+                    {
+                        "udid": adev["udid"],
+                        "name": adev["name"],
+                        "ios_version": adev["ios_version"],
+                        "model": adev["model"],
+                        "platform": "android",
+                        "state": adev.get("state", "device"),
+                        "developer_mode": True,
+                    }
+                )
+        except Exception:
+            pass
 
         online_usb_udids = {d["udid"] for d in usb_devices}
 
-        # Mark disconnected USB devices offline
+        # Mark disconnected USB devices offline (both iOS & Android)
         for udid, rt in list(self.runtimes.items()):
             if rt.connection_type == "usb" and udid not in online_usb_udids:
                 await self._teardown_runtime(udid)
@@ -198,9 +208,15 @@ class DeviceManager:
         # Register / attach newly discovered USB devices
         for item in usb_devices:
             udid = item["udid"]
+            platform = str(item.get("platform") or "ios").lower()
             if udid in self.runtimes:
                 continue
-            wda_port, mjpeg_port = await self._allocate_ports(udid)
+
+            if platform == "android":
+                wda_port, mjpeg_port = 0, 0
+            else:
+                wda_port, mjpeg_port = await self._allocate_ports(udid)
+
             async with get_session() as db:
                 row = await db.get(Device, udid)
                 if row is None:
@@ -208,6 +224,7 @@ class DeviceManager:
                         udid=udid,
                         name=item["name"],
                         alias=item["name"],
+                        platform=platform,
                         ios_version=item["ios_version"],
                         model=item["model"],
                         connection_type="usb",
@@ -219,6 +236,7 @@ class DeviceManager:
                     db.add(row)
                 else:
                     row.name = item["name"]
+                    row.platform = platform
                     row.ios_version = item["ios_version"]
                     row.model = item["model"]
                     row.connection_type = "usb"
@@ -228,6 +246,34 @@ class DeviceManager:
                         row.status = "online"
                 await db.commit()
 
+            if platform == "android":
+                android_driver = AndroidDriver(serial=udid)
+                rt = ManagedRuntime(
+                    udid=udid,
+                    driver=android_driver,
+                    connection_type="usb",
+                    wda_port=0,
+                    mjpeg_port=0,
+                    platform="android",
+                    developer_mode=True,
+                )
+                self.runtimes[udid] = rt
+                adb_state = item.get("state", "device")
+                if adb_state == "unauthorized":
+                    rt.wda_ready = False
+                    rt.current_action = "请在手机上点击「允许 USB 调试」"
+                elif adb_state != "device":
+                    rt.wda_ready = False
+                    rt.current_action = f"Android 设备状态异常 ({adb_state})"
+                else:
+                    rt.wda_ready = await android_driver.is_healthy()
+                    rt.current_action = "ADB已就绪" if rt.wda_ready else "Android设备待连接"
+                await self.broadcast(
+                    "device_status",
+                    {"udid": udid, "platform": "android", "status": "online", "wda_ready": rt.wda_ready},
+                )
+                continue
+
             client = WDAClient(wda_port=wda_port, mjpeg_port=mjpeg_port)
             rt = ManagedRuntime(
                 udid=udid,
@@ -235,6 +281,7 @@ class DeviceManager:
                 connection_type="usb",
                 wda_port=wda_port,
                 mjpeg_port=mjpeg_port,
+                platform="ios",
                 developer_mode=bool(item.get("developer_mode", True)),
             )
             self.runtimes[udid] = rt
@@ -245,7 +292,10 @@ class DeviceManager:
                 rt.current_action = "请开启iPhone开发者模式"
             else:
                 rt.current_action = "WDA已就绪" if rt.wda_ready else "已插线·待安装/启动WDA"
-            await self.broadcast("device_status", {"udid": udid, "status": "online", "wda_ready": rt.wda_ready})
+            await self.broadcast(
+                "device_status",
+                {"udid": udid, "platform": "ios", "status": "online", "wda_ready": rt.wda_ready},
+            )
             if not rt.wda_ready and rt.developer_mode and udid not in self._auto_wda_attempted:
                 self._auto_wda_attempted.add(udid)
                 asyncio.create_task(self.launch_wda_for_device(udid))
@@ -259,6 +309,17 @@ class DeviceManager:
         if rt.connection_type == "virtual":
             rt.wda_ready = True
             return True, "模拟设备无需启动 WDA"
+        if rt.platform == "android":
+            if await rt.driver.is_healthy():
+                rt.wda_ready = True
+                rt.current_action = "ADB已就绪"
+                await self.broadcast("device_status", {"udid": udid, "platform": "android", "wda_ready": True})
+                return True, "Android ADB 连接已就绪"
+            rt.wda_ready = False
+            rt.current_action = "请检查 Android USB 调试授权"
+            if not find_adb_binary():
+                return False, "本机未检测到 adb，请先运行 `brew install android-platform-tools`"
+            return False, "Android 设备未就绪，请检查数据线并确认在手机上点击「允许 USB 调试」"
 
         if await rt.driver.is_healthy():
             rt.wda_ready = True
@@ -334,22 +395,24 @@ class DeviceManager:
 
         return False, "等待 WDA 就绪超时，请确认手机已解锁并信任电脑且安装了 WebDriverAgentRunner"
 
-    async def spawn_virtual_device(self, alias: str = "演示虚拟机-AI穿搭") -> str:
+    async def spawn_virtual_device(self, alias: str = "演示虚拟机-AI穿搭", platform: str = "ios") -> str:
+        norm_platform = "android" if str(platform or "").lower() == "android" else "ios"
         existing_count = sum(1 for rt in self.runtimes.values() if rt.connection_type == "virtual")
-        udid = f"DEMO-IOS18-{existing_count + 1:02d}"
+        udid = f"DEMO-{'ANDROID' if norm_platform == 'android' else 'IOS18'}-{existing_count + 1:02d}"
         wda_port, mjpeg_port = await self._allocate_ports(udid)
-        session = VirtualDeviceSession(udid=udid, alias=alias)
+        session = VirtualDeviceSession(udid=udid, alias=alias, platform=norm_platform)
 
         async with get_session() as db:
             row = await db.get(Device, udid)
             if row is None:
                 row = Device(
                     udid=udid,
-                    name="iPhone 16 Pro (模拟演示)",
+                    name="Pixel 8 Pro (模拟演示)" if norm_platform == "android" else "iPhone 16 Pro (模拟演示)",
                     alias=f"{alias}-{existing_count + 1}",
                     xhs_account="AI穿搭灵感日记",
-                    ios_version="18.2",
-                    model="iPhone17,1",
+                    platform=norm_platform,
+                    ios_version="Android 14" if norm_platform == "android" else "18.2",
+                    model="Pixel 8 Pro" if norm_platform == "android" else "iPhone17,1",
                     connection_type="virtual",
                     wda_port=wda_port,
                     mjpeg_port=mjpeg_port,
@@ -358,6 +421,7 @@ class DeviceManager:
                 )
                 db.add(row)
             else:
+                row.platform = norm_platform
                 row.status = "online"
             await db.commit()
 
@@ -367,10 +431,14 @@ class DeviceManager:
             connection_type="virtual",
             wda_port=wda_port,
             mjpeg_port=mjpeg_port,
+            platform=norm_platform,
             wda_ready=True,
             current_action="演示机在线",
         )
-        await self.broadcast("device_status", {"udid": udid, "status": "online", "wda_ready": True})
+        await self.broadcast(
+            "device_status",
+            {"udid": udid, "platform": norm_platform, "status": "online", "wda_ready": True},
+        )
         return udid
 
     async def remove_virtual_device(self, udid: str) -> None:
@@ -392,8 +460,11 @@ class DeviceManager:
             t.cancel()
         if rt.xcuitest_proc and rt.xcuitest_proc.returncode is None:
             rt.xcuitest_proc.terminate()
-        if isinstance(rt.driver, WDAClient):
-            await rt.driver.close()
+        if isinstance(rt.driver, (WDAClient, AndroidDriver)) or hasattr(rt.driver, "close"):
+            try:
+                await rt.driver.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
     def get_runtime(self, udid: str) -> ManagedRuntime | None:
         return self.runtimes.get(udid)
@@ -424,6 +495,7 @@ class DeviceManager:
                     "alias": d.alias or d.name,
                     "xhs_account": d.xhs_account,
                     "group_name": d.group_name,
+                    "platform": d.platform or (rt.platform if rt else "ios"),
                     "ios_version": d.ios_version,
                     "model": d.model,
                     "connection_type": d.connection_type,
@@ -476,7 +548,7 @@ class DeviceManager:
                 elif action == "swipe_down":
                     await rt.driver.swipe_norm(0.5, 0.30, 0.5, 0.76, duration_ms=360, bezier=True)
                 elif action == "launch_xhs":
-                    await rt.driver.launch_app(XHS_BUNDLE_ID)
+                    await rt.driver.launch_app(driver_xhs_app_id(rt.driver))
                 elif action == "home":
                     await rt.driver.press_home()
                 results[udid] = "ok"
@@ -505,4 +577,6 @@ class DeviceManager:
             "wda_cloned": wda_dir,
             "has_signing_identity": has_signing_identity,
             "ocr_ready": (BASE_DIR / "backend" / "tools" / "vision_ocr").exists(),
+            "adb_installed": find_adb_binary() is not None,
+            "uiautomator2_installed": importlib.util.find_spec("uiautomator2") is not None,
         }

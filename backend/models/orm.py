@@ -23,6 +23,7 @@ class Device(Base):
     group_name: Mapped[str] = mapped_column(String(64), default="默认分组")
     ios_version: Mapped[str] = mapped_column(String(32), default="")
     model: Mapped[str] = mapped_column(String(64), default="")
+    platform: Mapped[str] = mapped_column(String(16), default="ios")  # ios | android
     connection_type: Mapped[str] = mapped_column(String(16), default="usb")  # usb | virtual
     wda_port: Mapped[int] = mapped_column(Integer, default=8100)
     mjpeg_port: Mapped[int] = mapped_column(Integer, default=9100)

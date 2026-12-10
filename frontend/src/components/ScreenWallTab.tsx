@@ -581,7 +581,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
         <div className="card info-box">
           <strong>当前还没有接入屏幕壁的设备</strong>
           <p className="muted" style={{ marginBlockStart: '0.35rem' }}>
-            你可以用数据线插入 iPhone 后点击右上角「扫描 USB 设备」，或先点击「添加演示机测试」体验完整的小红书自动回复与风控接管闭环。
+            你可以用数据线插入 iPhone 或开启 USB 调试的 Android 手机后点击右上角「扫描 USB 设备」，或先点击「添加演示机测试」体验完整的小红书自动回复与风控接管闭环。
           </p>
         </div>
       ) : (
@@ -589,12 +589,19 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
           {devices.map((dev) => {
             const isAlert = dev.status === 'paused_captcha' || dev.status === 'error';
             const checked = selectedUdids.includes(dev.udid);
+            const isAndroid = dev.platform === 'android';
             return (
               <article key={dev.udid} className={`device-card ${isAlert ? 'is-alert' : ''}`}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem' }}>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600, fontSize: '0.88rem' }}>
                     <input type="checkbox" checked={checked} onChange={() => toggleSelect(dev.udid)} />
                     <span>{dev.alias || dev.name}</span>
+                    <span
+                      className={`status-pill ${isAndroid ? 'running' : ''}`}
+                      style={{ fontSize: '0.66rem', padding: '0.05rem 0.36rem' }}
+                    >
+                      {isAndroid ? 'Android' : 'iOS'}
+                    </span>
                   </label>
                   <span className={`status-pill ${dev.status}`}>
                     {dev.status === 'running'
@@ -608,7 +615,10 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                 </div>
 
                 <div className="muted" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem' }}>
-                  <span>{dev.xhs_account || dev.connection_type.toUpperCase()} · iOS {dev.ios_version}</span>
+                  <span>
+                    {dev.xhs_account || dev.connection_type.toUpperCase()} ·{' '}
+                    {isAndroid ? (dev.ios_version || 'Android') : `iOS ${dev.ios_version}`}
+                  </span>
                   <span>今日 {dev.today_replies} 条</span>
                 </div>
 
@@ -623,9 +633,11 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                     <div style={{ color: '#9ba3b8', display: 'grid', placeItems: 'center', height: '100%', padding: '1rem', textAlign: 'center', fontSize: '0.8rem' }}>
                       {dev.status === 'offline'
                         ? '设备已离线'
-                        : !dev.developer_mode
-                          ? '请先在 iPhone 设置 -> 隐私与安全性 开启「开发者模式」'
-                          : 'USB 已连接，点击下方「启动 WDA」开始投屏'}
+                        : isAndroid
+                          ? 'Android 已插线，点击下方「连接 ADB」或在手机弹窗允许 USB 调试'
+                          : !dev.developer_mode
+                            ? '请先在 iPhone 设置 -> 隐私与安全性 开启「开发者模式」'
+                            : 'USB 已连接，点击下方「启动 WDA」开始投屏'}
                     </div>
                   )}
                 </div>
@@ -668,7 +680,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                       type="button"
                       className="btn btn-sm btn-primary"
                       onClick={async () => {
-                        notify('正在尝试拉起 iPhone 上的 WDA...');
+                        notify(isAndroid ? '正在检测 Android ADB 连接...' : '正在尝试拉起 iPhone 上的 WDA...');
                         const res = await apiFetch<{ ok: boolean; message: string }>(`/api/devices/${dev.udid}/launch-wda`, {
                           method: 'POST',
                         });
@@ -676,7 +688,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                         onRefresh();
                       }}
                     >
-                      <Sparkles size={13} /> 启动 WDA
+                      <Sparkles size={13} /> {isAndroid ? '连接 ADB' : '启动 WDA'}
                     </button>
                   ) : dev.status === 'running' ? (
                     <button
@@ -883,7 +895,11 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
               <div className="info-box">
                 <div>当前状态：{currentModalDevice.current_action}</div>
                 <div className="muted">UDID: {currentModalDevice.udid}</div>
-                <div className="muted">本地映射端口: WDA {currentModalDevice.wda_port} / MJPEG {currentModalDevice.mjpeg_port}</div>
+                <div className="muted">
+                  {currentModalDevice.platform === 'android'
+                    ? '连接通道: Android ADB USB 直连'
+                    : `本地映射端口: WDA ${currentModalDevice.wda_port} / MJPEG ${currentModalDevice.mjpeg_port}`}
+                </div>
               </div>
             </div>
           </div>

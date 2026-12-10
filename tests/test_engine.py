@@ -5687,3 +5687,303 @@ async def test_video_picker_frame0_matching_duration_filter_and_video_tab_first(
 
 
 
+
+@pytest.mark.asyncio
+async def test_android_xml_normalization_feed_picker_comments_and_som(monkeypatch) -> None:
+    import backend.automation.ocr_perception as ocr_mod
+    from backend.automation.ocr_perception import (
+        analyze_screen,
+        extract_xml_interactive_elements,
+        parse_comment_notifications,
+        parse_xml_feed_ui,
+    )
+    from backend.automation.photo_picker import find_xml_action_button, parse_picker_xml
+    from backend.automation.xml_normalizer import (
+        is_android_hierarchy_xml,
+        normalize_ui_xml,
+        parse_unified_ui_nodes,
+    )
+
+    async def _no_ocr(_img: bytes):
+        return []
+
+    monkeypatch.setattr(ocr_mod, "recognize_image_bytes", _no_ocr)
+
+    # 1. Android Home Feed hierarchy XML (1080x2400)
+    android_feed_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<hierarchy rotation="0">'
+        '<node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node index="0" text="关注" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="false" bounds="[220,140][360,220]" />'
+        '  <node index="1" text="发现" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="true" bounds="[460,140][620,220]" />'
+        '  <node index="2" text="" content-desc="搜索" resource-id="com.xingin.xhs:id/search_btn" class="android.widget.ImageView" package="com.xingin.xhs" clickable="true" bounds="[940,140][1040,220]" />'
+        '  <node index="3" text="穿搭" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="true" bounds="[40,270][180,350]" />'
+        '  <node index="4" text="美妆" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="false" bounds="[210,270][350,350]" />'
+        '  <node index="5" class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,380][1080,2120]">'
+        '    <node index="0" class="android.widget.LinearLayout" package="com.xingin.xhs" clickable="true" bounds="[16,400][528,1120]">'
+        '      <node index="0" class="android.widget.ImageView" package="com.xingin.xhs" bounds="[16,400][528,960]" />'
+        '      <node index="1" text="早秋温柔针织叠穿指南" class="android.widget.TextView" package="com.xingin.xhs" bounds="[28,980][510,1060]" />'
+        '    </node>'
+        '    <node index="1" class="android.widget.LinearLayout" package="com.xingin.xhs" clickable="true" bounds="[552,400][1064,1120]">'
+        '      <node index="0" text="广告 立即购买同款风衣" class="android.widget.TextView" package="com.xingin.xhs" bounds="[564,980][1040,1060]" />'
+        '    </node>'
+        '  </node>'
+        '  <node index="6" class="android.widget.LinearLayout" package="com.xingin.xhs" bounds="[0,2140][1080,2380]">'
+        '    <node index="0" text="首页" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="true" bounds="[30,2170][210,2350]" />'
+        '    <node index="1" text="市集" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" bounds="[240,2170][420,2350]" />'
+        '    <node index="2" text="消息" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" bounds="[660,2170][840,2350]" />'
+        '    <node index="3" text="我" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" bounds="[870,2170][1050,2350]" />'
+        '  </node>'
+        '</node>'
+        '</hierarchy>'
+    )
+    assert is_android_hierarchy_xml(android_feed_xml) is True
+    assert normalize_ui_xml('<XCUIElementTypeApplication name="小红书"/>') == '<XCUIElementTypeApplication name="小红书"/>'
+
+    feed_ui = parse_xml_feed_ui(android_feed_xml)
+    assert feed_ui["app_name"] == "小红书"
+    assert feed_ui["bundle_id"] == "com.xingin.xhs"
+    assert "首页" in feed_ui["tab_bar"] and "消息" in feed_ui["tab_bar"] and "我" in feed_ui["tab_bar"]
+    assert feed_ui["top_channels"]["发现"]["selected"] is True
+    assert any(c["label"] == "穿搭" and c["selected"] is True for c in feed_ui["category_chips"])
+    assert len(feed_ui["feed_cards"]) == 2
+    assert feed_ui["feed_cards"][0]["is_ad"] is False and "早秋温柔针织" in feed_ui["feed_cards"][0]["title"]
+    assert feed_ui["feed_cards"][1]["is_ad"] is True
+
+    perc_feed = await analyze_screen(b"", source_xml=android_feed_xml)
+    assert perc_feed.scene == "XHS_HOME_FEED"
+
+    som_els = extract_xml_interactive_elements(android_feed_xml, [])
+    assert len(som_els) >= 5
+    nodes = parse_unified_ui_nodes(android_feed_xml)
+    assert any(n.role == "TabBar" for n in nodes)
+
+    # 2. Android Launcher -> detected as IOS_HOME (desktop)
+    miui_home_xml = (
+        '<hierarchy rotation="0">'
+        '<node class="android.widget.FrameLayout" package="com.miui.home" bounds="[0,0][1080,2400]">'
+        '  <node text="小红书" class="android.widget.TextView" package="com.miui.home" clickable="true" bounds="[120,600][300,820]" />'
+        '</node>'
+        '</hierarchy>'
+    )
+    perc_home = await analyze_screen(b"", source_xml=miui_home_xml)
+    assert perc_home.scene == "IOS_HOME"
+
+    # 3. Android Media Picker XML (1080x2400) + Publish declaration Switch/Row detection
+    android_picker_xml = (
+        '<hierarchy rotation="0">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node text="全部" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="false" bounds="[80,220][220,300]" />'
+        '  <node text="视频" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" selected="true" bounds="[260,220][400,300]" />'
+        '  <node class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,330][1080,2060]">'
+        '    <node index="0" class="android.widget.RelativeLayout" package="com.xingin.xhs" bounds="[4,340][356,692]">'
+        '      <node text="0:07" class="android.widget.TextView" package="com.xingin.xhs" bounds="[250,630][346,680]" />'
+        '      <node content-desc="未选中" class="android.widget.Button" package="com.xingin.xhs" clickable="true" bounds="[280,350][346,416]" />'
+        '    </node>'
+        '  </node>'
+        '  <node text="下一步" class="android.widget.Button" package="com.xingin.xhs" clickable="true" bounds="[760,2140][1040,2260]" />'
+        '</node>'
+        '</hierarchy>'
+    )
+    layout_a = parse_picker_xml(android_picker_xml, 1080, 2400)
+    assert layout_a is not None
+    assert layout_a.videos_tab_selected is True
+    assert len(layout_a.cells) == 1
+    assert layout_a.cells[0].is_video is True and layout_a.cells[0].duration_sec == 7
+    assert layout_a.next_btn_center is not None
+
+    android_declare_xml = (
+        '<hierarchy rotation="0">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node content-desc="含 AI 合成内容" class="android.widget.LinearLayout" package="com.xingin.xhs" clickable="true" bounds="[0,1200][1080,1360]">'
+        '    <node text="含 AI 合成内容" class="android.widget.Switch" package="com.xingin.xhs" checked="false" bounds="[40,1230][1020,1330]" />'
+        '  </node>'
+        '  <node text="原创" class="android.widget.CheckBox" package="com.xingin.xhs" checked="false" bounds="[40,1400][300,1500]" />'
+        '</node>'
+        '</hierarchy>'
+    )
+    ai_xy = find_xml_action_button(android_declare_xml, 1080, 2400, ("含AI合成内容",), include_accessible_rows=True)
+    orig_xy = find_xml_action_button(android_declare_xml, 1080, 2400, ("原创",), include_accessible_rows=True)
+    assert ai_xy is not None and 0.45 <= ai_xy[1] <= 0.60
+    assert orig_xy is not None and 0.55 <= orig_xy[1] <= 0.66
+
+    # 4. Android Comment Notification list XML (1080x2400 with 165x165px cover thumb & clickable 回复 button)
+    android_noti_xml = (
+        '<hierarchy rotation="0">'
+        '<node class="android.widget.FrameLayout" package="com.xingin.xhs" bounds="[0,0][1080,2400]">'
+        '  <node text="收到的评论和@" class="android.widget.TextView" package="com.xingin.xhs" bounds="[360,120][720,190]" />'
+        '  <node class="androidx.recyclerview.widget.RecyclerView" package="com.xingin.xhs" bounds="[0,220][1080,2320]">'
+        '    <node index="0" class="android.widget.RelativeLayout" package="com.xingin.xhs" bounds="[0,240][1080,680]">'
+        '      <node text="奶油泡芙" class="android.widget.TextView" package="com.xingin.xhs" bounds="[180,280][460,340]" />'
+        '      <node text="评论了你的笔记 3分钟前" class="android.widget.TextView" package="com.xingin.xhs" bounds="[180,350][560,400]" />'
+        '      <node text="这件大衣链接求发一下！" class="android.widget.TextView" package="com.xingin.xhs" bounds="[180,420][780,490]" />'
+        '      <node text="回复" class="android.widget.TextView" package="com.xingin.xhs" clickable="true" bounds="[180,530][310,600]" />'
+        '      <node class="android.widget.ImageView" package="com.xingin.xhs" bounds="[870,290][1035,455]" />'
+        '    </node>'
+        '  </node>'
+        '</node>'
+        '</hierarchy>'
+    )
+    cards = parse_comment_notifications([], source_xml=android_noti_xml)
+    assert len(cards) == 1
+    assert cards[0].user_name == "奶油泡芙"
+    assert cards[0].comment_text == "这件大衣链接求发一下！"
+    assert cards[0].reply_btn is not None
+    assert cards[0].thumb_box is not None
+
+
+@pytest.mark.asyncio
+async def test_android_driver_dual_stack_discovery_media_push_and_rhythm(isolated_db, monkeypatch) -> None:
+    import io
+    from datetime import datetime, timedelta, timezone
+    from PIL import Image
+    import backend.core.android_client as ac_mod
+    import backend.core.device_manager as dm_mod
+    from backend.automation.daily_rhythm import DailyRhythmCoordinator, exit_xhs_to_home_safe
+    from backend.config import XHS_ANDROID_PACKAGE
+    from backend.core.android_client import (
+        AndroidDriver,
+        parse_adb_devices_output,
+        parse_android_foreground_package,
+    )
+    from backend.core.device_manager import DeviceManager
+    from backend.core.mobile_driver import driver_xhs_app_id, is_xhs_app_id
+    from backend.models.orm import AppSetting, Device
+
+    # 1. Pure parsers (adb devices -l & dumpsys window foreground package)
+    adb_out = (
+        "List of devices attached\n"
+        "R58W123456A            device usb:1-1 product:dm3q model:SM_S9180 device:dm3q transport_id:2\n"
+        "9A1234UNAUTH           unauthorized usb:1-2 transport_id:3\n"
+    )
+    parsed_devs = parse_adb_devices_output(adb_out)
+    assert len(parsed_devs) == 2
+    assert parsed_devs[0]["serial"] == "R58W123456A" and parsed_devs[0]["model"] == "SM S9180"
+    assert parsed_devs[1]["state"] == "unauthorized"
+
+    assert (
+        parse_android_foreground_package(
+            "  mCurrentFocus=Window{4a2b3c u0 com.xingin.xhs/com.xingin.xhs.index.v2.IndexActivityV2}\n"
+        )
+        == "com.xingin.xhs"
+    )
+    assert (
+        parse_android_foreground_package(
+            "  mCurrentFocus=Window{77aa88 u0 com.miui.home/com.miui.home.launcher.Launcher}\n"
+        )
+        == "com.miui.home"
+    )
+
+    # 2. AndroidDriver commands with mocked _run_adb (pure ADB mode without requiring uiautomator2)
+    adb_calls: list[list[str]] = []
+    png_buf = io.BytesIO()
+    Image.new("RGB", (60, 120), (120, 180, 220)).save(png_buf, format="PNG")
+    fake_png = png_buf.getvalue()
+
+    async def _fake_run_adb(adb_path: str, args: list[str], *, serial: str | None = None, timeout: float = 12.0):
+        adb_calls.append(args)
+        if args == ["get-state"]:
+            return 0, b"device\n", b""
+        if args == ["shell", "wm", "size"]:
+            return 0, b"Physical size: 1080x2400\nOverride size: 1080x2340\n", b""
+        if args == ["exec-out", "screencap", "-p"]:
+            return 0, fake_png, b""
+        if args[:3] == ["shell", "dumpsys", "window"]:
+            return 0, b"mCurrentFocus=Window{123 u0 com.xingin.xhs/.MainActivity}\n", b""
+        if args[:3] == ["shell", "dumpsys", "battery"]:
+            return 0, b"Current Battery Service state:\n  level: 84\n  temperature: 345\n", b""
+        return 0, b"ok\n", b""
+
+    monkeypatch.setattr(ac_mod, "_run_adb", _fake_run_adb)
+
+    drv = AndroidDriver(serial="R58W123456A", adb_path="/usr/local/bin/adb", use_u2=False)
+    assert driver_xhs_app_id(drv) == XHS_ANDROID_PACKAGE
+    assert is_xhs_app_id(XHS_ANDROID_PACKAGE) is True
+    assert await drv.is_healthy() is True
+    assert await drv.window_size() == (1080, 2340)
+
+    # Screenshot converts PNG -> JPEG and caches within 150ms TTL
+    jpg1 = await drv.screenshot_bytes()
+    jpg2 = await drv.screenshot_bytes()
+    assert jpg1[:2] == b"\xff\xd8" and jpg1 == jpg2
+    assert sum(1 for c in adb_calls if c == ["exec-out", "screencap", "-p"]) == 1
+
+    # Seconds-to-ms guard in swipe_norm (0.4 -> 400ms)
+    await drv.swipe_norm(0.5, 0.7, 0.5, 0.3, duration_ms=0.4)
+    swipe_cmd = next(c for c in adb_calls if c[:3] == ["shell", "input", "swipe"])
+    assert swipe_cmd[-1] == "400"
+
+    # Video media push triggers mkdir + push + MEDIA_SCANNER_SCAN_FILE + MediaStore scan_file
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    await drv.save_media_to_photos(fake_mp4, media_type="auto", filename="demo.mp4")
+    assert any(c[0] == "push" and c[2].startswith("/sdcard/DCIM/XHSController/") and c[2].endswith(".mp4") for c in adb_calls)
+    assert any("MEDIA_SCANNER_SCAN_FILE" in " ".join(c) for c in adb_calls)
+    assert any("scan_file" in " ".join(c) for c in adb_calls)
+
+    # Foreground detection + battery/temp health info
+    assert await drv.active_app_bundle_id() == "com.xingin.xhs"
+    health = await drv.device_health_info()
+    assert health["battery_level"] == 84 and health["temperature_c"] == 34.5
+
+    # 3. Cross-platform exit_xhs_to_home_safe terminates com.xingin.xhs on Android (never iOS bundle!)
+    adb_calls.clear()
+    exited = await exit_xhs_to_home_safe(drv, force_terminate=True)
+    assert exited is True
+    assert ["shell", "input", "keyevent", "3"] in adb_calls
+    assert ["shell", "am", "force-stop", "com.xingin.xhs"] in adb_calls
+    assert not any("com.xingin.discover" in " ".join(c) for c in adb_calls)
+
+    # 4. Dual-stack DeviceManager discovers Android USB device alongside empty iOS usbmux
+    dm = DeviceManager()
+    async def _fake_list_adb():
+        return [
+            {
+                "udid": "R58W123456A",
+                "serial": "R58W123456A",
+                "state": "device",
+                "name": "Samsung SM S9180",
+                "model": "SM S9180",
+                "ios_version": "Android 14",
+                "platform": "android",
+            }
+        ]
+
+    monkeypatch.setattr(dm_mod, "list_adb_devices", _fake_list_adb)
+    # Force usbmux discovery to yield empty iOS list so test stays isolated from physical Mac USB ports
+    import pymobiledevice3.usbmux as usbmux_mod
+    async def _empty_mux():
+        return []
+    monkeypatch.setattr(usbmux_mod, "list_devices", _empty_mux)
+
+    found = await dm.scan_usb_devices()
+    assert found == ["R58W123456A"]
+    rt = dm.get_runtime("R58W123456A")
+    assert rt is not None and rt.platform == "android" and rt.wda_ready is True and rt.current_action == "ADB已就绪"
+
+    ok_wda, msg_wda = await dm.launch_wda_for_device("R58W123456A")
+    assert ok_wda is True and "ADB" in msg_wda
+
+    listed = await dm.list_devices_with_stats()
+    and_item = next(d for d in listed if d["udid"] == "R58W123456A")
+    assert and_item["platform"] == "android" and and_item["ios_version"] == "Android 14"
+
+    # Idle foreground watchdog recognizes com.xingin.xhs and exits safely after threshold
+    class _DummyWorkers:
+        workers: dict = {}
+
+    class _DummySim:
+        sessions: dict = {}
+
+    _locks: dict[str, asyncio.Lock] = {}
+    sched = DailyRhythmCoordinator(
+        dm, _DummyWorkers(), _DummySim(), lambda u: _locks.setdefault(u, asyncio.Lock())
+    )
+    plan = sched._plan_for("R58W123456A")
+    plan.idle_xhs_detected_at = datetime.now(timezone.utc) - timedelta(seconds=180)
+    adb_calls.clear()
+    recovered = await sched._enforce_idle_foreground_watchdog(
+        udid="R58W123456A", rt=rt, plan=plan, setting=AppSetting(id=1), in_curfew=False
+    )
+    assert recovered is True
+    assert ["shell", "input", "keyevent", "3"] in adb_calls
+    await dm.stop()

@@ -51,7 +51,8 @@ from backend.automation.reply_engine import (
     records_refer_same_comment,
     reply_matches_self_text,
 )
-from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
+from backend.config import SCREENSHOT_DIR
+from backend.core.mobile_driver import driver_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import format_exc_reason
@@ -1568,7 +1569,7 @@ class DeviceWorker:
             if scene in ("XHS_SEARCH_RESULTS", "XHS_DM_CHAT"):
                 await driver.tap_norm(0.08, 0.07)
                 return True
-            await driver.launch_app(XHS_BUNDLE_ID)
+            await driver.launch_app(driver_xhs_app_id(driver))
             return True
 
         if scene == "XHS_MESSAGES_LIST":
@@ -1627,7 +1628,7 @@ class DeviceWorker:
             stage="navigating",
             scene_id=scene,
         )
-        await driver.launch_app(XHS_BUNDLE_ID)
+        await driver.launch_app(driver_xhs_app_id(driver))
         return True
 
     async def _peek_card_detail(

@@ -282,7 +282,12 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                         type="button"
                         className="btn btn-sm btn-primary"
                         onClick={async () => {
-                          notify(`正在尝试拉起 [${dev.alias || dev.name}] 上的 WDA...`);
+                          const isAndroid = dev.platform === 'android';
+                          notify(
+                            isAndroid
+                              ? `正在检测 [${dev.alias || dev.name}] 的 Android ADB 连接...`
+                              : `正在尝试拉起 [${dev.alias || dev.name}] 上的 WDA...`,
+                          );
                           const res = await apiFetch<{ message: string }>(`/api/devices/${dev.udid}/launch-wda`, {
                             method: 'POST',
                           });
@@ -290,7 +295,7 @@ export const InteractionsTab: React.FC<Props> = ({ devices, notify, onChanged })
                           onChanged?.();
                         }}
                       >
-                        <Sparkles size={13} /> 启动 WDA
+                        <Sparkles size={13} /> {dev.platform === 'android' ? '连接 ADB' : '启动 WDA'}
                       </button>
                     )}
                     {dev.status === 'running' ? (

@@ -4,6 +4,7 @@ export interface DeviceItem {
   alias: string;
   xhs_account: string;
   group_name: string;
+  platform?: 'ios' | 'android';
   ios_version: string;
   model: string;
   connection_type: 'usb' | 'virtual';
@@ -34,6 +35,8 @@ export interface SystemStatus {
     wda_cloned: boolean;
     has_signing_identity: boolean;
     ocr_ready: boolean;
+    adb_installed?: boolean;
+    uiautomator2_installed?: boolean;
   };
   online_count: number;
   running_count: number;

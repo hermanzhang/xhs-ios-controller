@@ -18,7 +18,8 @@ from backend.automation.ocr_perception import (
     parse_xml_feed_ui,
     parse_xml_search_ui,
 )
-from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
+from backend.config import SCREENSHOT_DIR
+from backend.core.mobile_driver import driver_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.database import get_session
@@ -729,7 +730,7 @@ class RecentPublishBrowser:
         max_stay: int,
     ) -> dict[str, Any]:
         is_self = viewer_udid == task.device_udid
-        await vdev.launch_app(XHS_BUNDLE_ID)
+        await vdev.launch_app(driver_xhs_app_id(vdev))
         await self._check_screen(vdev)
 
         if is_self:
@@ -759,7 +760,7 @@ class RecentPublishBrowser:
         )
 
         await vdev.tap_norm(0.08, 0.07)
-        await vdev.launch_app(XHS_BUNDLE_ID)
+        await vdev.launch_app(driver_xhs_app_id(vdev))
         vdev.browsed_notes.append(
             {
                 "task_id": task.id,
@@ -885,7 +886,7 @@ class RecentPublishBrowser:
         max_stay: int,
     ) -> dict[str, Any]:
         is_self = viewer_udid == task.device_udid
-        await driver.launch_app(XHS_BUNDLE_ID)
+        await driver.launch_app(driver_xhs_app_id(driver))
         await asyncio.sleep(1.8)
 
         entry_path = "profile" if is_self else "search"
@@ -899,7 +900,7 @@ class RecentPublishBrowser:
             entered = await self._enter_via_search(driver, task.title, publisher_account)
 
         if not entered:
-            await driver.launch_app(XHS_BUNDLE_ID)
+            await driver.launch_app(driver_xhs_app_id(driver))
             return await self._record_log(
                 task=task,
                 viewer_udid=viewer_udid,

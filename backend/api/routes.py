@@ -27,8 +27,9 @@ from backend.automation.daily_rhythm import (
 from backend.automation.publisher import PublishManager, VIDEO_EXTENSIONS, is_video_path
 from backend.automation.reply_engine import cleanup_dirty_comment_records, decide_reply
 from backend.automation.worker import WorkerRegistry
-from backend.config import DEFAULT_SPINTAX_VARS, PUBLISH_MEDIA_DIR, SCREENSHOT_DIR, XHS_BUNDLE_ID
+from backend.config import DEFAULT_SPINTAX_VARS, PUBLISH_MEDIA_DIR, SCREENSHOT_DIR
 from backend.core.device_manager import DeviceManager
+from backend.core.mobile_driver import driver_xhs_app_id
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.database import get_db, get_session
 from backend.models.orm import (
@@ -144,8 +145,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         return ApiStatusResponse(ok=True, message=f"扫描完成，在线 USB 设备 {len(found)} 台", data=found)
 
     @router.post("/devices/virtual")
-    async def add_virtual_device() -> ApiStatusResponse:
-        udid = await manager.spawn_virtual_device()
+    async def add_virtual_device(platform: str = Query(default="ios")) -> ApiStatusResponse:
+        udid = await manager.spawn_virtual_device(platform=platform)
         return ApiStatusResponse(ok=True, message=f"已添加演示测试设备 {udid}", data={"udid": udid})
 
     @router.delete("/devices/{udid}")
@@ -230,7 +231,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         rt = manager.get_runtime(udid)
         if not rt:
             raise HTTPException(status_code=404, detail="设备未在线")
-        await rt.driver.launch_app(XHS_BUNDLE_ID)
+        await rt.driver.launch_app(driver_xhs_app_id(rt.driver))
         return ApiStatusResponse(ok=True, message="已拉起小红书")
 
     @router.post("/devices/{udid}/home")

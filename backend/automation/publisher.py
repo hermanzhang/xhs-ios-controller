@@ -41,7 +41,8 @@ from backend.automation.photo_picker import (
 from backend.automation.recent_browser import RecentPublishBrowser
 from backend.automation.user_simulator import FreeBrowseSimulator
 from backend.automation.worker import WorkerRegistry
-from backend.config import PUBLISH_MEDIA_DIR, XHS_BUNDLE_ID
+from backend.config import PUBLISH_MEDIA_DIR
+from backend.core.mobile_driver import driver_xhs_app_id, is_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import format_exc_reason
@@ -1465,13 +1466,14 @@ class PublishManager:
         self, task_id: int, driver: Any, *, pre_warmup: bool
     ) -> Any:
         await self._update_task(task_id, progress="正在打开小红书并进入发布选图页...")
-        await driver.launch_app(XHS_BUNDLE_ID)
+        xhs_app_id = driver_xhs_app_id(driver)
+        await driver.launch_app(xhs_app_id)
         await asyncio.sleep(random.uniform(1.6, 2.5))
 
         if hasattr(driver, "active_app_bundle_id"):
             fg = await driver.active_app_bundle_id()
-            if fg and fg != XHS_BUNDLE_ID:
-                await driver.launch_app(XHS_BUNDLE_ID)
+            if fg and not is_xhs_app_id(fg):
+                await driver.launch_app(xhs_app_id)
                 await asyncio.sleep(random.uniform(1.4, 2.2))
 
         perc = await self._snap_and_check_risk(driver)
@@ -1504,9 +1506,9 @@ class PublishManager:
 
         if not _has_main_tab_bar(perc) and not _is_plus_action_sheet(perc):
             if hasattr(driver, "terminate_app"):
-                await driver.terminate_app(XHS_BUNDLE_ID)
+                await driver.terminate_app(xhs_app_id)
                 await asyncio.sleep(0.8)
-            await driver.launch_app(XHS_BUNDLE_ID)
+            await driver.launch_app(xhs_app_id)
             await asyncio.sleep(random.uniform(1.8, 2.6))
             perc = await self._snap_and_check_risk(driver)
             perc = await self._dismiss_common_alerts(driver, perc)
@@ -1568,12 +1570,12 @@ class PublishManager:
                     or ("全部" in perc.full_text and ("视频" in perc.full_text or "照片" in perc.full_text or "实况" in perc.full_text))
                 )
             )
-            if (not fg_now or fg_now == XHS_BUNDLE_ID) and not is_ios_photos and (
+            if (not fg_now or is_xhs_app_id(fg_now)) and not is_ios_photos and (
                 in_xhs_picker or any(k in perc.full_text for k in XHS_EDITOR_CUES)
             ):
                 return perc
-            if fg_now and fg_now != XHS_BUNDLE_ID:
-                await driver.launch_app(XHS_BUNDLE_ID)
+            if fg_now and not is_xhs_app_id(fg_now):
+                await driver.launch_app(xhs_app_id)
                 await asyncio.sleep(1.2)
                 perc = await self._snap_and_check_risk(driver)
             elif attempt == 0:

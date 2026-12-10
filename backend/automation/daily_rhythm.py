@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from sqlalchemy import select
 
-from backend.config import XHS_BUNDLE_ID
+from backend.core.mobile_driver import driver_xhs_app_id, is_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.database import get_session
 from backend.models.orm import AppSetting, BrowseRule, Device, DeviceRhythmState, PublishTask, RhythmSessionLog
@@ -78,7 +78,7 @@ async def exit_xhs_to_home_safe(
     try:
         await driver.press_home()
         if (force_terminate or in_curfew) and hasattr(driver, "terminate_app"):
-            await driver.terminate_app(XHS_BUNDLE_ID)
+            await driver.terminate_app(driver_xhs_app_id(driver))
         return True
     except Exception:
         return False
@@ -783,7 +783,7 @@ class DailyRhythmCoordinator:
             return False
 
         active_bundle = await rt.driver.active_app_bundle_id()
-        if active_bundle != XHS_BUNDLE_ID:
+        if not is_xhs_app_id(active_bundle):
             plan.idle_xhs_detected_at = None
             return False
 
@@ -872,7 +872,7 @@ class DailyRhythmCoordinator:
             if (not plan.curfew_home_pressed or plan.curfew_terminated_date != today_str) and not self._lock_for(udid).locked():
                 try:
                     await rt.driver.press_home()
-                    await rt.driver.terminate_app(XHS_BUNDLE_ID)
+                    await rt.driver.terminate_app(driver_xhs_app_id(rt.driver))
                     plan.curfew_home_pressed = True
                     plan.curfew_terminated_date = today_str
                     plan.last_exit_at = datetime.now(timezone.utc)
@@ -945,7 +945,7 @@ class DailyRhythmCoordinator:
                     await rt.driver.press_home()
                     home_ok = True
                     if cold_pct > 0 and random.randint(1, 100) <= cold_pct:
-                        await rt.driver.terminate_app(XHS_BUNDLE_ID)
+                        await rt.driver.terminate_app(driver_xhs_app_id(rt.driver))
                         did_cold = True
             except Exception:
                 home_ok = False

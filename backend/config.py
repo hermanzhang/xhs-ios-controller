@@ -26,7 +26,26 @@ WDA_PORT_BASE = 8100
 MJPEG_PORT_BASE = 9100
 MAX_MANAGED_DEVICES = 30
 
-XHS_BUNDLE_ID = "com.xingin.discover"
+XHS_IOS_BUNDLE_ID = "com.xingin.discover"
+XHS_ANDROID_PACKAGE = "com.xingin.xhs"
+XHS_BUNDLE_ID = XHS_IOS_BUNDLE_ID
+XHS_APP_IDS = frozenset({XHS_IOS_BUNDLE_ID, XHS_ANDROID_PACKAGE})
+ANDROID_LAUNCHER_PACKAGES = frozenset(
+    {
+        "com.android.launcher",
+        "com.android.launcher2",
+        "com.android.launcher3",
+        "com.google.android.apps.nexuslauncher",
+        "com.miui.home",
+        "com.huawei.android.launcher",
+        "com.hihonor.android.launcher",
+        "com.oppo.launcher",
+        "com.coloros.launcher",
+        "com.bbk.launcher2",
+        "com.sec.android.app.launcher",
+        "com.oneplus.launcher",
+    }
+)
 
 DEFAULT_SPINTAX_VARS = {
     "call": "宝子|姐妹|集美|亲",

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from PIL import Image
 
+from backend.automation.xml_normalizer import normalize_ui_xml
+
 
 PICKER_TAB_NAMES = frozenset({"全部", "视频", "照片", "实况图", "全屏图"})
 _DURATION_RE = re.compile(r"(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s|$)")
@@ -78,11 +80,12 @@ def _is_true(val: str | None) -> bool:
 
 
 def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout | None:
-    """Parse WDA accessibility XML of Xiaohongshu's media picker into structured cells & safe bounds."""
+    """Parse WDA or Android accessibility XML of Xiaohongshu's media picker into structured cells & safe bounds."""
     if not xml_text or not xml_text.strip():
         return None
+    norm_xml = normalize_ui_xml(xml_text, fallback_w=win_w, fallback_h=win_h)
     try:
-        root = ET.fromstring(xml_text)
+        root = ET.fromstring(norm_xml)
     except ET.ParseError:
         return None
 
@@ -157,7 +160,7 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
             if area > grid_area:
                 grid_area = area
                 grid_cv = el
-        elif _is_true(el.attrib.get("visible")) and 40 <= h <= 140 and y > win_h * 0.60:
+        elif _is_true(el.attrib.get("visible")) and min(40.0, win_h * 0.045) <= h <= max(140.0, win_h * 0.16) and y > win_h * 0.60:
             tray_tops.append(y)
 
     if grid_cv is None:
@@ -210,10 +213,11 @@ def parse_picker_xml(xml_text: str, win_w: float, win_h: float) -> PickerLayout 
             bval = (btn_el.attrib.get("value") or "").strip()
             is_selected = ("Selected" in btraits) or (bval == "1") or bname.isdigit()
         else:
-            bx = cx + cw - 30.0
-            by = cy + 5.0
-            bw = 25.0
-            bh = 25.0
+            pad = max(25.0, cw * 0.24)
+            bx = cx + cw - pad - max(5.0, cw * 0.04)
+            by = cy + max(5.0, ch * 0.04)
+            bw = pad
+            bh = pad
             btn_vis = (by + bh / 2.0) >= (header_bottom + 4.0) and (by + bh / 2.0) <= (tray_top - 4.0)
             is_selected = False
 
@@ -454,11 +458,12 @@ def find_xml_action_button(
     *,
     include_accessible_rows: bool = False,
 ) -> tuple[float, float] | None:
-    """Fallback locator for Xiaohongshu buttons and list rows (e.g. '存草稿', '笔记内容声明', '含 AI 合成内容') in WDA XML."""
+    """Fallback locator for Xiaohongshu buttons and list rows (e.g. '存草稿', '笔记内容声明', '含 AI 合成内容') in WDA/Android XML."""
     if not xml_text or not xml_text.strip():
         return None
+    norm_xml = normalize_ui_xml(xml_text, fallback_w=win_w, fallback_h=win_h)
     try:
-        root = ET.fromstring(xml_text)
+        root = ET.fromstring(norm_xml)
     except ET.ParseError:
         return None
 
@@ -469,17 +474,19 @@ def find_xml_action_button(
         return None
 
     target_types = (
-        ("XCUIElementTypeButton", "XCUIElementTypeStaticText", "XCUIElementTypeOther")
+        ("XCUIElementTypeButton", "XCUIElementTypeSwitch", "XCUIElementTypeStaticText", "XCUIElementTypeOther")
         if include_accessible_rows
-        else ("XCUIElementTypeButton", "XCUIElementTypeStaticText")
+        else ("XCUIElementTypeButton", "XCUIElementTypeSwitch", "XCUIElementTypeStaticText")
     )
     type_rank = {
         "XCUIElementTypeButton": 0,
+        "XCUIElementTypeSwitch": 0,
         "XCUIElementTypeStaticText": 1,
         "XCUIElementTypeOther": 2,
     }
     candidates: list[tuple[int, int, float, float, float]] = []
 
+    max_row_h = max(110.0, win_h * 0.15)
     for el in root.iter():
         etype = el.attrib.get("type", "")
         if etype not in target_types:
@@ -492,7 +499,7 @@ def find_xml_action_button(
             continue
         if etype == "XCUIElementTypeOther":
             # Avoid giant container overlays; match only interactive row-sized accessible elements
-            if not _is_true(el.attrib.get("accessible")) or h > 110 or w < 24:
+            if not _is_true(el.attrib.get("accessible")) or h > max_row_h or w < 24:
                 continue
         x = _fattr(el, "x")
         y = _fattr(el, "y")

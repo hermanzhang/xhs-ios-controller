@@ -111,6 +111,8 @@ async def init_db() -> None:
         dev_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(devices)"))).fetchall()}
         if "reply_cooldown_until" not in dev_cols:
             await conn.execute(text("ALTER TABLE devices ADD COLUMN reply_cooldown_until DATETIME"))
+        if "platform" not in dev_cols:
+            await conn.execute(text("ALTER TABLE devices ADD COLUMN platform VARCHAR(16) DEFAULT 'ios'"))
 
         reply_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(replied_records)"))).fetchall()}
         if "fail_reason" not in reply_cols:

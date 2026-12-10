@@ -25,6 +25,7 @@ class DeviceOut(BaseModel):
     group_name: str
     ios_version: str
     model: str
+    platform: str = "ios"
     connection_type: str
     wda_port: int
     mjpeg_port: int

@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from backend.config import XHS_BUNDLE_ID
+from backend.config import XHS_BUNDLE_ID, XHS_IOS_BUNDLE_ID
 
 
 def format_exc_reason(exc: BaseException) -> str:
@@ -52,6 +52,9 @@ def _chunk_input_text(clean: str, *, humanize: bool) -> list[str]:
 
 class WDAClient:
     """Async HTTP client for WebDriverAgent running on an iOS device over USB port forwarding."""
+
+    platform: str = "ios"
+    xhs_app_id: str = XHS_IOS_BUNDLE_ID
 
     def __init__(
         self,
@@ -144,15 +147,6 @@ class WDAClient:
         resp = await self._request("GET", "/status", retry_on_timeout=True)
         resp.raise_for_status()
         return resp.json()
-
-    async def active_app_bundle_id(self) -> str:
-        try:
-            resp = await self._request("GET", "/wda/activeAppInfo", retries=1, retry_on_timeout=True, timeout=6.0)
-            if resp.status_code == 200:
-                return str(resp.json().get("value", {}).get("bundleId", "") or "")
-        except Exception:
-            pass
-        return ""
 
     async def is_healthy(self) -> bool:
         try:

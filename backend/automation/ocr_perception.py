@@ -12,7 +12,9 @@ from typing import Any
 
 from PIL import Image
 
+from backend.automation.xml_normalizer import normalize_ui_xml
 from backend.config import OCR_BINARY
+from backend.core.mobile_driver import is_home_launcher_app_id
 
 
 @dataclass
@@ -52,7 +54,7 @@ SCENE_LABELS: dict[str, str] = {
     "XHS_NOTE_DETAIL": "笔记详情页",
     "XHS_DM_CHAT": "私信对话",
     "XHS_SUBPAGE": "小红书二级页面",
-    "IOS_HOME": "iPhone 桌面",
+    "IOS_HOME": "手机桌面",
     "XHS_CAPTCHA_BLOCK": "风控验证码拦截",
     "XHS_LOGIN_EXPIRED": "登录失效拦截",
     "OTHER": "未知页面/桌面",
@@ -90,21 +92,11 @@ def _is_replied_cell_cue(text: str) -> bool:
 
 
 def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentCard]:
-    """Parse exact Unicode comment cards, buttons, and right-side thumbnail bounds from WDA XML."""
-    raw = (source_xml or "").strip()
-    if not raw or not raw.startswith("<"):
+    """Parse exact Unicode comment cards, buttons, and right-side thumbnail bounds from WDA/Android XML."""
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
         return []
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError:
-        return []
-
-    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
-    try:
-        app_w = max(float(app.attrib.get("width", 414)) if app is not None else 414.0, 1.0)
-        app_h = max(float(app.attrib.get("height", 896)) if app is not None else 896.0, 1.0)
-    except (TypeError, ValueError):
-        app_w, app_h = 414.0, 896.0
+    root, app_w, app_h = parsed
 
     badge_noise = {"你的粉丝", "（你的粉丝", "(你的粉丝", "作者", "关注", "互相关注", "去发布"}
     cards: list[ParsedCommentCard] = []
@@ -141,13 +133,25 @@ def parse_comment_notifications_from_xml(source_xml: str) -> list[ParsedCommentC
                 txt = (el.attrib.get("value") or el.attrib.get("label") or el.attrib.get("name") or "").strip()
                 if txt:
                     statics.append((ex, ey, ew, eh, txt, vis))
+            elif t == "XCUIElementTypeButton":
+                txt = (el.attrib.get("label") or el.attrib.get("name") or "").strip()
+                if not txt:
+                    raw_v = (el.attrib.get("value") or "").strip()
+                    if raw_v not in ("0", "1"):
+                        txt = raw_v
+                if txt:
+                    statics.append((ex, ey, ew, eh, txt, vis))
             elif t == "XCUIElementTypeTextView":
                 txt = (el.attrib.get("value") or el.attrib.get("label") or "").replace("\ufffc", " ").strip()
                 txt = re.sub(r"\s+", " ", txt)
                 if txt:
                     textviews.append((ex, ey, ew, eh, txt))
             elif t in ("XCUIElementTypeImage", "XCUIElementTypeOther") and vis:
-                if ex >= 0.78 * app_w and 25 <= ew <= 80 and 25 <= eh <= 80:
+                if (
+                    ex >= 0.76 * app_w
+                    and (0.05 * app_w <= ew <= 0.24 * app_w)
+                    and (0.025 * app_h <= eh <= 0.14 * app_h)
+                ):
                     thumbs.append((ex / app_w, ey / app_h, ew / app_w, eh / app_h))
 
         anchor = next(
@@ -341,13 +345,10 @@ def parse_comment_notifications(blocks: list[OCRBlock], source_xml: str = "") ->
 
 def extract_profile_note_cards(image_bytes: bytes, source_xml: str) -> list[dict[str, Any]]:
     """Extract {'title', 'cx', 'cy', 'cover_bytes'} dicts for visible published note cards on XHS_PROFILE."""
-    raw = (source_xml or "").strip()
-    if not raw or not raw.startswith("<"):
+    parsed = _parse_xml_root(source_xml)
+    if parsed is None:
         return []
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError:
-        return []
+    root, aw, ah = parsed
 
     img: Image.Image | None = None
     pw, ph = 0, 0
@@ -357,13 +358,6 @@ def extract_profile_note_cards(image_bytes: bytes, source_xml: str) -> list[dict
             pw, ph = img.size
         except Exception:
             img = None
-
-    app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
-    try:
-        aw = max(float(app.attrib.get("width", 414)) if app is not None else 414.0, 1.0)
-        ah = max(float(app.attrib.get("height", 896)) if app is not None else 896.0, 1.0)
-    except (TypeError, ValueError):
-        aw, ah = 414.0, 896.0
 
     results: list[dict[str, Any]] = []
     skip_texts = {"笔记", "视频", "日常", "收藏", "赞过", "草稿箱"}
@@ -535,6 +529,7 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
     xml_tabs = xml_feed.get("tab_bar") or {}
     xml_top_channels = xml_feed.get("top_channels") or {}
     xml_app_name = str(xml_feed.get("app_name") or "").lower()
+    xml_bundle_id = str(xml_feed.get("bundle_id") or "").lower()
 
     top_joined = " | ".join(b.text for b in blocks if b.cy <= 0.22)
     xml_search = parse_xml_search_ui(source_xml) if source_xml else {}
@@ -559,8 +554,10 @@ async def analyze_screen(image_bytes: bytes, source_xml: str = "") -> ScreenPerc
         )
     )
 
-    if xml_app_name in ("springboard", "com.apple.springboard") or (
-        {"App Store", "设置", "Safari 浏览器"} <= {b.text.strip() for b in blocks}
+    if (
+        is_home_launcher_app_id(xml_app_name)
+        or is_home_launcher_app_id(xml_bundle_id)
+        or ({"App Store", "设置", "Safari 浏览器"} <= {b.text.strip() for b in blocks})
     ):
         scene = "IOS_HOME"
     elif (
@@ -1026,7 +1023,7 @@ def _is_input_placeholder(text: str) -> bool:
 
 
 def _parse_xml_root(source_xml: str) -> tuple[ET.Element, float, float] | None:
-    raw = (source_xml or "").strip()
+    raw = normalize_ui_xml(source_xml).strip()
     if not raw or not raw.startswith("<"):
         return None
     try:
@@ -1321,6 +1318,7 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
     """
     result: dict[str, Any] = {
         "app_name": "",
+        "bundle_id": "",
         "tab_bar": {},
         "back_btn": None,
         "search_btn": None,
@@ -1338,6 +1336,7 @@ def parse_xml_feed_ui(source_xml: str) -> dict[str, Any]:
     app = root if root.tag == "XCUIElementTypeApplication" else root.find(".//XCUIElementTypeApplication")
     if app is not None:
         result["app_name"] = (app.attrib.get("name") or app.attrib.get("bundleId") or "").strip()
+        result["bundle_id"] = (app.attrib.get("bundleId") or "").strip()
 
     result["tab_bar"] = parse_xml_tab_bar(source_xml)
 

@@ -160,10 +160,10 @@ async def consult_som_vlm(
     el_index = "\n".join(el_lines) if el_lines else "(无可点控件编号)"
 
     system_prompt = (
-        "你是 iOS 小红书自动化防跑偏视觉审计与脱困助手（Set-of-Mark 模式）。\n"
+        "你是小红书手机自动化（iOS/Android）防跑偏视觉审计与脱困助手（Set-of-Mark 模式）。\n"
         "截图上已经为可点击控件标注了编号框 #1..#N。请你严格基于画面判断当前页面类型，并给出下一步最安全的脱困/纠偏动作。\n"
         "严禁瞎编坐标；选择 tap 时必须给出列表中真实存在的 element_id。\n"
-        "若画面是 iPhone 桌面或非小红书 App，action 返回 launch_xhs。\n"
+        "若画面是手机桌面或非小红书 App，action 返回 launch_xhs。\n"
         "若画面有活动弹窗/升级弹窗/权限弹窗遮挡，找到关闭/跳过/我知道了按钮并 tap。\n"
         "若画面是通知页/私信页/笔记详情页且需要返回首页，action 返回 back 或点击左上角返回按钮。\n"
         "若完全无法恢复或触发异常页面，action 返回 abort。\n"

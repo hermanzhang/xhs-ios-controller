@@ -33,9 +33,9 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
       <section className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: '1rem' }}>iOS 18 真机接入与 WDA 部署检查</h2>
+            <h2 style={{ margin: 0, fontSize: '1rem' }}>iOS / Android 真机接入与环境部署检查</h2>
             <p className="muted" style={{ margin: '0.25rem 0 0' }}>
-              插上数据线后，每台手机自动分配独立端口池；若系统首次未装 WDA，请先运行一次项目脚本 <code>./scripts/setup_wda.sh</code> 完成签名。
+              插上数据线即可同时自动发现 iPhone（WDA 独立端口池）与 Android（开启「USB 调试」后经 ADB / uiautomator2 直连）。
             </p>
           </div>
           <button
@@ -68,6 +68,14 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
             {diag?.has_signing_identity ? <CheckCircle2 size={18} color="var(--ok)" /> : <XCircle size={18} color="var(--warn)" />}
             <span>Apple 签名证书：{diag?.has_signing_identity ? '已就绪' : '需在 Xcode 登录 Apple ID'}</span>
           </div>
+          <div className="info-box" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            {diag?.adb_installed ? <CheckCircle2 size={18} color="var(--ok)" /> : <XCircle size={18} color="var(--warn)" />}
+            <span>Android ADB：{diag?.adb_installed ? '已就绪' : '未安装 (brew install android-platform-tools)'}</span>
+          </div>
+          <div className="info-box" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            {diag?.uiautomator2_installed ? <CheckCircle2 size={18} color="var(--ok)" /> : <XCircle size={18} color="var(--warn)" />}
+            <span>Android uiautomator2：{diag?.uiautomator2_installed ? '已就绪' : '未安装（将使用 ADB 降级）'}</span>
+          </div>
         </div>
       </section>
 
@@ -87,19 +95,29 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
               </tr>
             </thead>
             <tbody>
-              {devices.map((d) => (
+              {devices.map((d) => {
+                const isAndroid = d.platform === 'android';
+                return (
                 <tr key={d.udid}>
                   <td data-label="设备备注">
-                    <strong>{d.alias || d.name}</strong>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <strong>{d.alias || d.name}</strong>
+                      <span
+                        className={`status-pill ${isAndroid ? 'running' : ''}`}
+                        style={{ fontSize: '0.68rem', padding: '0.08rem 0.42rem' }}
+                      >
+                        {isAndroid ? 'Android' : 'iOS'}
+                      </span>
+                    </div>
                     <div className="muted">小红书：{d.xhs_account || '未填写'} · 分组：{d.group_name}</div>
                     <div className="muted" style={{ fontSize: '0.72rem' }}>{d.udid}</div>
                   </td>
                   <td data-label="系统">
-                    iOS {d.ios_version}
+                    {isAndroid ? (d.ios_version || 'Android') : `iOS ${d.ios_version}`}
                     <div className="muted">{d.connection_type.toUpperCase()}</div>
                   </td>
                   <td data-label="端口">
-                    WDA:{d.wda_port} / MJPEG:{d.mjpeg_port}
+                    {isAndroid ? 'ADB USB 直连' : `WDA:${d.wda_port} / MJPEG:${d.mjpeg_port}`}
                   </td>
                   <td data-label="值守范围">
                     {d.worker_mode === 'both' ? '评论+私信' : d.worker_mode === 'comments' ? '仅评论区' : '仅私信'}
@@ -109,7 +127,11 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
                     {d.active_start} ~ {d.active_end}
                   </td>
                   <td data-label="开发者模式">
-                    {d.developer_mode ? (
+                    {isAndroid ? (
+                      <span className={`status-pill ${d.wda_ready ? 'running' : 'paused_captcha'}`}>
+                        {d.wda_ready ? 'ADB 已授权' : '待授权 USB 调试'}
+                      </span>
+                    ) : d.developer_mode ? (
                       <span className="status-pill running">已开启</span>
                     ) : (
                       <span className="status-pill paused_captcha">未开启</span>
@@ -121,7 +143,8 @@ export const DevicesTab: React.FC<Props> = ({ devices, status, onRefresh, notify
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

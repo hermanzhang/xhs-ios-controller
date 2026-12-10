@@ -6,6 +6,8 @@ from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
+from backend.config import XHS_ANDROID_PACKAGE, XHS_IOS_BUNDLE_ID
+
 ScreenScene = Literal[
     "XHS_MESSAGES_LIST",
     "XHS_COMMENT_NOTIFICATIONS",
@@ -48,6 +50,7 @@ class VirtualDeviceSession:
 
     udid: str
     alias: str = "演示虚拟机-AI穿搭"
+    platform: str = "ios"
     scene: ScreenScene = "XHS_MESSAGES_LIST"
     note_title: str = "秋日美拉德风衣AI穿搭灵感"
     pending_input: str = ""
@@ -87,6 +90,16 @@ class VirtualDeviceSession:
     sim_extra_category: str = ""
     sim_category_bar_scrolled: bool = False
     sim_drift_once_to_wrong_page: bool = False
+
+    @property
+    def xhs_app_id(self) -> str:
+        return XHS_ANDROID_PACKAGE if self.platform == "android" else XHS_IOS_BUNDLE_ID
+
+    async def close(self) -> None:
+        return None
+
+    async def active_app_bundle_id(self) -> str:
+        return "" if self.cold_closed else self.xhs_app_id
 
     async def is_healthy(self) -> bool:
         return True

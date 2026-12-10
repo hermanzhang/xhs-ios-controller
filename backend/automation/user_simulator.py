@@ -26,7 +26,8 @@ from backend.automation.recent_browser import (
     set_device_action_state,
     simulate_note_reading,
 )
-from backend.config import SCREENSHOT_DIR, XHS_BUNDLE_ID
+from backend.config import SCREENSHOT_DIR
+from backend.core.mobile_driver import driver_xhs_app_id, is_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import format_exc_reason
@@ -639,7 +640,7 @@ class FreeBrowseSimulator:
             await driver.swipe_norm(0.84, 0.155, 0.22, 0.155, duration_ms=300, bezier=True)
             await self._sleep_cancellable(state, random.uniform(0.65, 0.95))
         elif action == "launch_xhs":
-            await driver.launch_app(XHS_BUNDLE_ID)
+            await driver.launch_app(driver_xhs_app_id(driver))
             await self._sleep_cancellable(state, random.uniform(1.1, 1.6))
         elif action == "abort":
             state.running = False
@@ -670,7 +671,7 @@ class FreeBrowseSimulator:
             elif home_tab:
                 await driver.tap_norm(home_tab.cx, home_tab.cy)
             elif perc.scene == "IOS_HOME":
-                await driver.launch_app(XHS_BUNDLE_ID)
+                await driver.launch_app(driver_xhs_app_id(driver))
             else:
                 # On sub-pages (e.g. 收到的评论和@, 笔记详情) there is no bottom tab bar: tap top-left back first
                 xml_back = xml_ui.get("back_btn")
@@ -816,15 +817,15 @@ class FreeBrowseSimulator:
         if is_virtual or not hasattr(driver, "active_app_bundle_id"):
             return True
         bundle = await driver.active_app_bundle_id()
-        if not bundle or bundle == XHS_BUNDLE_ID:
+        if not bundle or is_xhs_app_id(bundle):
             return True
         self._record_event(state, "app_recovered", f"检测到前台切出小红书({bundle})，尝试拉回前台")
         try:
-            await driver.launch_app(XHS_BUNDLE_ID)
+            await driver.launch_app(driver_xhs_app_id(driver))
             if not await self._sleep_cancellable(state, random.uniform(1.0, 1.5)):
                 return False
             bundle2 = await driver.active_app_bundle_id()
-            return (not bundle2) or bundle2 == XHS_BUNDLE_ID
+            return (not bundle2) or is_xhs_app_id(bundle2)
         except Exception:
             return False
 
@@ -1042,7 +1043,7 @@ class FreeBrowseSimulator:
             if perc.scene in ("XHS_HOME_FEED", "XHS_SEARCH_RESULTS"):
                 return perc.scene
             if perc.scene == "IOS_HOME":
-                await driver.launch_app(XHS_BUNDLE_ID)
+                await driver.launch_app(driver_xhs_app_id(driver))
                 await asyncio.sleep(0.2 if is_virtual else 1.2)
                 continue
             xml_ui = parse_xml_feed_ui(getattr(perc, "source_xml", ""))
@@ -1088,7 +1089,7 @@ class FreeBrowseSimulator:
             elif state.channel_switches % 2 == 1:
                 state.active_search_keyword = ""
                 state.current_channel_label = "发现"
-                await driver.launch_app(XHS_BUNDLE_ID)
+                await driver.launch_app(driver_xhs_app_id(driver))
                 await self._sleep_cancellable(state, 0.2 if is_virtual else 1.2)
                 perc, _ = await check_screen_safe(driver)
                 home_tab = find_block([b for b in perc.blocks if b.cy > 0.88 and b.cx < 0.25], ("首页",))
@@ -1255,7 +1256,7 @@ class FreeBrowseSimulator:
                     )
 
                 await set_device_action_state(self.manager, udid, self._progress_label(state))
-                await rt.driver.launch_app(XHS_BUNDLE_ID)
+                await rt.driver.launch_app(driver_xhs_app_id(rt.driver))
                 if not await self._sleep_cancellable(state, 0.2 if is_virtual else 1.5):
                     return
 
