@@ -220,6 +220,8 @@ export interface NoteInteractionGroup {
 export interface PublishTaskItem {
   id: number;
   device_udid: string;
+  target_platform?: 'xiaohongshu' | 'youtube';
+  youtube_visibility?: 'public' | 'unlisted' | 'private';
   title: string;
   content: string;
   tags: string[];

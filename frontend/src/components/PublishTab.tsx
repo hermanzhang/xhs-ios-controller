@@ -26,6 +26,17 @@ const STATUS_LABEL: Record<PublishTaskItem['status'], string> = {
   cancelled: '已取消',
 };
 
+const PLATFORM_LABEL: Record<'xiaohongshu' | 'youtube', string> = {
+  xiaohongshu: '小红书',
+  youtube: 'YouTube Shorts',
+};
+
+const VISIBILITY_LABEL: Record<'public' | 'unlisted' | 'private', string> = {
+  public: '公开',
+  unlisted: '不公开列出',
+  private: '私享',
+};
+
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|avi|mkv|webm)(?:$|\?)/i;
 
 const isVideoFile = (f: File): boolean =>
@@ -38,6 +49,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
   const [browseLogs, setBrowseLogs] = useState<PublishBrowseLogItem[]>([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
+  const [platformFilter, setPlatformFilter] = useState('');
   const [udidFilter, setUdidFilter] = useState('');
   const [inspectTask, setInspectTask] = useState<PublishTaskItem | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -49,6 +61,8 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
 
   // Manual submission form state
   const [deviceUdid, setDeviceUdid] = useState('');
+  const [targetPlatform, setTargetPlatform] = useState<'xiaohongshu' | 'youtube'>('xiaohongshu');
+  const [youtubeVisibility, setYoutubeVisibility] = useState<'public' | 'unlisted' | 'private'>('public');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [tags, setTags] = useState('AI穿搭,美拉德穿搭,显瘦搭配');
@@ -69,6 +83,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
       const params = new URLSearchParams();
       if (statusFilter) params.set('status', statusFilter);
       if (sourceFilter) params.set('source', sourceFilter);
+      if (platformFilter) params.set('target_platform', platformFilter);
       if (udidFilter) params.set('device_udid', udidFilter);
       const [data, logs, rhythmData] = await Promise.all([
         apiFetch<PublishTaskItem[]>(`/api/publish/tasks?${params.toString()}`),
@@ -81,7 +96,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
     } catch {
       // Ignore transient polling error
     }
-  }, [statusFilter, sourceFilter, udidFilter]);
+  }, [statusFilter, sourceFilter, platformFilter, udidFilter]);
 
   useEffect(() => {
     void loadTasks();
@@ -106,10 +121,27 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
     }
   }, [inspectTask?.id]);
 
-  const curlSnippet = `curl -X POST http://127.0.0.1:8765/api/publish \\
+  const isYouTube = targetPlatform === 'youtube';
+
+  const curlSnippet = isYouTube
+    ? `curl -X POST http://127.0.0.1:8765/api/publish \\
   -H "Content-Type: application/json" \\
   -d '{
     "device_udid": "${deviceUdid || (devices[0]?.udid ?? '')}",
+    "target_platform": "youtube",
+    "youtube_visibility": "${youtubeVisibility}",
+    "title": "Autumn Trench Coat AI Lookbook",
+    "tags": ["Shorts", "OOTD", "AIStyle"],
+    "videos": ["/绝对路径/short.mp4"],
+    "mode": "publish",
+    "mark_ai_content": true,
+    "auto_resume_worker": true
+  }'`
+    : `curl -X POST http://127.0.0.1:8765/api/publish \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "device_udid": "${deviceUdid || (devices[0]?.udid ?? '')}",
+    "target_platform": "xiaohongshu",
     "title": "秋日美拉德风衣AI穿搭",
     "content": "氛围感直接拉满，小个子也能穿出大长腿~",
     "tags": ["AI穿搭", "美拉德风衣"],
@@ -126,7 +158,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) {
-      notify('请填写笔记标题');
+      notify(isYouTube ? '请填写 YouTube Shorts 标题' : '请填写笔记标题');
       return;
     }
     setSubmitting(true);
@@ -134,17 +166,24 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
       if (selectedFiles.length > 0) {
         const videoFiles = selectedFiles.filter(isVideoFile);
         const imageFiles = selectedFiles.filter((f) => !isVideoFile(f));
+        if (isYouTube && videoFiles.length === 0) {
+          notify('YouTube Shorts 发布仅支持上传视频文件（MP4/MOV/M4V/WebM）');
+          setSubmitting(false);
+          return;
+        }
         if (videoFiles.length > 0 && imageFiles.length > 0) {
           notify('暂不支持同时上传视频和图片，请分开发布');
           setSubmitting(false);
           return;
         }
         if (videoFiles.length > 1) {
-          notify('视频笔记每次仅支持上传 1 个视频');
+          notify('每次仅支持上传 1 个视频');
           setSubmitting(false);
           return;
         }
         const fd = new FormData();
+        fd.append('target_platform', targetPlatform);
+        fd.append('youtube_visibility', youtubeVisibility);
         fd.append('title', title.trim());
         fd.append('content', content.trim());
         fd.append('tags', tags);
@@ -152,8 +191,10 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
         fd.append('mode', mode);
         fd.append('source', 'ui');
         fd.append('mark_ai_content', String(markAiContent));
-        fd.append('item_keywords', itemKeywords);
-        fd.append('reply_template', replyTemplate);
+        if (!isYouTube) {
+          fd.append('item_keywords', itemKeywords);
+          fd.append('reply_template', replyTemplate);
+        }
         fd.append('auto_resume_worker', String(autoResume));
         fd.append('respect_golden_window', String(respectGoldenWindow));
         selectedFiles.forEach((f) => fd.append('files', f));
@@ -162,15 +203,17 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
         const data = (await resp.json()) as { message: string };
         notify(data.message);
       } else {
-        const images = imagePathsText
+        const rawLines = imagePathsText
           .split('\n')
           .map((s) => s.trim())
           .filter(Boolean);
-        if (images.length === 0) {
-          notify('请上传图片或视频文件，或在下方填写本地路径/URL');
+        if (rawLines.length === 0) {
+          notify(isYouTube ? '请上传 1 个视频文件，或在下方填写视频路径/URL' : '请上传图片或视频文件，或在下方填写本地路径/URL');
           setSubmitting(false);
           return;
         }
+        const videoPaths = isYouTube ? rawLines : rawLines.filter(isVideoUrl);
+        const imagePaths = isYouTube ? [] : rawLines.filter((u) => !isVideoUrl(u));
         const tagList = tags
           .replace(/，/g, ',')
           .split(',')
@@ -180,17 +223,20 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
           method: 'POST',
           body: JSON.stringify({
             device_udid: deviceUdid || null,
+            target_platform: targetPlatform,
+            youtube_visibility: youtubeVisibility,
             title: title.trim(),
             content: content.trim(),
             tags: tagList,
-            images,
+            images: imagePaths,
+            videos: videoPaths,
             mode,
             source: 'ui',
             mark_ai_content: markAiContent,
             auto_resume_worker: autoResume,
             respect_golden_window: respectGoldenWindow,
             link_mapping:
-              itemKeywords.trim() || replyTemplate.trim()
+              !isYouTube && (itemKeywords.trim() || replyTemplate.trim())
                 ? { item_keywords: itemKeywords, reply_template: replyTemplate }
                 : null,
           }),
@@ -315,6 +361,11 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
               <option value="failed">失败</option>
               <option value="cancelled">已取消</option>
             </select>
+            <select aria-label="按平台筛选" value={platformFilter} onChange={(e) => setPlatformFilter(e.target.value)} style={{ minBlockSize: '36px', borderRadius: '8px', border: '1px solid var(--border)', paddingInline: '0.55rem', background: 'var(--bg-page)', color: 'var(--text-main)' }}>
+              <option value="">全部平台</option>
+              <option value="xiaohongshu">小红书</option>
+              <option value="youtube">YouTube Shorts</option>
+            </select>
             <select aria-label="按设备筛选" value={udidFilter} onChange={(e) => setUdidFilter(e.target.value)} style={{ minBlockSize: '36px', borderRadius: '8px', border: '1px solid var(--border)', paddingInline: '0.55rem', background: 'var(--bg-page)', color: 'var(--text-main)' }}>
               <option value="">全部设备</option>
               {devices.map((d) => (
@@ -383,8 +434,14 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                   <tr key={t.id}>
                     <td data-label="任务">
                       <strong>#{t.id}</strong>
-                      <div>
-                        <span className={`status-pill ${t.source === 'api' ? 'online' : ''}`} style={{ marginBlockStart: '0.2rem' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem', marginBlockStart: '0.2rem' }}>
+                        <span
+                          className={`status-pill ${t.target_platform === 'youtube' ? 'paused_captcha' : ''}`}
+                          style={{ fontSize: '0.7rem' }}
+                        >
+                          {PLATFORM_LABEL[t.target_platform || 'xiaohongshu'] || '小红书'}
+                        </span>
+                        <span className={`status-pill ${t.source === 'api' ? 'online' : ''}`} style={{ fontSize: '0.7rem' }}>
                           {SOURCE_LABEL[t.source] || t.source}
                         </span>
                       </div>
@@ -439,7 +496,12 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                     </td>
                     <td data-label="设备">
                       <div>{devices.find((d) => d.udid === t.device_udid)?.alias || t.device_udid.slice(0, 10)}</div>
-                      <span className="muted">{t.mode === 'draft' ? '存草稿箱' : '直接发布'}</span>
+                      <span className="muted">
+                        {t.mode === 'draft' ? '存草稿' : '直接发布'}
+                        {t.target_platform === 'youtube' && t.mode !== 'draft'
+                          ? ` · ${VISIBILITY_LABEL[t.youtube_visibility || 'public'] || '公开'}`
+                          : ''}
+                      </span>
                     </td>
                     <td data-label="状态">
                       <span
@@ -465,7 +527,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                           {(t.reschedule_count ?? 0) > 0 ? ` · 已顺延/重抽 ${t.reschedule_count} 次` : ''}
                         </div>
                       )}
-                      {t.mode === 'publish' && (
+                      {t.mode === 'publish' && t.target_platform !== 'youtube' && (
                         <div className="toolbar" style={{ marginBlockStart: '0.25rem', gap: '0.35rem' }}>
                           {t.within_recent_window && (
                             <span className="status-pill online" style={{ fontSize: '0.72rem' }}>
@@ -483,7 +545,7 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
                         <button type="button" className="btn btn-sm" onClick={() => setInspectTask(t)}>
                           <Eye size={13} /> 详情
                         </button>
-                        {t.status === 'completed' && t.mode === 'publish' && (
+                        {t.status === 'completed' && t.mode === 'publish' && t.target_platform !== 'youtube' && (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -641,6 +703,22 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
 
           <div className="form-grid">
             <div className="field">
+              <label htmlFor="pub-platform">目标发布平台</label>
+              <select
+                id="pub-platform"
+                value={targetPlatform}
+                onChange={(e) => {
+                  const next = e.target.value as 'xiaohongshu' | 'youtube';
+                  setTargetPlatform(next);
+                  setSelectedFiles([]);
+                  if (fileInputRef.current) fileInputRef.current.value = '';
+                }}
+              >
+                <option value="xiaohongshu">小红书（图文 / 视频笔记）</option>
+                <option value="youtube">YouTube Shorts（竖屏短视频）</option>
+              </select>
+            </div>
+            <div className="field">
               <label htmlFor="pub-dev">目标发布设备</label>
               <select id="pub-dev" value={deviceUdid} onChange={(e) => setDeviceUdid(e.target.value)}>
                 <option value="">自动选择第一台在线就绪设备</option>
@@ -655,35 +733,72 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
             <div className="field">
               <label htmlFor="pub-mode">发布方式</label>
               <select id="pub-mode" value={mode} onChange={(e) => setMode(e.target.value as 'publish' | 'draft')}>
-                <option value="publish">直接点击发布笔记</option>
-                <option value="draft">自动填好后存草稿箱</option>
+                <option value="publish">{isYouTube ? '直接上传 Shorts' : '直接点击发布笔记'}</option>
+                <option value="draft">{isYouTube ? '保存到 YouTube 草稿' : '自动填好后存草稿箱'}</option>
               </select>
             </div>
+            {isYouTube && (
+              <div className="field">
+                <label htmlFor="pub-yt-vis">YouTube 可见性</label>
+                <select
+                  id="pub-yt-vis"
+                  value={youtubeVisibility}
+                  onChange={(e) => setYoutubeVisibility(e.target.value as 'public' | 'unlisted' | 'private')}
+                >
+                  <option value="public">公开 (Public)</option>
+                  <option value="unlisted">不公开列出 (Unlisted)</option>
+                  <option value="private">私享 (Private)</option>
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="field">
-            <label htmlFor="pub-title">笔记标题（小红书建议 20 字以内）</label>
-            <input id="pub-title" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：秋日美拉德风衣 AI 穿搭" />
+            <label htmlFor="pub-title">
+              {isYouTube ? 'YouTube Shorts 标题（与 #标签 合计 ≤100 字符）' : '笔记标题（小红书建议 20 字以内）'}
+            </label>
+            <input
+              id="pub-title"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder={isYouTube ? '例如：Autumn Trench Coat AI Lookbook' : '例如：秋日美拉德风衣 AI 穿搭'}
+            />
           </div>
 
           <div className="field">
-            <label htmlFor="pub-content">笔记正文</label>
-            <textarea id="pub-content" value={content} onChange={(e) => setContent(e.target.value)} placeholder="写点穿搭心得或显瘦细节..." />
+            <label htmlFor="pub-content">{isYouTube ? '补充说明（可选，标题与标签后仍有余量时自动拼接）' : '笔记正文'}</label>
+            <textarea
+              id="pub-content"
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              placeholder={isYouTube ? '可选简短补充文案...' : '写点穿搭心得或显瘦细节...'}
+            />
           </div>
 
           <div className="field">
-            <label htmlFor="pub-tags">话题标签（逗号分隔，自动拼在正文末尾）</label>
+            <label htmlFor="pub-tags">
+              {isYouTube ? 'Shorts 话题标签（逗号分隔，自动拼为 #tag，建议带 Shorts）' : '话题标签（逗号分隔，自动拼在正文末尾）'}
+            </label>
             <input id="pub-tags" value={tags} onChange={(e) => setTags(e.target.value)} />
           </div>
 
           <div className="field">
-            <label htmlFor="pub-files">方式 A：选择本地图片（1~9 张）或视频文件（1 个 MP4/MOV/M4V/WebM）</label>
+            <label htmlFor="pub-files">
+              {isYouTube
+                ? '方式 A：选择本地短视频文件（1 个 MP4/MOV/M4V/WebM）'
+                : '方式 A：选择本地图片（1~9 张）或视频文件（1 个 MP4/MOV/M4V/WebM）'}
+            </label>
             <input
               ref={fileInputRef}
               id="pub-files"
               type="file"
-              accept="image/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp4,.mov,.m4v,.mkv,.webm"
-              multiple
+              accept={
+                isYouTube
+                  ? 'video/mp4,video/quicktime,video/x-m4v,video/webm,.mp4,.mov,.m4v,.mkv,.webm'
+                  : 'image/*,video/mp4,video/quicktime,video/x-m4v,video/webm,.mp4,.mov,.m4v,.mkv,.webm'
+              }
+              multiple={!isYouTube}
               onChange={(e) => setSelectedFiles(Array.from(e.target.files || []))}
             />
             {selectedFiles.length > 0 && (
@@ -696,30 +811,40 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
           </div>
 
           <div className="field">
-            <label htmlFor="pub-paths">方式 B：或填写 Mac 本地图片/视频路径或 HTTP URL（每行一个）</label>
+            <label htmlFor="pub-paths">
+              {isYouTube ? '方式 B：或填写 Mac 本地视频路径或 HTTP URL' : '方式 B：或填写 Mac 本地图片/视频路径或 HTTP URL（每行一个）'}
+            </label>
             <textarea
               id="pub-paths"
               value={imagePathsText}
               onChange={(e) => setImagePathsText(e.target.value)}
-              placeholder={'/Users/hermanzhang/Movies/outfit.mp4\n/Users/hermanzhang/Pictures/look1.jpg\nhttps://example.com/look2.jpg'}
+              placeholder={
+                isYouTube
+                  ? '/Users/hermanzhang/Movies/short.mp4\nhttps://example.com/short.mp4'
+                  : '/Users/hermanzhang/Movies/outfit.mp4\n/Users/hermanzhang/Pictures/look1.jpg\nhttps://example.com/look2.jpg'
+              }
             />
           </div>
 
-          <div className="info-box" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-            <strong>联动评论值守（可选）：发布后自动绑定单品回复模板</strong>
-            <div className="field">
-              <label htmlFor="pub-kws">单品关键词</label>
-              <input id="pub-kws" value={itemKeywords} onChange={(e) => setItemKeywords(e.target.value)} />
+          {!isYouTube && (
+            <div className="info-box" style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              <strong>联动评论值守（可选）：发布后自动绑定单品回复模板</strong>
+              <div className="field">
+                <label htmlFor="pub-kws">单品关键词</label>
+                <input id="pub-kws" value={itemKeywords} onChange={(e) => setItemKeywords(e.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="pub-reply">粉丝问链接时自动回复</label>
+                <input id="pub-reply" value={replyTemplate} onChange={(e) => setReplyTemplate(e.target.value)} />
+              </div>
             </div>
-            <div className="field">
-              <label htmlFor="pub-reply">粉丝问链接时自动回复</label>
-              <input id="pub-reply" value={replyTemplate} onChange={(e) => setReplyTemplate(e.target.value)} />
-            </div>
-          </div>
+          )}
 
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontWeight: 600 }}>
             <input type="checkbox" checked={markAiContent} onChange={(e) => setMarkAiContent(e.target.checked)} />
-            自动勾选小红书「AI 生成内容」自主声明（AI穿搭必选）
+            {isYouTube
+              ? '自动勾选 YouTube「已修改的内容 / Altered content」AI 声明（并自动设为非面向儿童）'
+              : '自动勾选小红书「AI 生成内容」自主声明（AI穿搭必选）'}
           </label>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
             <input type="checkbox" checked={autoResume} onChange={(e) => setAutoResume(e.target.checked)} />
@@ -796,6 +921,14 @@ export const PublishTab: React.FC<Props> = ({ devices, settings, onSaveSettings,
             </div>
 
             <div className="toolbar">
+              <span className={`status-pill ${currentInspect.target_platform === 'youtube' ? 'paused_captcha' : ''}`}>
+                平台：{PLATFORM_LABEL[currentInspect.target_platform || 'xiaohongshu'] || '小红书'}
+              </span>
+              {currentInspect.target_platform === 'youtube' && (
+                <span className="status-pill">
+                  可见性：{VISIBILITY_LABEL[currentInspect.youtube_visibility || 'public'] || '公开'}
+                </span>
+              )}
               <span className={`status-pill ${currentInspect.source === 'api' ? 'online' : ''}`}>
                 来源：{SOURCE_LABEL[currentInspect.source] || currentInspect.source}
               </span>

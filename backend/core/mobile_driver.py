@@ -7,6 +7,9 @@ from backend.config import (
     XHS_ANDROID_PACKAGE,
     XHS_APP_IDS,
     XHS_IOS_BUNDLE_ID,
+    YOUTUBE_ANDROID_PACKAGE,
+    YOUTUBE_APP_IDS,
+    YOUTUBE_IOS_BUNDLE_ID,
 )
 
 
@@ -67,6 +70,20 @@ def driver_xhs_app_id(driver: Any) -> str:
 
 def is_xhs_app_id(app_id: str) -> bool:
     return (app_id or "").strip() in XHS_APP_IDS
+
+
+def driver_youtube_app_id(driver: Any) -> str:
+    return YOUTUBE_ANDROID_PACKAGE if driver_platform(driver) == "android" else YOUTUBE_IOS_BUNDLE_ID
+
+
+def is_youtube_app_id(app_id: str) -> bool:
+    return (app_id or "").strip() in YOUTUBE_APP_IDS
+
+
+def driver_app_id_for_platform(driver: Any, target_platform: str) -> str:
+    if (target_platform or "").strip().lower() == "youtube":
+        return driver_youtube_app_id(driver)
+    return driver_xhs_app_id(driver)
 
 
 def is_home_launcher_app_id(app_id: str) -> bool:

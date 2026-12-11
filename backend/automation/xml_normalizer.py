@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
-_TAB_BAR_CUES = frozenset({"首页", "市集", "购物", "消息", "我", "发布"})
+_TAB_BAR_CUES = frozenset({"首页", "市集", "购物", "消息", "我", "发布", "Home", "Shorts", "Subscriptions", "You", "Create", "订阅内容", "创建"})
 _LAYOUT_BUTTON_CLASSES = frozenset({"linearlayout", "framelayout", "relativelayout", "constraintlayout"})
 _ALERT_ID_CUES = (
     "parentpanel",
@@ -228,7 +228,12 @@ def android_hierarchy_to_wda_xml(
         if pkg_counts
         else (max(all_pkg_counts.items(), key=lambda kv: kv[1])[0] if all_pkg_counts else "")
     )
-    app_name = "小红书" if primary_pkg == "com.xingin.xhs" else (primary_pkg or "AndroidApp")
+    if primary_pkg == "com.xingin.xhs":
+        app_name = "小红书"
+    elif primary_pkg == "com.google.android.youtube":
+        app_name = "YouTube"
+    else:
+        app_name = primary_pkg or "AndroidApp"
 
     out_app = ET.Element(
         "XCUIElementTypeApplication",

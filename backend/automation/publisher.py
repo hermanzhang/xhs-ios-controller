@@ -48,8 +48,9 @@ from backend.automation.photo_picker import (
 from backend.automation.recent_browser import RecentPublishBrowser
 from backend.automation.user_simulator import FreeBrowseSimulator
 from backend.automation.worker import WorkerRegistry
+from backend.automation.youtube_publisher import execute_real_youtube_short_publish
 from backend.config import PUBLISH_MEDIA_DIR
-from backend.core.mobile_driver import driver_xhs_app_id, is_android_driver, is_xhs_app_id
+from backend.core.mobile_driver import driver_xhs_app_id, driver_youtube_app_id, is_android_driver, is_xhs_app_id
 from backend.core.device_manager import DeviceManager
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import format_exc_reason
@@ -786,7 +787,11 @@ class PublishManager:
             clean_tags = _prepare_publish_tags(
                 req.tags, shuffle_tags=bool(getattr(setting, "publish_shuffle_tags", True))
             )
-            if req.mode == "publish" and bool(getattr(setting, "publish_precheck_enabled", True)):
+            if (
+                req.target_platform == "xiaohongshu"
+                and req.mode == "publish"
+                and bool(getattr(setting, "publish_precheck_enabled", True))
+            ):
                 risk_hits = _check_publish_compliance(req.title, req.content, clean_tags, safe_rules)
                 if risk_hits:
                     raise ValueError(
@@ -799,12 +804,15 @@ class PublishManager:
                 task_key,
                 perturb=bool(getattr(setting, "publish_media_perturb_enabled", True)),
             )
+            if req.target_platform == "youtube" and not any(is_video_path(p) for p in media_paths):
+                raise ValueError("YouTube Shorts 发布必须包含 1 个有效视频文件（MP4/MOV/M4V/WebM）")
 
             if req.mode == "publish" and media_hashes and bool(getattr(setting, "publish_media_dedup_enabled", True)):
                 cutoff_utc = datetime.now(timezone.utc) - timedelta(days=30)
                 past_tasks = (
                     await db.execute(
                         select(PublishTask).where(
+                            PublishTask.target_platform == req.target_platform,
                             PublishTask.mode == "publish",
                             PublishTask.status.in_(["queued", "running", "completed"]),
                             PublishTask.created_at >= cutoff_utc,
@@ -818,8 +826,9 @@ class PublishManager:
                         old_hashes = []
                     for nh in media_hashes:
                         if any(_hamming_distance(nh, oh) <= 5 for oh in old_hashes):
+                            prefix = "视频指纹去重拦截" if req.target_platform == "youtube" else "图片指纹去重拦截"
                             raise ValueError(
-                                f"图片指纹去重拦截：检测到与近期笔记《{old.title[:14]}》高度相似图片，请更换图片防止搬运判定"
+                                f"{prefix}：检测到与近期内容《{old.title[:14]}》高度相似素材，请更换素材防止搬运判定"
                             )
 
             media_json = json.dumps([str(p) for p in media_paths], ensure_ascii=False)
@@ -845,6 +854,7 @@ class PublishManager:
                         now_local,
                         stagger_idx=idx,
                         stagger_step=stagger_step,
+                        target_platform=req.target_platform,
                     )
                     sched_at = plan.scheduled_utc
                     win_expires = plan.window_expires_utc
@@ -854,6 +864,8 @@ class PublishManager:
 
                 row = PublishTask(
                     device_udid=udid,
+                    target_platform=req.target_platform,
+                    youtube_visibility=req.youtube_visibility,
                     title=req.title.strip(),
                     content=req.content.strip(),
                     tags_json=tags_json,
@@ -893,10 +905,12 @@ class PublishManager:
         stagger_step: int = 0,
         force_different_from: datetime | None = None,
         skip_task_id: int | None = None,
+        target_platform: str = "xiaohongshu",
     ) -> GoldenSchedulePlan:
         """Assign an open golden window plan with bounded multi-device stagger that never overflows slot end."""
         stmt = select(PublishTask).where(
             PublishTask.device_udid == udid,
+            PublishTask.target_platform == target_platform,
             PublishTask.mode == "publish",
             PublishTask.status.in_(["queued", "running", "completed"]),
         )
@@ -1086,6 +1100,9 @@ class PublishManager:
                 await self.workers.stop_device(task.device_udid, status="online", action_label="暂停值守·执行自动发布")
             media_paths = [Path(p) for p in json.loads(task.media_paths_json or "[]")]
             media_kind = "video" if any(is_video_path(p) for p in media_paths) else "image"
+            target_platform = (getattr(task, "target_platform", "xiaohongshu") or "xiaohongshu").strip().lower()
+            yt_visibility = (getattr(task, "youtube_visibility", "public") or "public").strip().lower()
+            is_youtube = target_platform == "youtube"
             await self._update_task(
                 task_id,
                 status="running",
@@ -1095,7 +1112,7 @@ class PublishManager:
             full_content = _format_full_content(task.content, tags)
 
             # Push in forward order so chronological bottom-up pickers align 01..N left-to-right;
-            # real-iOS picker matches each saved image/video visually regardless of album sort order.
+            # real-device picker matches each saved image/video visually regardless of album sort order.
             is_virtual_drv = isinstance(rt.driver, VirtualDeviceSession)
             for media_path in media_paths:
                 await rt.driver.save_media_to_photos(
@@ -1106,38 +1123,71 @@ class PublishManager:
                 await asyncio.sleep(0.1 if is_virtual_drv else random.uniform(0.85, 2.05))
 
             if is_virtual_drv:
-                await self._update_task(
-                    task_id,
-                    progress="演示机模拟进入小红书发布器选视频..." if media_kind == "video" else "演示机模拟进入小红书发布器选图...",
-                )
-                await asyncio.sleep(0.6)
-                if task.mark_ai_content:
-                    await self._update_task(task_id, progress="演示机模拟勾选「AI 生成内容」自主声明...")
-                    await asyncio.sleep(0.3)
-                await self._update_task(task_id, progress=f"正在填写标题与正文（{'存草稿' if task.mode == 'draft' else '直接发布'}）...")
+                if is_youtube:
+                    await self._update_task(task_id, progress="演示机模拟打开 YouTube Shorts 选视频...")
+                    await asyncio.sleep(0.5)
+                    if task.mark_ai_content:
+                        await self._update_task(task_id, progress="演示机模拟勾选 YouTube「已修改的内容 / Altered content」...")
+                        await asyncio.sleep(0.3)
+                    await self._update_task(
+                        task_id,
+                        progress=f"演示机模拟上传 YouTube Shorts（{'存草稿' if task.mode == 'draft' else yt_visibility}）...",
+                    )
+                else:
+                    await self._update_task(
+                        task_id,
+                        progress="演示机模拟进入小红书发布器选视频..." if media_kind == "video" else "演示机模拟进入小红书发布器选图...",
+                    )
+                    await asyncio.sleep(0.6)
+                    if task.mark_ai_content:
+                        await self._update_task(task_id, progress="演示机模拟勾选「AI 生成内容」自主声明...")
+                        await asyncio.sleep(0.3)
+                    await self._update_task(task_id, progress=f"正在填写标题与正文（{'存草稿' if task.mode == 'draft' else '直接发布'}）...")
                 rt.driver.publish_note(
                     task.title,
                     full_content,
                     len(media_paths),
                     mode=task.mode,
                     mark_ai_content=bool(task.mark_ai_content),
+                    target_platform=target_platform,
+                    youtube_visibility=yt_visibility,
                 )
                 await asyncio.sleep(0.6)
             else:
-                ok, err = await self._execute_real_xhs_publish(
-                    task_id,
-                    rt.driver,
-                    task.title,
-                    task.content,
-                    tags,
-                    len(media_paths),
-                    task.mode,
-                    bool(task.mark_ai_content),
-                    humanize_typing=bool(getattr(setting, "humanize_typing_enabled", True)) if setting else True,
-                    pre_warmup=bool(getattr(setting, "publish_pre_warmup_enabled", True)) if setting else True,
-                    media_paths=media_paths,
-                    media_kind=media_kind,
-                )
+                if is_youtube:
+                    async def _yt_prog(msg: str) -> None:
+                        await self._update_task(task_id, progress=msg)
+
+                    ok, err = await execute_real_youtube_short_publish(
+                        driver=rt.driver,
+                        title=task.title,
+                        content=task.content,
+                        tags=tags,
+                        mode=task.mode,
+                        visibility=yt_visibility,
+                        mark_ai_content=bool(task.mark_ai_content),
+                        humanize_typing=bool(getattr(setting, "humanize_typing_enabled", True)) if setting else True,
+                        pre_warmup=bool(getattr(setting, "publish_pre_warmup_enabled", True)) if setting else True,
+                        media_paths=media_paths,
+                        target_vectors=_load_target_vectors(media_paths),
+                        expected_durations=_load_target_durations(media_paths),
+                        update_progress=_yt_prog,
+                    )
+                else:
+                    ok, err = await self._execute_real_xhs_publish(
+                        task_id,
+                        rt.driver,
+                        task.title,
+                        task.content,
+                        tags,
+                        len(media_paths),
+                        task.mode,
+                        bool(task.mark_ai_content),
+                        humanize_typing=bool(getattr(setting, "humanize_typing_enabled", True)) if setting else True,
+                        pre_warmup=bool(getattr(setting, "publish_pre_warmup_enabled", True)) if setting else True,
+                        media_paths=media_paths,
+                        media_kind=media_kind,
+                    )
                 if not ok:
                     if err == "CAPTCHA_BLOCK":
                         await self._update_task(task_id, status="paused_captcha", progress="发布遇到风控验证，已暂停待人工", error=err, completed=True)
@@ -1159,11 +1209,12 @@ class PublishManager:
                             },
                         )
                         if setting and device:
+                            plat_cn = "YouTube Shorts" if is_youtube else "小红书笔记"
                             await send_alert_async(
                                 setting.webhook_enabled,
                                 setting.webhook_url,
                                 f"发布任务触发验证 [{device.alias}]",
-                                f"发布笔记《{task.title}》时触发风控弹窗，请人工接管。",
+                                f"发布{plat_cn}《{task.title}》时触发风控弹窗，请人工接管。",
                             )
                         return
                     await self._update_task(task_id, status="failed", progress="自动发布失败", error=err, completed=True)
@@ -1173,11 +1224,17 @@ class PublishManager:
                         except Exception:
                             pass
                     else:
-                        await exit_xhs_to_home_safe(rt.driver, setting=setting)
+                        if is_youtube and not is_virtual_drv:
+                            try:
+                                await rt.driver.press_home()
+                            except Exception:
+                                pass
+                        else:
+                            await exit_xhs_to_home_safe(rt.driver, setting=setting)
                     return
 
-            # Auto-register outfit link mapping if caller provided link_mapping parameters
-            if task.item_keywords.strip() or task.reply_template.strip():
+            # Auto-register outfit link mapping for Xiaohongshu tasks when caller provided link_mapping parameters
+            if (not is_youtube) and (task.item_keywords.strip() or task.reply_template.strip()):
                 async with get_session() as db:
                     db.add(
                         NoteLinkMapping(
@@ -1190,15 +1247,26 @@ class PublishManager:
                     )
                     await db.commit()
 
+            done_label = (
+                ("YouTube 草稿已保存" if task.mode == "draft" else "YouTube Shorts 发布成功")
+                if is_youtube
+                else ("已存草稿箱" if task.mode == "draft" else "发布成功")
+            )
             await self._update_task(
                 task_id,
                 status="completed",
-                progress="已存草稿箱" if task.mode == "draft" else "发布成功",
+                progress=done_label,
                 completed=True,
             )
 
             if task.auto_resume_worker and was_worker_running:
                 await self.workers.start_device(task.device_udid)
+            elif is_youtube:
+                if not is_virtual_drv:
+                    try:
+                        await rt.driver.press_home()
+                    except Exception:
+                        pass
             elif task.mode == "draft" or not (setting and bool(getattr(setting, "daily_rhythm_enabled", True))):
                 # Drafts and non-rhythm publishes won't trigger post-publish browse -> return phone to Home screen
                 await exit_xhs_to_home_safe(rt.driver, setting=setting)
@@ -1208,7 +1276,7 @@ class PublishManager:
                 task_id,
                 status="failed",
                 progress="发布异常",
-                error=format_exc_reason(exc),
+                error=format_exc_reason(exc, platform=rt.platform),
                 completed=True,
             )
             if task.auto_resume_worker and was_worker_running:

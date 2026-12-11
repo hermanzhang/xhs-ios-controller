@@ -30,6 +30,9 @@ XHS_IOS_BUNDLE_ID = "com.xingin.discover"
 XHS_ANDROID_PACKAGE = "com.xingin.xhs"
 XHS_BUNDLE_ID = XHS_IOS_BUNDLE_ID
 XHS_APP_IDS = frozenset({XHS_IOS_BUNDLE_ID, XHS_ANDROID_PACKAGE})
+YOUTUBE_IOS_BUNDLE_ID = "com.google.ios.youtube"
+YOUTUBE_ANDROID_PACKAGE = "com.google.android.youtube"
+YOUTUBE_APP_IDS = frozenset({YOUTUBE_IOS_BUNDLE_ID, YOUTUBE_ANDROID_PACKAGE})
 ANDROID_LAUNCHER_PACKAGES = frozenset(
     {
         "com.android.launcher",

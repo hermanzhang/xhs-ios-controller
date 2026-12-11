@@ -29,7 +29,7 @@ from backend.automation.reply_engine import cleanup_dirty_comment_records, decid
 from backend.automation.worker import WorkerRegistry
 from backend.config import DEFAULT_SPINTAX_VARS, PUBLISH_MEDIA_DIR, SCREENSHOT_DIR
 from backend.core.device_manager import DeviceManager
-from backend.core.mobile_driver import driver_xhs_app_id
+from backend.core.mobile_driver import driver_xhs_app_id, driver_youtube_app_id
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.database import get_db, get_session
 from backend.models.orm import (
@@ -242,6 +242,16 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
         await rt.driver.launch_app(driver_xhs_app_id(rt.driver))
         return ApiStatusResponse(ok=True, message="已拉起小红书")
+
+    @router.post("/devices/{udid}/launch-youtube")
+    async def launch_youtube(udid: str) -> ApiStatusResponse:
+        rt = manager.get_runtime(udid)
+        if not rt:
+            raise HTTPException(status_code=404, detail="设备未在线")
+        if rt.connection_type == "usb" and not rt.wda_ready:
+            raise HTTPException(status_code=400, detail="设备控制通道未就绪，请先连接 ADB 或启动 WDA")
+        await rt.driver.launch_app(driver_youtube_app_id(rt.driver))
+        return ApiStatusResponse(ok=True, message="已拉起 YouTube")
 
     @router.post("/devices/{udid}/home")
     async def home_device(udid: str) -> ApiStatusResponse:
@@ -1091,13 +1101,17 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
                             cover_url = f"/api/publish/media/{path_obj.parent.name}/{cover_obj.name}"
                     else:
                         cover_url = url
+        target_platform = getattr(t, "target_platform", "xiaohongshu") or "xiaohongshu"
+        youtube_visibility = getattr(t, "youtube_visibility", "public") or "public"
         within_window = False
-        if t.status == "completed" and t.mode == "publish" and t.completed_at is not None:
+        if target_platform == "xiaohongshu" and t.status == "completed" and t.mode == "publish" and t.completed_at is not None:
             comp = t.completed_at if t.completed_at.tzinfo else t.completed_at.replace(tzinfo=timezone.utc)
             within_window = (datetime.now(timezone.utc) - comp) <= timedelta(minutes=max(1, window_minutes))
         return {
             "id": t.id,
             "device_udid": t.device_udid,
+            "target_platform": target_platform,
+            "youtube_visibility": youtube_visibility,
             "title": t.title,
             "content": t.content,
             "tags": json.loads(t.tags_json or "[]"),
@@ -1168,6 +1182,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         tags: str = Form(""),
         device_udid: str = Form(""),
         group_name: str = Form(""),
+        target_platform: str = Form("xiaohongshu"),
+        youtube_visibility: str = Form("public"),
         mode: str = Form("publish"),
         source: str = Form("upload"),
         mark_ai_content: bool = Form(True),
@@ -1210,15 +1226,22 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             if len(uploaded_videos) > 1:
                 raise HTTPException(status_code=400, detail="视频笔记每次仅支持上传 1 个视频")
 
+            norm_platform = "youtube" if target_platform.strip().lower() == "youtube" else "xiaohongshu"
+            norm_vis = youtube_visibility.strip().lower() if youtube_visibility.strip().lower() in ("public", "unlisted", "private") else "public"
+            if norm_platform == "youtube" and not uploaded_videos:
+                raise HTTPException(status_code=400, detail="YouTube Shorts 发布仅支持上传视频文件（MP4/MOV/M4V/WebM）")
+
             tag_list = [t.strip() for t in tags.replace("，", ",").split(",") if t.strip()]
             link_mapping = (
                 PublishLinkMappingIn(item_keywords=item_keywords, reply_template=reply_template, dm_guide_text=dm_guide_text)
-                if (item_keywords.strip() or reply_template.strip())
+                if (norm_platform == "xiaohongshu" and (item_keywords.strip() or reply_template.strip()))
                 else None
             )
             req = PublishRequest(
                 device_udid=device_udid.strip() or None,
                 group_name=group_name.strip(),
+                target_platform=norm_platform,
+                youtube_visibility=norm_vis,
                 title=title,
                 content=content,
                 tags=tag_list,
@@ -1252,6 +1275,7 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
         device_udid: str = "",
         status: str = "",
         source: str = "",
+        target_platform: str = "",
         limit: int = Query(default=50, ge=1, le=200),
         db: AsyncSession = Depends(get_db),
     ) -> list[dict[str, Any]]:
@@ -1264,6 +1288,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             stmt = stmt.where(PublishTask.status == status)
         if source:
             stmt = stmt.where(PublishTask.source == source)
+        if target_platform:
+            stmt = stmt.where(PublishTask.target_platform == target_platform)
         rows = (await db.execute(stmt)).scalars().all()
         task_ids = [r.id for r in rows]
         counts: dict[int, int] = {}
@@ -1746,6 +1772,8 @@ def create_api_router(manager: DeviceManager, workers: WorkerRegistry, publisher
             row.tags_json = json.dumps(clean_tags, ensure_ascii=False)
         if body.mode is not None:
             row.mode = body.mode
+        if body.youtube_visibility is not None:
+            row.youtube_visibility = body.youtube_visibility
         if body.mark_ai_content is not None:
             row.mark_ai_content = body.mark_ai_content
         await db.commit()

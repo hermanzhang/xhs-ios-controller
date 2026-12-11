@@ -384,6 +384,7 @@ class RecentPublishBrowser:
             await db.execute(
                 select(PublishTask)
                 .where(
+                    PublishTask.target_platform == "xiaohongshu",
                     PublishTask.status == "completed",
                     PublishTask.mode == "publish",
                     PublishTask.completed_at.is_not(None),

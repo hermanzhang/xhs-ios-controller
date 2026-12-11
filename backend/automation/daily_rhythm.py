@@ -647,6 +647,7 @@ class DailyRhythmCoordinator:
             pub_rows = (
                 await db.execute(
                     select(PublishTask).where(
+                        PublishTask.target_platform == "xiaohongshu",
                         PublishTask.mode == "publish",
                         PublishTask.created_at >= start_utc - timedelta(days=1),
                     )

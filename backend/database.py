@@ -125,6 +125,12 @@ async def init_db() -> None:
         rule_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(browse_rules)"))).fetchall()}
         if "strict_match" not in rule_cols:
             await conn.execute(text("ALTER TABLE browse_rules ADD COLUMN strict_match BOOLEAN DEFAULT 0"))
+
+        pub_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(publish_tasks)"))).fetchall()}
+        if "target_platform" not in pub_cols:
+            await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN target_platform VARCHAR(24) DEFAULT 'xiaohongshu'"))
+        if "youtube_visibility" not in pub_cols:
+            await conn.execute(text("ALTER TABLE publish_tasks ADD COLUMN youtube_visibility VARCHAR(16) DEFAULT 'public'"))
     await seed_defaults()
 
 

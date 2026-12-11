@@ -328,14 +328,26 @@ class VirtualDeviceSession:
         else:
             self.last_pushed_media_type = "photo"
 
-    def publish_note(self, title: str, full_content: str, image_count: int, mode: str = "publish", mark_ai_content: bool = True) -> None:
+    def publish_note(
+        self,
+        title: str,
+        full_content: str,
+        image_count: int,
+        mode: str = "publish",
+        mark_ai_content: bool = True,
+        *,
+        target_platform: str = "xiaohongshu",
+        youtube_visibility: str = "public",
+    ) -> None:
         self.note_title = title
         self.published_notes.append(
             {
+                "platform": target_platform,
                 "title": title,
                 "content": full_content,
                 "images": str(image_count),
                 "mode": mode,
+                "visibility": youtube_visibility if target_platform == "youtube" else "",
                 "ai_declared": "true" if mark_ai_content else "false",
             }
         )

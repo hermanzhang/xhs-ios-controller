@@ -111,7 +111,7 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
   };
 
   const runGroupAction = async (
-    action: 'start_worker' | 'stop_worker' | 'launch_xhs' | 'swipe_up' | 'swipe_down' | 'home',
+    action: 'start_worker' | 'stop_worker' | 'launch_xhs' | 'launch_youtube' | 'swipe_up' | 'swipe_down' | 'home',
   ) => {
     const targets = selectedUdids.length > 0 ? selectedUdids : onlineDevices.map((d) => d.udid);
     if (targets.length === 0) {
@@ -239,6 +239,9 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
             </button>
             <button type="button" className="btn" onClick={() => runGroupAction('launch_xhs')}>
               <Smartphone size={15} /> 批量打开小红书
+            </button>
+            <button type="button" className="btn" onClick={() => runGroupAction('launch_youtube')}>
+              <Play size={15} /> 批量打开 YouTube
             </button>
             <button type="button" className="btn" onClick={() => runGroupAction('swipe_up')}>
               <ArrowUp size={15} /> 同步上滑
@@ -835,6 +838,13 @@ export const ScreenWallTab: React.FC<Props> = ({ devices, status, onRefresh, not
                   onClick={() => apiFetch(`/api/devices/${currentModalDevice.udid}/launch-xhs`, { method: 'POST' })}
                 >
                   打开小红书
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => apiFetch(`/api/devices/${currentModalDevice.udid}/launch-youtube`, { method: 'POST' })}
+                >
+                  打开 YouTube
                 </button>
                 <button
                   type="button"

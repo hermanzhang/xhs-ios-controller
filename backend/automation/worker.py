@@ -815,6 +815,7 @@ class DeviceWorker:
                     select(PublishTask)
                     .where(
                         PublishTask.device_udid == self.udid,
+                        PublishTask.target_platform == "xiaohongshu",
                         PublishTask.status == "completed",
                         PublishTask.mode != "draft",
                     )
@@ -904,7 +905,10 @@ class DeviceWorker:
             tasks = (
                 await db.execute(
                     select(PublishTask)
-                    .where(PublishTask.status == "completed")
+                    .where(
+                        PublishTask.target_platform == "xiaohongshu",
+                        PublishTask.status == "completed",
+                    )
                     .order_by(PublishTask.completed_at.desc(), PublishTask.id.desc())
                     .limit(30)
                 )
@@ -963,13 +967,25 @@ class DeviceWorker:
             draft_titles = {
                 (t or "").strip()
                 for t in (
-                    await db.execute(select(PublishTask.title).where(PublishTask.device_udid == self.udid, PublishTask.mode == "draft"))
+                    await db.execute(
+                        select(PublishTask.title).where(
+                            PublishTask.device_udid == self.udid,
+                            PublishTask.target_platform == "xiaohongshu",
+                            PublishTask.mode == "draft",
+                        )
+                    )
                 ).scalars().all()
             }
             pub_titles = {
                 (t or "").strip()
                 for t in (
-                    await db.execute(select(PublishTask.title).where(PublishTask.device_udid == self.udid, PublishTask.mode != "draft"))
+                    await db.execute(
+                        select(PublishTask.title).where(
+                            PublishTask.device_udid == self.udid,
+                            PublishTask.target_platform == "xiaohongshu",
+                            PublishTask.mode != "draft",
+                        )
+                    )
                 ).scalars().all()
             }
         # Only distrust draft titles that have never been confirmed published or replied to

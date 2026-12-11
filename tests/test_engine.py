@@ -6269,3 +6269,476 @@ async def test_android_adversarial_redteam_regressions(isolated_db, monkeypatch)
     v3 = await dm.spawn_virtual_device(platform="android")
     assert v2 != v3 and v2 in dm.runtimes and v3 in dm.runtimes
     await dm.stop()
+
+
+@pytest.mark.asyncio
+async def test_youtube_shorts_publish_bilingual_ios_android_and_api(isolated_db, monkeypatch, tmp_path) -> None:
+    """Verify cross-platform (iOS+Android) bilingual YouTube Shorts publisher, API, fleet launch, and XHS isolation."""
+    import io
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    import backend.automation.youtube_publisher as yt_mod
+    from backend.automation.ocr_perception import OCRBlock, ScreenPerception
+    from backend.automation.publisher import _load_target_durations, _load_target_vectors
+    from backend.automation.youtube_publisher import (
+        execute_real_youtube_short_publish,
+        format_youtube_shorts_caption,
+        parse_youtube_picker_xml,
+    )
+    from backend.config import YOUTUBE_ANDROID_PACKAGE, YOUTUBE_IOS_BUNDLE_ID
+    from backend.core.mobile_driver import driver_youtube_app_id, is_youtube_app_id
+    from backend.main import create_app, device_manager, publish_manager
+
+    # 1. Caption formatting respects YouTube Shorts 100-char ceiling & deduplicates hashtags
+    cap = format_youtube_shorts_caption(
+        "Autumn Trench Coat AI Lookbook #OOTD",
+        "Chic daily styling ideas for petite girls",
+        ["#OOTD", "Shorts", "AIStyle", "FallFashion"],
+        max_len=100,
+    )
+    assert len(cap) <= 100
+    assert cap.lower().count("#ootd") == 1
+    assert "#Shorts" in cap and "#AIStyle" in cap
+
+    # 2. Bilingual YouTube Picker XML parsing (iOS English + Android Chinese, excluding Camera tile)
+    ios_yt_picker = (
+        '<XCUIElementTypeApplication width="414" height="896">'
+        '<XCUIElementTypeButton type="XCUIElementTypeButton" name="Videos" value="1" visible="true" x="100" y="92" width="60" height="26"/>'
+        '<XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" visible="true" x="0" y="130" width="414" height="680">'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" index="0" label="Camera" visible="true" x="2" y="134" width="134" height="180"/>'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" index="1" label="Video 15 seconds" visible="true" x="140" y="134" width="134" height="180"/>'
+        '<XCUIElementTypeCell type="XCUIElementTypeCell" index="2" label="Video 0:02" visible="true" x="278" y="134" width="134" height="180"/>'
+        "</XCUIElementTypeCollectionView>"
+        "</XCUIElementTypeApplication>"
+    )
+    lay_ios = parse_youtube_picker_xml(ios_yt_picker, 414, 896)
+    assert lay_ios is not None and lay_ios.videos_tab_selected is True
+    assert len(lay_ios.cells) == 2  # Camera tile excluded
+    assert [c.duration_sec for c in lay_ios.cells] == [15, 2]
+
+    # 3. Create real 2-second test video and run full Android Chinese YouTube Shorts state machine
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not available")
+    target_img = Image.new("RGB", (240, 320), (35, 95, 195))
+    ImageDraw.Draw(target_img).ellipse([50, 70, 190, 210], fill=(245, 210, 60))
+    other_img = Image.new("RGB", (240, 320), (190, 60, 50))
+    t_png = tmp_path / "yt_src.png"
+    target_img.save(t_png)
+    vid_path = tmp_path / "short_01.mp4"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-loop", "1", "-t", "2.0", "-i", str(t_png),
+            "-vf", "format=yuv420p",
+            "-c:v", "libx264",
+            "-r", "10",
+            str(vid_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    target_vecs = _load_target_vectors([vid_path])
+    expected_durs = _load_target_durations([vid_path])
+
+    picker_im = Image.new("RGB", (1080, 2400), (18, 18, 22))
+    picker_im.paste(other_img.resize((352, 460)), (6, 360))
+    picker_im.paste(target_img.resize((352, 460)), (364, 360))
+    picker_buf = io.BytesIO()
+    picker_im.save(picker_buf, format="JPEG")
+    picker_jpg = picker_buf.getvalue()
+
+    blank_buf = io.BytesIO()
+    Image.new("RGB", (1080, 2400), (24, 24, 28)).save(blank_buf, format="JPEG")
+    blank_jpg = blank_buf.getvalue()
+
+    class _FakeAndroidYouTubeDriver:
+        platform = "android"
+        xhs_app_id = "com.xingin.xhs"
+
+        def __init__(self) -> None:
+            self.stage = "home"
+            self.launched: list[str] = []
+            self.typed: list[str] = []
+            self.kbd_hidden = False
+            self.visibility = "公开"
+            self.audience = "选择观众"
+            self.ai_checked = False
+            self.processing_ticks = 0
+            self.force_stuck_after_upload = False
+            self.force_risk = False
+            self.missing_ai_row = False
+
+        async def window_size(self) -> tuple[int, int]:
+            return (1080, 2400)
+
+        async def active_app_bundle_id(self) -> str:
+            return YOUTUBE_ANDROID_PACKAGE
+
+        async def launch_app(self, bundle_id: str = "") -> None:
+            self.launched.append(bundle_id)
+
+        async def press_home(self) -> None:
+            self.stage = "desktop"
+
+        async def press_back(self) -> None:
+            if self.stage in ("vis_page", "aud_page", "ai_page"):
+                self.stage = "details"
+
+        async def is_keyboard_visible(self) -> bool:
+            return False
+
+        async def hide_keyboard(self) -> bool:
+            self.kbd_hidden = True
+            return True
+
+        async def swipe_norm(self, *args, **kwargs) -> None:
+            return
+
+        async def input_text(self, text: str, submit: bool = False, **kwargs) -> None:
+            self.typed.append(text)
+
+        async def screenshot_bytes(self) -> bytes:
+            return picker_jpg if self.stage == "picker" else blank_jpg
+
+        async def source_xml(self) -> str:
+            if self.force_risk:
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="Verify it\'s you" class="android.widget.TextView" package="com.google.android.youtube" bounds="[120,600][960,720]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "home":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node class="android.widget.LinearLayout" package="com.google.android.youtube" bounds="[0,2140][1080,2340]">'
+                    '    <node text="首页" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[20,2160][200,2320]" />'
+                    '    <node text="Shorts" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[220,2160][400,2320]" />'
+                    '    <node content-desc="创建" class="android.widget.ImageView" clickable="true" package="com.google.android.youtube" bounds="[460,2160][620,2320]" />'
+                    '    <node text="订阅内容" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[660,2160][840,2320]" />'
+                    '    <node text="我" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[860,2160][1040,2320]" />'
+                    '  </node>'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "sheet":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="创建短视频" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[80,1520][680,1640]" />'
+                    '  <node text="上传视频" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[80,1680][680,1800]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "camera":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node content-desc="添加" class="android.widget.ImageView" clickable="true" package="com.google.android.youtube" bounds="[60,1860][210,2010]" />'
+                    '  <node text="短视频" class="android.widget.TextView" clickable="true" selected="true" package="com.google.android.youtube" bounds="[360,2160][520,2260]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "picker":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="添加到短视频" class="android.widget.TextView" package="com.google.android.youtube" bounds="[300,120][780,200]" />'
+                    '  <node text="视频" class="android.widget.TextView" clickable="true" selected="true" package="com.google.android.youtube" bounds="[120,230][260,310]" />'
+                    '  <node class="androidx.recyclerview.widget.RecyclerView" package="com.google.android.youtube" bounds="[0,340][1080,2200]">'
+                    '    <node index="0" class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[6,360][358,820]">'
+                    '      <node text="0:18" class="android.widget.TextView" package="com.google.android.youtube" bounds="[220,760][340,810]" />'
+                    '    </node>'
+                    '    <node index="1" class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[364,360][716,820]">'
+                    '      <node text="0:02" class="android.widget.TextView" package="com.google.android.youtube" bounds="[580,760][700,810]" />'
+                    '    </node>'
+                    '  </node>'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "trim":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="完成" class="android.widget.Button" clickable="true" package="com.google.android.youtube" bounds="[780,2080][1020,2200]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "processing":
+                self.processing_ticks += 1
+                if self.processing_ticks >= 2:
+                    self.stage = "editor"
+                    return await self.source_xml()
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="正在处理..." class="android.widget.TextView" package="com.google.android.youtube" bounds="[300,1100][780,1200]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "editor":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="下一步" class="android.widget.Button" clickable="true" package="com.google.android.youtube" bounds="[780,2100][1020,2220]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "details":
+                ai_node = (
+                    ""
+                    if self.missing_ai_row
+                    else '<node text="已修改的内容" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[60,1360][680,1480]" />'
+                )
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="添加详情" class="android.widget.TextView" package="com.google.android.youtube" bounds="[140,120][480,200]" />'
+                    '  <node text="为你的短视频添加说明" class="android.widget.EditText" enabled="true" package="com.google.android.youtube" bounds="[60,420][980,620]" />'
+                    f'  <node text="可见性" content-desc="可见性 {self.visibility}" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[60,920][680,1040]" />'
+                    f'  <node text="{self.audience}" class="android.widget.TextView" clickable="true" package="com.google.android.youtube" bounds="[60,1120][680,1240]" />'
+                    f"  {ai_node}"
+                    '  <node text="上传短视频" class="android.widget.Button" clickable="true" package="com.google.android.youtube" bounds="[140,2100][940,2240]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "vis_page":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="公开" class="android.widget.RadioButton" clickable="true" checked="true" package="com.google.android.youtube" bounds="[60,420][900,520]" />'
+                    '  <node text="不公开列出" class="android.widget.RadioButton" clickable="true" checked="false" package="com.google.android.youtube" bounds="[60,620][900,720]" />'
+                    '  <node text="私享" class="android.widget.RadioButton" clickable="true" checked="false" package="com.google.android.youtube" bounds="[60,820][900,920]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "aud_page":
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    '  <node text="是，内容是面向儿童的" class="android.widget.RadioButton" clickable="true" checked="false" package="com.google.android.youtube" bounds="[60,520][960,620]" />'
+                    '  <node text="不，内容不是面向儿童的" class="android.widget.RadioButton" clickable="true" checked="false" package="com.google.android.youtube" bounds="[60,720][960,820]" />'
+                    '</node></hierarchy>'
+                )
+            if self.stage == "ai_page":
+                chk = "true" if self.ai_checked else "false"
+                return (
+                    '<hierarchy screen_w="1080" screen_h="2400">'
+                    '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                    f'  <node text="是" class="android.widget.RadioButton" clickable="true" checked="{chk}" package="com.google.android.youtube" bounds="[60,560][900,660]" />'
+                    '  <node text="否" class="android.widget.RadioButton" clickable="true" checked="false" package="com.google.android.youtube" bounds="[60,760][900,860]" />'
+                    '</node></hierarchy>'
+                )
+            return (
+                '<hierarchy screen_w="1080" screen_h="2400">'
+                '<node class="android.widget.FrameLayout" package="com.google.android.youtube" bounds="[0,0][1080,2400]">'
+                '  <node text="正在上传到你的视频" class="android.widget.TextView" package="com.google.android.youtube" bounds="[120,2100][880,2200]" />'
+                '</node></hierarchy>'
+            )
+
+        async def tap_norm(self, nx: float, ny: float, **kwargs) -> None:
+            if self.stage == "home" and 0.40 <= nx <= 0.60 and ny >= 0.85:
+                self.stage = "sheet"
+            elif self.stage == "sheet" and 0.60 <= ny <= 0.72:
+                self.stage = "camera"
+            elif self.stage == "camera" and nx <= 0.30 and 0.72 <= ny <= 0.90:
+                self.stage = "picker"
+            elif self.stage == "picker" and 0.33 <= nx <= 0.68 and 0.14 <= ny <= 0.40:
+                self.stage = "trim"
+            elif self.stage == "trim" and nx >= 0.65 and ny >= 0.80:
+                self.stage = "processing"
+            elif self.stage == "editor" and nx >= 0.65 and ny >= 0.80:
+                self.stage = "details"
+            elif self.stage == "details":
+                if 0.36 <= ny <= 0.46:
+                    self.stage = "vis_page"
+                elif 0.46 <= ny <= 0.54:
+                    self.stage = "aud_page"
+                elif 0.54 <= ny <= 0.65 and not self.missing_ai_row:
+                    self.stage = "ai_page"
+                elif ny >= 0.84:
+                    if not self.force_stuck_after_upload:
+                        self.stage = "uploaded"
+            elif self.stage == "vis_page" and 0.24 <= ny <= 0.34:
+                self.visibility = "不公开列出"
+            elif self.stage == "aud_page" and 0.28 <= ny <= 0.38:
+                self.audience = "不，内容不是面向儿童的"
+            elif self.stage == "ai_page" and 0.20 <= ny <= 0.32:
+                self.ai_checked = True
+
+    orig_sleep = asyncio.sleep
+    async def _fast_sleep(_sec: float = 0) -> None:
+        await orig_sleep(0)
+
+    async def _fake_yt_analyze(_img: bytes, source_xml: str = ""):
+        return ScreenPerception(scene="OTHER", blocks=[], full_text="", source_xml=source_xml)
+
+    monkeypatch.setattr(yt_mod.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(yt_mod, "analyze_screen", _fake_yt_analyze)
+
+    yt_drv = _FakeAndroidYouTubeDriver()
+    assert driver_youtube_app_id(yt_drv) == YOUTUBE_ANDROID_PACKAGE
+    assert is_youtube_app_id(YOUTUBE_IOS_BUNDLE_ID) is True
+    progress_msgs: list[str] = []
+
+    async def _rec_prog(m: str) -> None:
+        progress_msgs.append(m)
+
+    ok, err = await execute_real_youtube_short_publish(
+        driver=yt_drv,
+        title="早秋风衣AI穿搭",
+        content="小个子显高秘籍",
+        tags=["Shorts", "AI穿搭"],
+        mode="publish",
+        visibility="unlisted",
+        mark_ai_content=True,
+        humanize_typing=False,
+        pre_warmup=False,
+        media_paths=[vid_path],
+        target_vectors=target_vecs,
+        expected_durations=expected_durs,
+        update_progress=_rec_prog,
+    )
+    assert ok is True and err == ""
+    assert yt_drv.launched == [YOUTUBE_ANDROID_PACKAGE]
+    assert yt_drv.visibility == "不公开列出"
+    assert yt_drv.audience == "不，内容不是面向儿童的"
+    assert yt_drv.ai_checked is True
+    assert yt_drv.kbd_hidden is True
+    assert yt_drv.typed and "早秋风衣AI穿搭" in yt_drv.typed[0] and "#Shorts" in yt_drv.typed[0]
+
+    # 3b. Fail-loud when upload tap leaves Details screen still open
+    yt_stuck = _FakeAndroidYouTubeDriver()
+    yt_stuck.stage = "details"
+    yt_stuck.force_stuck_after_upload = True
+    ok_s, err_s = await execute_real_youtube_short_publish(
+        driver=yt_stuck,
+        title="Test Stuck",
+        content="",
+        tags=["Shorts"],
+        mode="publish",
+        visibility="public",
+        mark_ai_content=False,
+        humanize_typing=False,
+        pre_warmup=False,
+        media_paths=[vid_path],
+        target_vectors=target_vecs,
+        expected_durations=expected_durs,
+        update_progress=_rec_prog,
+    )
+    assert ok_s is False and "仍停留在详情填写页" in err_s
+
+    # 3c. Fail-loud when mark_ai_content=True and Altered content row missing
+    yt_noai = _FakeAndroidYouTubeDriver()
+    yt_noai.stage = "details"
+    yt_noai.missing_ai_row = True
+    ok_a, err_a = await execute_real_youtube_short_publish(
+        driver=yt_noai,
+        title="Test Missing AI",
+        content="",
+        tags=[],
+        mode="publish",
+        visibility="public",
+        mark_ai_content=True,
+        humanize_typing=False,
+        pre_warmup=False,
+        media_paths=[vid_path],
+        target_vectors=target_vecs,
+        expected_durations=expected_durs,
+        update_progress=_rec_prog,
+    )
+    assert ok_a is False and "已修改的内容" in err_a
+
+    # 3d. Risk gate returns CAPTCHA_BLOCK
+    yt_risk = _FakeAndroidYouTubeDriver()
+    yt_risk.force_risk = True
+    ok_r, err_r = await execute_real_youtube_short_publish(
+        driver=yt_risk,
+        title="Test Risk",
+        content="",
+        tags=[],
+        mode="publish",
+        visibility="public",
+        mark_ai_content=False,
+        humanize_typing=False,
+        pre_warmup=False,
+        media_paths=[vid_path],
+        target_vectors=target_vecs,
+        expected_durations=expected_durs,
+        update_progress=_rec_prog,
+    )
+    assert ok_r is False and err_r == "CAPTCHA_BLOCK"
+
+    # 4. REST API + Virtual execution + cross-platform dedup & RecentPublishBrowser isolation
+    udid = await device_manager.spawn_virtual_device(alias="YT演示机", platform="android")
+    app = create_app()
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 4a. Reject image-only payload when target_platform="youtube"
+            bad_res = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": udid,
+                    "target_platform": "youtube",
+                    "title": "Images should fail",
+                    "images": [str(t_png)],
+                    "respect_golden_window": False,
+                },
+            )
+            assert bad_res.status_code == 422
+
+            # 4b. Publish SAME video to Xiaohongshu AND YouTube Shorts (cross-platform dedup MUST allow both!)
+            xhs_res = await client.post(
+                "/api/publish",
+                json={
+                    "device_udid": udid,
+                    "target_platform": "xiaohongshu",
+                    "title": "小红书同源视频",
+                    "videos": [str(vid_path)],
+                    "respect_golden_window": False,
+                },
+            )
+            assert xhs_res.status_code == 200
+
+            yt_res = await client.post(
+                "/api/publish/upload",
+                data={
+                    "device_udid": udid,
+                    "target_platform": "youtube",
+                    "youtube_visibility": "unlisted",
+                    "title": "YouTube Same Video Short",
+                    "tags": "Shorts,AIStyle",
+                    "mode": "publish",
+                    "mark_ai_content": "true",
+                    "respect_golden_window": "false",
+                },
+                files=[("files", ("short_01.mp4", vid_path.read_bytes(), "video/mp4"))],
+            )
+            assert yt_res.status_code == 200
+            yt_task_id = yt_res.json()["task_ids"][0]
+            assert yt_res.json()["tasks"][0]["target_platform"] == "youtube"
+            assert yt_res.json()["tasks"][0]["youtube_visibility"] == "unlisted"
+
+            # Execute queued YouTube task on virtual device
+            await publish_manager._execute_task(yt_task_id)
+
+            # Filter tasks by target_platform="youtube"
+            yt_list = await client.get("/api/publish/tasks?target_platform=youtube")
+            assert yt_list.status_code == 200
+            yt_rows = yt_list.json()
+            assert len(yt_rows) == 1
+            assert yt_rows[0]["status"] == "completed"
+            assert yt_rows[0]["within_recent_window"] is False  # Never routed into XHS post-publish browse!
+
+            # RecentPublishBrowser ignores YouTube tasks
+            async with isolated_db() as db:
+                recent_xhs = await publish_manager.browser.list_recent_published_tasks(db, 60)
+                assert all(r.target_platform == "xiaohongshu" for r in recent_xhs)
+
+            # Launch YouTube single-device & group endpoints succeed
+            r_launch = await client.post(f"/api/devices/{udid}/launch-youtube")
+            assert r_launch.status_code == 200 and r_launch.json()["ok"] is True
+            r_grp = await client.post(
+                "/api/group/command",
+                json={"udids": [udid], "action": "launch_youtube", "jitter": False},
+            )
+            assert r_grp.status_code == 200 and r_grp.json()["ok"] is True
+    finally:
+        await device_manager.remove_virtual_device(udid)

@@ -20,7 +20,7 @@ from backend.config import (
     WDA_PORT_BASE,
 )
 from backend.core.android_client import AndroidDriver, find_adb_binary, list_adb_devices
-from backend.core.mobile_driver import MobileDriver, driver_xhs_app_id
+from backend.core.mobile_driver import MobileDriver, driver_xhs_app_id, driver_youtube_app_id
 from backend.core.virtual_device import VirtualDeviceSession
 from backend.core.wda_client import WDAClient
 from backend.database import get_session
@@ -639,6 +639,8 @@ class DeviceManager:
                     await rt.driver.swipe_norm(0.5, 0.30, 0.5, 0.76, duration_ms=360, bezier=True)
                 elif action == "launch_xhs":
                     await rt.driver.launch_app(driver_xhs_app_id(rt.driver))
+                elif action == "launch_youtube":
+                    await rt.driver.launch_app(driver_youtube_app_id(rt.driver))
                 elif action == "home":
                     await rt.driver.press_home()
                 results[udid] = "ok"

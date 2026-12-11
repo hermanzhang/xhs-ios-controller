@@ -208,6 +208,8 @@ class PublishTask(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     device_udid: Mapped[str] = mapped_column(String(128), index=True)
+    target_platform: Mapped[str] = mapped_column(String(24), default="xiaohongshu", index=True)  # xiaohongshu | youtube
+    youtube_visibility: Mapped[str] = mapped_column(String(16), default="public")  # public | unlisted | private
     title: Mapped[str] = mapped_column(String(128), default="")
     content: Mapped[str] = mapped_column(Text, default="")
     tags_json: Mapped[str] = mapped_column(Text, default="[]")

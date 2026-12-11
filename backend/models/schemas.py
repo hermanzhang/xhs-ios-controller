@@ -236,7 +236,7 @@ class TextInputRequest(BaseModel):
 
 class GroupCommandRequest(BaseModel):
     udids: list[str]
-    action: Literal["tap", "swipe_up", "swipe_down", "launch_xhs", "home", "start_worker", "stop_worker"]
+    action: Literal["tap", "swipe_up", "swipe_down", "launch_xhs", "launch_youtube", "home", "start_worker", "stop_worker"]
     x: float | None = None
     y: float | None = None
     jitter: bool = True
@@ -291,6 +291,8 @@ class PublishRequest(BaseModel):
     device_udid: str | None = None
     target_udids: list[str] = Field(default_factory=list)
     group_name: str = ""
+    target_platform: Literal["xiaohongshu", "youtube"] = "xiaohongshu"
+    youtube_visibility: Literal["public", "unlisted", "private"] = "public"
     title: str = Field(..., min_length=1, max_length=100)
     content: str = ""
     tags: list[str] = Field(default_factory=list)
@@ -308,12 +310,16 @@ class PublishRequest(BaseModel):
     def _validate_media_non_empty(self) -> "PublishRequest":
         if not self.images and not self.videos:
             raise ValueError("请至少提供 1 张图片或 1 个视频")
+        if self.target_platform == "youtube" and not self.videos:
+            raise ValueError("YouTube Shorts 发布仅支持视频，请通过 videos 字段或上传 1 个视频文件")
         return self
 
 
 class PublishTaskOut(BaseModel):
     id: int
     device_udid: str
+    target_platform: str = "xiaohongshu"
+    youtube_visibility: str = "public"
     title: str
     content: str
     tags: list[str]
@@ -346,6 +352,7 @@ class PublishTaskUpdateIn(BaseModel):
     content: str | None = None
     tags: list[str] | None = None
     mode: Literal["publish", "draft"] | None = None
+    youtube_visibility: Literal["public", "unlisted", "private"] | None = None
     mark_ai_content: bool | None = None
 
 
